@@ -133,11 +133,17 @@ flutter run -d <device-id>
 ```
 
 The generated Drift code (`lib/core/db/app_database.g.dart`) is intentionally not
-committed. If you change a table in `app_database.dart`, regenerate it with:
+committed. If you change a table in `tables.dart` or the database class in
+`app_database.dart`, regenerate it with:
 
 ```bash
 dart run build_runner build --delete-conflicting-outputs
 ```
+
+In VS Code, run that command once after `flutter pub get` and after schema/table
+edits, then restart the Dart analysis server if it still reports missing
+generated symbols. Do not commit `lib/core/db/app_database.g.dart`; CI generates
+it before analysis, tests and packaging.
 
 ### Test
 

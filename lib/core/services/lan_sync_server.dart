@@ -16,6 +16,7 @@ import 'attachments/attachment_store.dart';
 import 'attachments/attachment_types.dart';
 import 'network_guard.dart';
 import 'sync_change_applier.dart';
+import 'sync_receipt_store.dart';
 import 'sync_activity_service.dart';
 import 'sync_discovery.dart';
 import 'sync_outbox_pruner.dart';
@@ -1447,38 +1448,55 @@ class LanSyncServer {
   /// Retries this peer's durable repairs with their original envelopes. A
   /// successful retry resolves the repair and still records the attempt.
   Future<void> _retryPeerRepairs(String peerId, String epoch) async {
-    final rows = await _db
-        .customSelect(
-          'SELECT payload_json FROM sync_rejected_changes '
-          'WHERE peer_id = ? AND epoch = ? AND direction = ? '
-          'AND resolved_ms IS NULL ORDER BY first_seen_ms LIMIT 50',
-          variables: [
-            Variable.withString(peerId),
-            Variable.withString(epoch),
-            Variable.withString('push'),
-          ],
-        )
-        .get();
-    if (rows.isEmpty) return;
-    final changes = <Map<String, dynamic>>[];
-    for (final row in rows) {
+    final store = SyncReceiptStore(_db);
+    final claims = await store.claimRepairs(
+      peerId: peerId,
+      epoch: epoch,
+      direction: 'push',
+      limit: 50,
+    );
+    for (final claim in claims) {
+      final decoded = claim.decodeEnvelope();
+      if (decoded == null) {
+        await store.markRepairMalformed(claim);
+        continue;
+      }
       try {
-        final decoded = jsonDecode(row.read<String>('payload_json'));
-        if (decoded is Map<String, dynamic>) changes.add(decoded);
-      } catch (_) {
-        // Keep an unreadable repair in place for explicit review.
+        final result = await SyncChangeApplier(_db).apply(
+          [decoded],
+          fanOutOriginDeviceId: peerId,
+          receiptContext: SyncReceiptContext(
+            peerId: peerId,
+            epoch: epoch,
+            direction: 'push',
+          ),
+        );
+        final receipt = result.receipts.isEmpty ? null : result.receipts.first;
+        final outcome = receipt?.outcome ?? 'rejected';
+        if (outcome == 'applied' ||
+            outcome == 'replay' ||
+            outcome == 'superseded') {
+          await store.resolveRepair(claim, resolutionKind: outcome);
+        } else if (outcome == 'unsupported') {
+          await store.deferRepair(
+            claim,
+            reasonCode: receipt?.reason ?? 'unsupported',
+            capabilityGated: true,
+          );
+        } else {
+          await store.deferRepair(
+            claim,
+            reasonCode: receipt?.reason ?? 'rejected',
+          );
+        }
+      } catch (error) {
+        await store.deferRepair(
+          claim,
+          reasonCode: 'retry_failed',
+          retryAfter: SyncReceiptStore.backoffFor(claim.attempts + 1),
+        );
       }
     }
-    if (changes.isEmpty) return;
-    await SyncChangeApplier(_db).apply(
-      changes,
-      fanOutOriginDeviceId: peerId,
-      receiptContext: SyncReceiptContext(
-        peerId: peerId,
-        epoch: epoch,
-        direction: 'push',
-      ),
-    );
   }
 
   Future<void> _json(HttpRequest request, int status, Object body) async {

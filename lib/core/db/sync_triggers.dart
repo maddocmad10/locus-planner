@@ -307,6 +307,79 @@ extension _SyncTriggers on AppDatabase {
     );
   }
 
+  Future<void> _createSchema31Stores([Migrator? migrator]) async {
+    if (!await _tableExists('sync_clock')) {
+      await _createSyncHardeningTables();
+    }
+    if (!await _tableExists('sync_row_versions')) {
+      await _createSyncVersionTable();
+    }
+    if (!await _tableExists('snapshot_session') ||
+        !await _columnExists('snapshot_session', 'capture_complete')) {
+      await _createSchema30Stores(migrator);
+    }
+    Future<void> addColumnIfMissing(
+      String table,
+      String column,
+      String sql,
+    ) async {
+      if (!await _columnExists(table, column)) {
+        await customStatement('ALTER TABLE $table ADD COLUMN $sql');
+      }
+    }
+
+    await addColumnIfMissing(
+      'snapshot_session',
+      'bootstrap_reason',
+      'bootstrap_reason TEXT',
+    );
+    await addColumnIfMissing(
+      'snapshot_session',
+      'prior_epoch',
+      'prior_epoch TEXT',
+    );
+    await addColumnIfMissing(
+      'snapshot_item',
+      'reviewed_counter',
+      'reviewed_counter INTEGER',
+    );
+    await addColumnIfMissing(
+      'snapshot_item',
+      'reviewed_writer',
+      'reviewed_writer TEXT',
+    );
+    await addColumnIfMissing(
+      'sync_rejected_changes',
+      'next_attempt_ms',
+      'next_attempt_ms INTEGER NOT NULL DEFAULT 0',
+    );
+    await addColumnIfMissing(
+      'sync_rejected_changes',
+      'replacement_change_id',
+      'replacement_change_id TEXT',
+    );
+    await addColumnIfMissing(
+      'sync_peer_exchange',
+      'features_json',
+      'features_json TEXT',
+    );
+    await addColumnIfMissing(
+      'sync_peer_exchange',
+      'features_checked_ms',
+      'features_checked_ms INTEGER',
+    );
+    await customStatement(
+      'CREATE INDEX IF NOT EXISTS idx_src_eligible '
+      'ON sync_rejected_changes '
+      '(peer_id, epoch, direction, next_attempt_ms, first_seen_ms, change_id) '
+      'WHERE resolved_ms IS NULL',
+    );
+    await customStatement(
+      'UPDATE sync_rejected_changes SET next_attempt_ms = 0 '
+      'WHERE next_attempt_ms IS NULL',
+    );
+  }
+
   Future<void> _createSchema30Stores([Migrator? migrator]) async {
     // A v29 fixture or an interrupted v29 upgrade may not have the raw stores
     // yet. Creating them first keeps the additive ALTERs safe.

@@ -45,16 +45,24 @@ class _MobileSyncStatusCard extends ConsumerWidget {
                 if (!status.paired)
                   'Not paired with a desktop'
                 else if (pending > 0)
-                  '$pending pending edit${pending == 1 ? '' : 's'}'
+                  status.pendingWorkLabel
                 else
-                  'No pending edits',
-                if (status.isPartial)
+                  'No pending edits on this device',
+                if (status.paired && status.isPartial)
                   'Tap Sync again to continue from the saved position',
-                if (clean != null)
-                  'Last clean sync ${DateFormat.yMMMd().add_jm().format(clean.toLocal())}'
-                else
-                  'No clean sync recorded yet',
+                if (status.paired)
+                  clean != null
+                      ? 'Last clean sync ${DateFormat.yMMMd().add_jm().format(clean.toLocal())}'
+                      : 'No clean sync with this desktop yet',
                 if (status.needsRepair) 'Pairing needs repair',
+                if (status.capabilitiesKnown && status.receiptsUnsupported)
+                  'This desktop does not confirm individual changes',
+                if (status.completionSlotsMissing)
+                  'This desktop does not support completion slots',
+                if (status.recurrenceSpecMissing)
+                  'Rich recurrence edits will stay on this device until the desktop is updated',
+                if (status.paired && !status.capabilitiesKnown)
+                  'Desktop capabilities unavailable',
               ].join(' · '),
             ),
             trailing: status.reconciliation > 0
@@ -71,6 +79,15 @@ class _MobileSyncStatusCard extends ConsumerWidget {
                   )
                 : null,
           ),
+          if (status.paired && status.hasPriorPeerHistory)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+              child: Text(
+                'Earlier pairing ${status.previousPeers.first.label}'
+                '${status.previousPeers.length == 1 ? '' : ' (+${status.previousPeers.length - 1} more)'}',
+                style: theme.textTheme.bodySmall,
+              ),
+            ),
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
             child: Text(
@@ -130,6 +147,8 @@ class _SyncAttentionDialog extends ConsumerStatefulWidget {
 
 class _SyncAttentionDialogState extends ConsumerState<_SyncAttentionDialog> {
   List<SyncRejectedRecord>? _records;
+  String? _peerId;
+  String? _epoch;
 
   @override
   void initState() {
@@ -139,8 +158,33 @@ class _SyncAttentionDialogState extends ConsumerState<_SyncAttentionDialog> {
 
   Future<void> _load() async {
     final db = ref.read(databaseProvider);
-    final records = await SyncReceiptStore(db).openRejections();
-    if (mounted) setState(() => _records = records);
+    final status = await ref.read(mobileSyncClientProvider).status();
+    final peerId = status.paired ? status.peerId : null;
+    final epoch = status.paired ? status.epoch : null;
+    final records = await SyncReceiptStore(
+      db,
+    ).openRejections(peerId: peerId, epoch: epoch);
+    if (mounted) {
+      setState(() {
+        _records = records;
+        _peerId = peerId;
+        _epoch = epoch;
+      });
+    }
+  }
+
+  Future<void> _retry() async {
+    final db = ref.read(databaseProvider);
+    final peerId = _peerId;
+    final epoch = _epoch;
+    if (peerId != null && epoch != null) {
+      // An explicit user retry makes every repair in this pairing due now.
+      await SyncReceiptStore(db).requeueRepairs(peerId: peerId, epoch: epoch);
+    }
+    try {
+      await ref.read(mobileSyncClientProvider).syncNow();
+    } catch (_) {}
+    await _load();
   }
 
   Future<void> _discard(SyncRejectedRecord record) async {
@@ -186,15 +230,7 @@ class _SyncAttentionDialogState extends ConsumerState<_SyncAttentionDialog> {
               ),
       ),
       actions: [
-        TextButton(
-          onPressed: () async {
-            try {
-              await ref.read(mobileSyncClientProvider).syncNow();
-            } catch (_) {}
-            await _load();
-          },
-          child: const Text('Retry sync'),
-        ),
+        TextButton(onPressed: _retry, child: const Text('Retry sync')),
         TextButton(
           onPressed: () => Navigator.pop(context),
           child: const Text('Close'),

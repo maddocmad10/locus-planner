@@ -12,6 +12,7 @@ import '../utils/completion_slot.dart';
 import '../utils/diary_merge.dart';
 import '../utils/recurrence.dart';
 import '../utils/recurrence_spec.dart';
+import '../../features/tasks/data/task_metadata.dart';
 import 'sync_receipt_store.dart';
 
 /// A row that an inbound change actually modified.
@@ -707,12 +708,13 @@ class SyncChangeApplier {
                 operation: operation,
               );
 
+          var retriedUnsupported = false;
           // A receipt is bound to the exact identity and revision. A different
           // payload under the same change id is a protocol error, not a retry.
           if (receiptContext != null && changeId != null) {
             final prior = await _db
                 .customSelect(
-                  'SELECT payload_sha256, outcome, reason '
+                  'SELECT payload_sha256, outcome, reason, capability_version '
                   'FROM sync_change_receipts '
                   'WHERE peer_id = ? AND epoch = ? AND direction = ? '
                   'AND change_id = ?',
@@ -740,7 +742,24 @@ class SyncChangeApplier {
                 continue;
               }
               final priorOutcome = prior.read<String>('outcome');
-              if (priorOutcome != 'rejected') {
+              final priorCapability = prior.readNullable<int>(
+                'capability_version',
+              );
+              if (priorOutcome == 'unsupported' &&
+                  priorCapability != null &&
+                  priorCapability >=
+                      SyncReceiptStore.currentCapabilityVersion) {
+                // Same handler version: keep the repair without mutating the
+                // entity again.
+                final receipt = makeReceipt(
+                  'unsupported',
+                  reason: prior.readNullable<String>('reason'),
+                );
+                receipts.add(receipt);
+                await _persistReceipt(receiptContext, change, receipt);
+                continue;
+              }
+              if (priorOutcome != 'rejected' && priorOutcome != 'unsupported') {
                 final receipt = makeReceipt(
                   priorOutcome == 'applied' || priorOutcome == 'replay'
                       ? 'replay'
@@ -751,6 +770,9 @@ class SyncChangeApplier {
                 await _persistReceipt(receiptContext, change, receipt);
                 continue;
               }
+              // rejected and repairable, or unsupported at an older/NULL
+              // handler version, falls through to one exact retry.
+              retriedUnsupported = priorOutcome == 'unsupported';
             }
           }
 
@@ -817,6 +839,20 @@ class SyncChangeApplier {
               receipts.last,
               cursor: change['cursor'] is int ? change['cursor'] as int : null,
             );
+            if (retriedUnsupported) {
+              await _db.customStatement(
+                'UPDATE sync_change_receipts SET capability_version = ? '
+                'WHERE peer_id = ? AND epoch = ? AND direction = ? '
+                'AND change_id = ?',
+                [
+                  SyncReceiptStore.currentCapabilityVersion,
+                  receiptContext.peerId,
+                  receiptContext.epoch,
+                  receiptContext.direction,
+                  changeId,
+                ],
+              );
+            }
           }
         }
       } finally {
@@ -893,13 +929,14 @@ class SyncChangeApplier {
         if (!Recurrence.isRecurring(rule) && spec == null) continue;
         final rows = await _db
             .customSelect(
-              'SELECT c.occurrence_due, c.completed_at, c.slot_kind, '
-              'c.slot_date, c.slot_generation, v.updated_at, '
-              'v.hlc_counter FROM todo_completions c '
+              'SELECT c.id, c.occurrence_due, c.completed_at, '
+              'c.occurrence_key, c.slot_kind, c.slot_date, '
+              'c.slot_generation, v.updated_at, v.hlc_counter '
+              'FROM todo_completions c '
               'LEFT JOIN sync_row_versions v '
               "ON v.entity_type = 'todo_completion' AND v.entity_id = c.id "
               'WHERE c.todo_id = ? ORDER BY COALESCE(v.updated_at, 0) DESC, '
-              'COALESCE(v.hlc_counter, 0) DESC LIMIT 1',
+              'COALESCE(v.hlc_counter, 0) DESC, c.id ASC LIMIT 1',
               variables: [Variable.withString(taskId)],
             )
             .getSingleOrNull();
@@ -908,51 +945,59 @@ class SyncChangeApplier {
         final completedSeconds = rows.read<int>('completed_at');
         final slotKind =
             rows.readNullable<String>('slot_kind') ?? 'legacy_instant';
-        final slotGeneration = rows.readNullable<String>('slot_generation');
-        final due = dueSeconds == null
-            ? task.dueDate
-            : DateTime.fromMillisecondsSinceEpoch(dueSeconds * 1000);
-        final completedAt = DateTime.fromMillisecondsSinceEpoch(
-          completedSeconds * 1000,
+        final completion = CompletionEvidence(
+          id: rows.read<String>('id'),
+          completedAt: DateTime.fromMillisecondsSinceEpoch(
+            completedSeconds * 1000,
+          ),
         );
-        DateTime? next;
-        if (spec?.isAfterCompletion == true) {
-          next = spec!.nextAfterCompletion(due, completedAt);
-        } else if (due != null && Recurrence.isRecurring(rule)) {
-          final pivot = due.isAfter(completedAt) ? due : completedAt;
-          next = Recurrence.next(due, rule, from: pivot);
+        final advance = advanceTaskOccurrence(
+          taskId: taskId,
+          slotKind: slotKind,
+          slotOccurrenceKey: rows.readNullable<String>('occurrence_key'),
+          slotDateKey: rows.readNullable<String>('slot_date'),
+          slotDue: dueSeconds == null
+              ? task.dueDate
+              : DateTime.fromMillisecondsSinceEpoch(dueSeconds * 1000),
+          slotGeneration: rows.readNullable<String>('slot_generation'),
+          recurrenceRule: rule,
+          recurrenceSpec: task.recurrenceSpec,
+          completedAt: completion.completedAt,
+          completedDateKey: CompletionSlot.civilDateKey(completion.completedAt),
+        );
+        if (advance == null) continue;
+        final currentKey = CompletionSlot.keyFor(
+          taskId: taskId,
+          kind: task.dueKind,
+          due: task.dueDate,
+          dateKey: task.dueDateKey,
+          generation: task.undatedGeneration,
+        );
+        if (advance.completedOccurrenceKey != currentKey) continue;
+        final next = advance.due;
+        if (task.dueDate == next &&
+            task.dueKind == advance.kind &&
+            task.dueDateKey == advance.dueDateKey &&
+            task.undatedGeneration == advance.generation) {
+          continue;
         }
-        if (next == null || task.dueDate == next) continue;
-        final shift = task.dueDate == null
+        final shift = task.dueDate == null || next == null
             ? Duration.zero
             : next.difference(task.dueDate!);
         final reminder = task.reminderAt?.add(shift);
         final reminderSeconds = reminder == null
             ? null
             : reminder.millisecondsSinceEpoch ~/ 1000;
-        final nextKind = slotKind == 'date_only'
-            ? 'date_only'
-            : slotKind == 'undated'
-            ? 'undated'
-            : slotKind == 'instant'
-            ? 'instant'
-            : 'legacy_instant';
-        final nextDate = nextKind == 'date_only'
-            ? CompletionSlot.civilDateKey(next)
-            : null;
-        final nextGeneration = nextKind == 'undated'
-            ? CompletionSlot.newGeneration()
-            : slotGeneration;
         await _db.customStatement(
           'UPDATE todo_items SET due_date = ?, reminder_at = ?, '
           'due_kind = ?, due_date_key = ?, undated_generation = ? '
           'WHERE id = ?',
           [
-            next.millisecondsSinceEpoch ~/ 1000,
+            next == null ? null : next.millisecondsSinceEpoch ~/ 1000,
             reminderSeconds,
-            nextKind,
-            nextDate,
-            nextGeneration,
+            advance.kind,
+            advance.dueDateKey,
+            advance.generation,
             taskId,
           ],
         );

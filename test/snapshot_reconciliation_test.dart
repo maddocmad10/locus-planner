@@ -21,20 +21,25 @@ void main() {
     required String type,
     required String id,
     required String payloadJson,
+    String sessionId = 's1',
+    String peerId = 'desktop',
+    String epoch = 'e1',
   }) async {
     await db.customStatement(
       'INSERT OR IGNORE INTO snapshot_session '
       '(snapshot_id, peer_id, epoch, phase, created_at, updated_at) '
-      "VALUES ('s1', 'desktop', 'e1', 'upload', 1, 1)",
+      'VALUES (?, ?, ?, ?, 1, 1)',
+      [sessionId, peerId, epoch, 'upload'],
     );
     await db.customStatement(
       'INSERT INTO snapshot_item '
       '(snapshot_id, change_id, ordinal, payload_json, disposition, reason, '
       'updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
       [
-        's1',
+        sessionId,
         changeId,
-        int.parse(changeId.replaceAll(RegExp('[^0-9]'), '')),
+        int.tryParse(changeId.replaceAll(RegExp('[^0-9]'), '')) ??
+            changeId.hashCode.abs() % 100000,
         payloadJson,
         'review',
         'phone_only_after_reset',
@@ -446,6 +451,348 @@ void main() {
     );
     expect(await db.select(db.todoItems).get(), hasLength(1));
     expect(await db.select(db.attachments).get(), hasLength(1));
+    expect(await service.reviewCount(), 2);
+  });
+
+  test(
+    'R1 recovers a parent and rewrites a child queued after capture',
+    () async {
+      await db
+          .into(db.projects)
+          .insert(
+            ProjectsCompanion.insert(
+              id: 'p1',
+              name: 'Project',
+              createdAt: DateTime(2026, 1, 1),
+            ),
+          );
+      final childId = await db.addTodoItem(
+        'Child',
+        null,
+        id: 'c1',
+        projectId: 'p1',
+      );
+      await reviewItem(
+        changeId: 'phone/1',
+        type: 'project',
+        id: 'p1',
+        payloadJson: jsonEncode({
+          'entityType': 'project',
+          'entityId': 'p1',
+          'operation': 'upsert',
+          'payload': {'id': 'p1', 'name': 'Project'},
+        }),
+      );
+      final beforeOutbox = await db
+          .customSelect('SELECT COALESCE(MAX(id), 0) AS n FROM sync_outbox')
+          .getSingle();
+      final oldMax = beforeOutbox.read<int>('n');
+
+      await service.resolve(
+        {'phone/1': 'recover'},
+        scope: const SnapshotReviewScope(
+          peerId: 'desktop',
+          epoch: 'e1',
+          snapshotId: 's1',
+        ),
+      );
+
+      final project = await db.select(db.projects).getSingle();
+      expect(project.id, isNot('p1'));
+      final child = await db.getTodoItem(childId);
+      expect(child!.projectId, project.id);
+
+      final queued = await db
+          .customSelect(
+            "SELECT id, payload FROM sync_outbox "
+            "WHERE entity_type = 'todo' AND entity_id = ?",
+            variables: [Variable.withString(childId)],
+          )
+          .getSingle();
+      expect(queued.read<int>('id'), greaterThan(oldMax));
+      final payload = jsonDecode(queued.read<String>('payload'));
+      expect(payload['project_id'], project.id);
+    },
+  );
+
+  test('R2 remaps only the selected peer, epoch and snapshot', () async {
+    await db.addTodoItem('Shared', null, id: 't1');
+    await reviewItem(
+      changeId: 'a-current',
+      type: 'todo',
+      id: 't1',
+      payloadJson: jsonEncode({
+        'entityType': 'todo',
+        'entityId': 't1',
+        'operation': 'upsert',
+        'payload': {'id': 't1', 'title': 'Shared'},
+      }),
+      sessionId: 's-current',
+      peerId: 'desktop',
+      epoch: 'e-current',
+    );
+    await reviewItem(
+      changeId: 'a-old',
+      type: 'todo',
+      id: 't1',
+      payloadJson: jsonEncode({
+        'entityType': 'todo',
+        'entityId': 't1',
+        'operation': 'upsert',
+        'payload': {'id': 't1', 'title': 'Shared'},
+      }),
+      sessionId: 's-old',
+      peerId: 'desktop',
+      epoch: 'e-old',
+    );
+    await reviewItem(
+      changeId: 'b-current',
+      type: 'todo',
+      id: 't1',
+      payloadJson: jsonEncode({
+        'entityType': 'todo',
+        'entityId': 't1',
+        'operation': 'upsert',
+        'payload': {'id': 't1', 'title': 'Shared'},
+      }),
+      sessionId: 's-b',
+      peerId: 'phone-b',
+      epoch: 'e-b',
+    );
+    Future<void> repair(String peer, String epoch, String direction) =>
+        db.customStatement(
+          'INSERT INTO sync_rejected_changes '
+          '(peer_id, epoch, direction, change_id, entity_type, entity_id, '
+          'operation, payload_json, reason_code, attempts, first_seen_ms, '
+          'last_seen_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, 1)',
+          [
+            peer,
+            epoch,
+            direction,
+            '$peer/$direction/repair',
+            'todo',
+            't1',
+            'upsert',
+            jsonEncode({
+              'entityType': 'todo',
+              'entityId': 't1',
+              'operation': 'upsert',
+              'payload': {'id': 't1', 'title': 'Shared'},
+            }),
+            'rejected',
+          ],
+        );
+    await repair('desktop', 'e-old', 'push');
+    await repair('phone-b', 'e-b', 'pull');
+
+    await service.resolve(
+      {'a-current': 'recover'},
+      scope: const SnapshotReviewScope(
+        peerId: 'desktop',
+        epoch: 'e-current',
+        snapshotId: 's-current',
+      ),
+    );
+
+    final other = await db
+        .customSelect(
+          "SELECT snapshot_id, disposition FROM snapshot_item "
+          "WHERE change_id IN ('a-old', 'b-current') ORDER BY change_id",
+        )
+        .get();
+    expect(other.map((row) => row.read<String>('disposition')), [
+      'review',
+      'review',
+    ]);
+    final repairs = await db
+        .customSelect(
+          'SELECT peer_id, resolved_ms, payload_json FROM sync_rejected_changes '
+          'ORDER BY peer_id',
+        )
+        .get();
+    expect(repairs, hasLength(2));
+    for (final row in repairs) {
+      expect(row.readNullable<int>('resolved_ms'), isNull);
+      final payload = jsonDecode(row.read<String>('payload_json'));
+      expect(payload['payload']['id'], 't1');
+    }
+  });
+
+  test(
+    'R3 refreshes a selected stale review without blocking another row',
+    () async {
+      await db.addTodoItem('A', null, id: 'ta');
+      await db.addTodoItem('B', null, id: 'tb');
+      Future<void> addReview(String changeId, String id, String title) =>
+          reviewItem(
+            changeId: changeId,
+            type: 'todo',
+            id: id,
+            payloadJson: jsonEncode({
+              'entityType': 'todo',
+              'entityId': id,
+              'operation': 'upsert',
+              'payload': {'id': id, 'title': title},
+            }),
+          );
+      await addReview('row-a', 'ta', 'A');
+      await addReview('row-b', 'tb', 'B');
+      const scope = SnapshotReviewScope(
+        peerId: 'desktop',
+        epoch: 'e1',
+        snapshotId: 's1',
+      );
+      final staged = await service.reviewItems(
+        peerId: scope.peerId,
+        epoch: scope.epoch,
+        snapshotId: scope.snapshotId,
+      );
+      final tokens = {
+        for (final item in staged)
+          if (item.token != null) item.changeId: item.token!,
+      };
+
+      // A changed after staging. Committing B alone must still succeed.
+      await db.customStatement(
+        "UPDATE todo_items SET title = 'A edited' WHERE id = 'ta'",
+      );
+      final result = await service.resolve(
+        {'row-b': 'recover'},
+        scope: scope,
+        tokens: tokens,
+      );
+      expect(result.recovered, 1);
+      expect(await service.reviewCount(), 1);
+
+      // A's old token is now stale and must produce a refreshed preview.
+      await expectLater(
+        service.resolve({'row-a': 'recover'}, scope: scope, tokens: tokens),
+        throwsA(isA<SnapshotReviewRefreshException>()),
+      );
+      final refreshed = await service.reviewItems(
+        peerId: scope.peerId,
+        epoch: scope.epoch,
+        snapshotId: scope.snapshotId,
+      );
+      expect(refreshed.single.reason, 'stale_review');
+      expect(refreshed.single.title, 'A edited');
+    },
+  );
+
+  test('R4 reassigns an exclusive owner and rejects a missing owner', () async {
+    await db.addTodoItem('Original', null, id: 'owner-todo');
+    await db
+        .into(db.events)
+        .insert(
+          EventsCompanion.insert(
+            id: 'owner-event',
+            title: 'Event',
+            startTime: DateTime(2026, 1, 1),
+          ),
+        );
+    await db
+        .into(db.attachments)
+        .insert(
+          AttachmentsCompanion.insert(
+            id: 'a1',
+            todoId: const Value('owner-todo'),
+            kind: 'file',
+            displayName: 'note.txt',
+            mimeType: 'text/plain',
+            sizeBytes: 4,
+            sha256: 'abc',
+            createdAt: DateTime(2026, 1, 1),
+            updatedAt: DateTime(2026, 1, 1),
+          ),
+        );
+    await reviewItem(
+      changeId: 'owner',
+      type: 'todo',
+      id: 'owner-todo',
+      payloadJson: jsonEncode({
+        'entityType': 'todo',
+        'entityId': 'owner-todo',
+        'operation': 'upsert',
+        'payload': {'id': 'owner-todo', 'title': 'Original'},
+      }),
+    );
+    await reviewItem(
+      changeId: 'attachment',
+      type: 'attachment',
+      id: 'a1',
+      payloadJson: jsonEncode({
+        'entityType': 'attachment',
+        'entityId': 'a1',
+        'operation': 'upsert',
+        'payload': {'id': 'a1', 'todo_id': 'owner-todo', 'event_id': null},
+      }),
+    );
+
+    await service.resolve(
+      {'owner': 'keep', 'attachment': 'recover'},
+      owners: {'attachment': (type: 'event', id: 'owner-event')},
+    );
+    final attachment = await db.select(db.attachments).getSingle();
+    expect(attachment.eventId, 'owner-event');
+    expect(attachment.todoId, isNull);
+
+    // Recreate the conflict with a missing replacement owner: nothing moves.
+    await db.addTodoItem('Original 2', null, id: 'owner-todo-2');
+    await db
+        .into(db.attachments)
+        .insert(
+          AttachmentsCompanion.insert(
+            id: 'a2',
+            todoId: const Value('owner-todo-2'),
+            kind: 'file',
+            displayName: 'note2.txt',
+            mimeType: 'text/plain',
+            sizeBytes: 4,
+            sha256: 'def',
+            createdAt: DateTime(2026, 1, 1),
+            updatedAt: DateTime(2026, 1, 1),
+          ),
+        );
+    await reviewItem(
+      changeId: 'owner2',
+      type: 'todo',
+      id: 'owner-todo-2',
+      payloadJson: jsonEncode({
+        'entityType': 'todo',
+        'entityId': 'owner-todo-2',
+        'operation': 'upsert',
+        'payload': {'id': 'owner-todo-2', 'title': 'Original 2'},
+      }),
+      sessionId: 's2',
+      epoch: 'e2',
+    );
+    await reviewItem(
+      changeId: 'attachment2',
+      type: 'attachment',
+      id: 'a2',
+      payloadJson: jsonEncode({
+        'entityType': 'attachment',
+        'entityId': 'a2',
+        'operation': 'upsert',
+        'payload': {'id': 'a2', 'todo_id': 'owner-todo-2', 'event_id': null},
+      }),
+      sessionId: 's2',
+      epoch: 'e2',
+    );
+    const scope2 = SnapshotReviewScope(
+      peerId: 'desktop',
+      epoch: 'e2',
+      snapshotId: 's2',
+    );
+    await expectLater(
+      service.resolve(
+        {'owner2': 'keep', 'attachment2': 'recover'},
+        scope: scope2,
+        owners: {'attachment2': (type: 'event', id: 'missing-event')},
+      ),
+      throwsA(isA<SnapshotRecoveryRequiresOwnerException>()),
+    );
+    expect(await db.select(db.attachments).get(), hasLength(2));
     expect(await service.reviewCount(), 2);
   });
 

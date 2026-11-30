@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import '../../../core/db/app_database.dart';
+import '../../../core/utils/completion_slot.dart';
 import '../../../core/utils/day_math.dart';
 import '../../../core/utils/recurrence.dart';
 import '../../../core/utils/recurrence_spec.dart';
@@ -80,24 +81,481 @@ class TaskTags {
   static String toInput(Iterable<String> tags) => tags.join(', ');
 }
 
-/// Next due date after completing a repeating to-do.
+/// The successor slot produced by [advanceTaskOccurrence].
 ///
-/// [now] prevents an overdue daily task from reappearing in the past: the next
-/// occurrence is calculated after the later of the current due date and now.
-/// Returns null when the task does not repeat or has no due date to advance.
+/// [occurrenceKey] identifies the successor occurrence, while
+/// [completedOccurrenceKey] identifies the slot the completion closed. Both are
+/// derived by the same pure helper so local completion and inbound
+/// recomputation always agree.
+class TaskOccurrenceAdvance {
+  const TaskOccurrenceAdvance({
+    required this.completedOccurrenceKey,
+    required this.kind,
+    required this.due,
+    required this.dueDateKey,
+    required this.generation,
+    required this.occurrenceKey,
+  });
+
+  final String completedOccurrenceKey;
+  final String kind;
+
+  /// Projection of the successor due moment. For `date_only` this is local
+  /// midnight and only a display/storage projection; [dueDateKey] is the
+  /// authoritative civil value.
+  final DateTime? due;
+  final String? dueDateKey;
+  final String? generation;
+  final String occurrenceKey;
+}
+
+/// Single recurrence entry point for completing a to-do occurrence.
+///
+/// The helper is pure: it never reads the current clock or the
+/// process time zone to decide a civil result. Callers supply completion
+/// evidence explicitly, so replaying the same completion on another process or
+/// after the clock has moved produces the same successor.
+///
+/// Returns null when the task is not recurring, has no slot to advance, or the
+/// kind cannot produce a successor (for example an undated series without an
+/// after-completion spec).
+///
+/// * `date_only` parses [slotDateKey] and advances calendar fields. The pivot
+///   is the later of the stored civil date and the completion's civil day
+///   ([completedDateKey] when persisted, otherwise derived from [completedAt]).
+/// * `instant` keeps the instant representation of [slotDue] (UTC stays UTC)
+///   and preserves its wall-clock time and stored precision.
+/// * `legacy_instant` keeps the stored instant and the historical key shape; it
+///   is never rewritten as date-only.
+/// * `undated` derives one deterministic successor generation from
+///   [slotGeneration] and the occurrence key, so a duplicate delivery does not
+///   mint a second generation.
+///
+/// [slotOccurrenceKey] is the persisted `todo_completions.occurrence_key` when
+/// an inbound completion has one. Prefer it over re-deriving the key: it is the
+/// durable historical evidence, including for rows written before this helper
+/// existed. When it is absent the key is derived from the slot fields.
+TaskOccurrenceAdvance? advanceTaskOccurrence({
+  required String taskId,
+  required String slotKind,
+  String? slotOccurrenceKey,
+  String? slotDateKey,
+  DateTime? slotDue,
+  String? slotGeneration,
+  String? recurrenceRule,
+  String? recurrenceSpec,
+  required DateTime completedAt,
+  String? completedDateKey,
+  Set<String> excludedDateKeys = const <String>{},
+}) {
+  final kind = CompletionSlot.isKnownKind(slotKind)
+      ? slotKind
+      : CompletionSlot.legacyInstant;
+  final spec = RecurrenceSpec.tryParse(recurrenceSpec);
+  final completedKey =
+      slotOccurrenceKey != null && slotOccurrenceKey.trim().isNotEmpty
+      ? slotOccurrenceKey.trim()
+      : CompletionSlot.keyFor(
+          taskId: taskId,
+          kind: kind,
+          due: slotDue,
+          dateKey: slotDateKey,
+          generation: slotGeneration,
+        );
+
+  switch (kind) {
+    case CompletionSlot.dateOnly:
+      return _advanceDateOnly(
+        taskId: taskId,
+        completedOccurrenceKey: completedKey,
+        slotDateKey: slotDateKey,
+        slotDue: slotDue,
+        recurrenceRule: recurrenceRule,
+        spec: spec,
+        completedAt: completedAt,
+        completedDateKey: completedDateKey,
+        excludedDateKeys: excludedDateKeys,
+      );
+    case CompletionSlot.undated:
+      return _advanceUndated(
+        taskId: taskId,
+        completedOccurrenceKey: completedKey,
+        spec: spec,
+        completedAt: completedAt,
+        completedDateKey: completedDateKey,
+      );
+    case CompletionSlot.instant:
+    case CompletionSlot.legacyInstant:
+      return _advanceInstantKind(
+        taskId: taskId,
+        kind: kind,
+        completedOccurrenceKey: completedKey,
+        slotDue: slotDue,
+        recurrenceRule: recurrenceRule,
+        spec: spec,
+        completedAt: completedAt,
+        completedDateKey: completedDateKey,
+      );
+    default:
+      return null;
+  }
+}
+
+/// Compatibility wrapper used by callers that only need the next due moment.
+///
+/// [now] is the completion moment, not an ambient device clock. The helper
+/// above owns the semantics; this wrapper only infers the slot kind from the
+/// due value.
 DateTime? nextTodoDueDate({
   required DateTime? dueDate,
   required String? recurrenceRule,
   String? recurrenceSpec,
   required DateTime now,
 }) {
-  final spec = RecurrenceSpec.tryParse(recurrenceSpec);
+  final kind = CompletionSlot.inferKind(dueDate);
+  return advanceTaskOccurrence(
+    taskId: '',
+    slotKind: kind,
+    slotDue: dueDate,
+    recurrenceRule: recurrenceRule,
+    recurrenceSpec: recurrenceSpec,
+    completedAt: now,
+    completedDateKey: CompletionSlot.civilDateKey(now),
+  )?.due;
+}
+
+TaskOccurrenceAdvance? _advanceDateOnly({
+  required String taskId,
+  required String completedOccurrenceKey,
+  required String? slotDateKey,
+  required DateTime? slotDue,
+  required String? recurrenceRule,
+  required RecurrenceSpec? spec,
+  required DateTime completedAt,
+  required String? completedDateKey,
+  required Set<String> excludedDateKeys,
+}) {
+  final current =
+      CivilDate.tryParse(slotDateKey) ??
+      (slotDue == null ? null : CivilDate.fromDateTime(slotDue));
+  if (current == null) return null;
+
+  final completionDay = _completionCivilDate(
+    completedAt,
+    completedDateKey,
+    utc: false,
+  );
+
+  CivilDate? next;
   if (spec?.isAfterCompletion == true) {
-    return spec!.nextAfterCompletion(dueDate, now);
+    next = _skipExcludedForward(
+      completionDay.addDays(spec!.days!),
+      excludedDateKeys,
+    );
+  } else if (spec?.isMonthlyWeekday == true) {
+    final pivot = completionDay.isAfter(current) ? completionDay : current;
+    next = _nextMonthlyWeekday(spec!, pivot, excludedDateKeys);
+  } else if (Recurrence.isRecurring(recurrenceRule)) {
+    final pivot = completionDay.isAfter(current) ? completionDay : current;
+    next = _nextCivilDate(current, recurrenceRule!, pivot, excludedDateKeys);
   }
-  if (dueDate == null || !Recurrence.isRecurring(recurrenceRule)) return null;
-  final pivot = dueDate.isAfter(now) ? dueDate : now;
-  return Recurrence.next(dueDate, recurrenceRule, from: pivot);
+  if (next == null) return null;
+
+  final key = next.key;
+  return TaskOccurrenceAdvance(
+    completedOccurrenceKey: completedOccurrenceKey,
+    kind: CompletionSlot.dateOnly,
+    due: next.localMidnight,
+    dueDateKey: key,
+    generation: null,
+    occurrenceKey: CompletionSlot.keyFor(
+      taskId: taskId,
+      kind: CompletionSlot.dateOnly,
+      dateKey: key,
+    ),
+  );
+}
+
+TaskOccurrenceAdvance? _advanceInstantKind({
+  required String taskId,
+  required String kind,
+  required String completedOccurrenceKey,
+  required DateTime? slotDue,
+  required String? recurrenceRule,
+  required RecurrenceSpec? spec,
+  required DateTime completedAt,
+  required String? completedDateKey,
+}) {
+  if (slotDue == null) return null;
+  final utc = slotDue.isUtc;
+
+  DateTime? next;
+  if (spec?.isAfterCompletion == true) {
+    final base = _completionCivilDate(completedAt, completedDateKey, utc: utc);
+    next = _projectCivilDate(base.addDays(spec!.days!), slotDue);
+  } else if (spec?.isMonthlyWeekday == true) {
+    final dueView = utc ? slotDue.toUtc() : slotDue.toLocal();
+    final completionView = utc ? completedAt.toUtc() : completedAt.toLocal();
+    final pivot = CivilDate.fromDateTime(
+      completionView.isAfter(dueView) ? completionView : dueView,
+    );
+    final nextDate = _nextMonthlyWeekday(spec!, pivot, const <String>{});
+    next = nextDate == null ? null : _projectCivilDate(nextDate, slotDue);
+  } else if (Recurrence.isRecurring(recurrenceRule)) {
+    next = _nextInstant(slotDue, recurrenceRule!, completedAt);
+  }
+  if (next == null) return null;
+
+  return TaskOccurrenceAdvance(
+    completedOccurrenceKey: completedOccurrenceKey,
+    kind: kind,
+    due: next,
+    dueDateKey: null,
+    generation: null,
+    occurrenceKey: CompletionSlot.keyFor(taskId: taskId, kind: kind, due: next),
+  );
+}
+
+TaskOccurrenceAdvance? _advanceUndated({
+  required String taskId,
+  required String completedOccurrenceKey,
+  required RecurrenceSpec? spec,
+  required DateTime completedAt,
+  required String? completedDateKey,
+}) {
+  if (spec?.isAfterCompletion != true) return null;
+
+  // Generation is derived from the completed occurrence, not from the clock or
+  // a fresh UUID. A duplicate delivery of the same slot therefore computes the
+  // same successor generation and cannot fork the series.
+  final generation = CompletionSlot.successorGeneration(
+    taskId: taskId,
+    occurrenceKey: completedOccurrenceKey,
+  );
+  final completionDay = _completionCivilDate(
+    completedAt,
+    completedDateKey,
+    utc: false,
+  );
+  final target = completionDay.addDays(spec!.days!);
+  // Undated series keep the historical 09:00 local projection; identity is the
+  // generation, not this projected instant.
+  final due = DateTime(target.year, target.month, target.day, 9);
+
+  return TaskOccurrenceAdvance(
+    completedOccurrenceKey: completedOccurrenceKey,
+    kind: CompletionSlot.undated,
+    due: due,
+    dueDateKey: null,
+    generation: generation,
+    occurrenceKey: CompletionSlot.keyFor(
+      taskId: taskId,
+      kind: CompletionSlot.undated,
+      generation: generation,
+    ),
+  );
+}
+
+CivilDate _completionCivilDate(
+  DateTime completedAt,
+  String? completedDateKey, {
+  required bool utc,
+}) {
+  return CivilDate.tryParse(completedDateKey) ??
+      CivilDate.fromDateTime(utc ? completedAt.toUtc() : completedAt.toLocal());
+}
+
+CivilDate _skipExcludedForward(CivilDate start, Set<String> excluded) {
+  var candidate = start;
+  for (var guard = 0; guard < 100000; guard++) {
+    if (!excluded.contains(candidate.key)) return candidate;
+    candidate = candidate.addDays(1);
+  }
+  return candidate;
+}
+
+CivilDate? _nextCivilDate(
+  CivilDate current,
+  String rule,
+  CivilDate pivot,
+  Set<String> excluded,
+) {
+  var cursor = current;
+  var base = pivot;
+  for (var guard = 0; guard < 100000; guard++) {
+    final candidate = _rawNextCivilDate(cursor, rule, base);
+    if (candidate == null) return null;
+    if (!excluded.contains(candidate.key)) return candidate;
+    cursor = candidate;
+    base = candidate;
+  }
+  return null;
+}
+
+CivilDate? _rawNextCivilDate(CivilDate current, String rule, CivilDate pivot) {
+  switch (rule) {
+    case Recurrence.daily:
+      return pivot.addDays(1);
+    case Recurrence.weekdays:
+      var candidate = pivot.addDays(1);
+      while (DateTime.utc(
+            candidate.year,
+            candidate.month,
+            candidate.day,
+          ).weekday >=
+          DateTime.saturday) {
+        candidate = candidate.addDays(1);
+      }
+      return candidate;
+    case Recurrence.weekly:
+      return _everyNDays(current, pivot, 7);
+    case Recurrence.biweekly:
+      return _everyNDays(current, pivot, 14);
+    case Recurrence.monthly:
+      // If the current occurrence sits on the last day of its month the series
+      // is anchored to month-end, so Jan 31 -> Feb 28 -> Mar 31 instead of
+      // drifting to Mar 28. This is inferred from the persisted civil date,
+      // never from the device clock.
+      final monthEnd = current.isMonthEnd;
+      var index =
+          (pivot.year - current.year) * 12 + pivot.month - current.month;
+      if (index < 0) index = 0;
+      for (var guard = 0; guard < 2400; guard++) {
+        final candidate = current.addMonths(index, monthEnd: monthEnd);
+        if (candidate.isAfter(pivot)) return candidate;
+        index++;
+      }
+      return null;
+    case Recurrence.yearly:
+      var index = pivot.year - current.year;
+      if (index < 0) index = 0;
+      for (var guard = 0; guard < 400; guard++) {
+        final candidate = current.addYears(index);
+        if (candidate.isAfter(pivot)) return candidate;
+        index++;
+      }
+      return null;
+    default:
+      return null;
+  }
+}
+
+CivilDate _everyNDays(CivilDate current, CivilDate pivot, int step) {
+  final distance = _civilDaysBetween(current, pivot);
+  var index = distance <= 0 ? 0 : distance ~/ step;
+  var candidate = current.addDays(index * step);
+  if (!candidate.isAfter(pivot)) {
+    index++;
+    candidate = current.addDays(index * step);
+  }
+  return candidate;
+}
+
+int _civilDaysBetween(CivilDate from, CivilDate to) => DateTime.utc(
+  to.year,
+  to.month,
+  to.day,
+).difference(DateTime.utc(from.year, from.month, from.day)).inDays;
+
+CivilDate? _nextMonthlyWeekday(
+  RecurrenceSpec spec,
+  CivilDate pivot,
+  Set<String> excluded,
+) {
+  final ordinal = spec.ordinal;
+  final weekday = spec.weekday;
+  if (ordinal == null || weekday == null) return null;
+
+  var cursor = CivilDate(pivot.year, pivot.month, 1);
+  for (var guard = 0; guard < 2400; guard++) {
+    final candidate = _monthlyWeekdayInMonth(
+      cursor.year,
+      cursor.month,
+      ordinal,
+      weekday,
+    );
+    if (candidate != null &&
+        candidate.isAfter(pivot) &&
+        !excluded.contains(candidate.key)) {
+      return candidate;
+    }
+    cursor = cursor.addMonths(1);
+  }
+  return null;
+}
+
+CivilDate? _monthlyWeekdayInMonth(
+  int year,
+  int month,
+  int ordinal,
+  int weekday,
+) {
+  final daysInMonth = DateTime.utc(year, month + 1, 0).day;
+  if (ordinal == -1) {
+    for (var day = daysInMonth; day >= 1; day--) {
+      if (DateTime.utc(year, month, day).weekday == weekday) {
+        return CivilDate(year, month, day);
+      }
+    }
+    return null;
+  }
+  final firstWeekday = DateTime.utc(year, month, 1).weekday;
+  final offset = (weekday - firstWeekday + 7) % 7;
+  final day = 1 + offset + (ordinal - 1) * 7;
+  if (day > daysInMonth) return null;
+  return CivilDate(year, month, day);
+}
+
+DateTime _nextInstant(DateTime due, String rule, DateTime completedAt) {
+  final utc = due.isUtc;
+  final pivot = due.isAfter(completedAt) ? due : completedAt;
+  final startView = utc ? due.toUtc() : due.toLocal();
+  final pivotView = utc ? pivot.toUtc() : pivot.toLocal();
+  final next = Recurrence.next(startView, rule, from: pivotView);
+  if (next == null) {
+    throw StateError('Recurrence produced no successor for a recurring task.');
+  }
+  // Recurrence.next builds local DateTime values. Rebuild the result in the
+  // stored representation so a UTC instant stays UTC and its precision is not
+  // silently reinterpreted in the process zone.
+  if (utc) {
+    return DateTime.utc(
+      next.year,
+      next.month,
+      next.day,
+      next.hour,
+      next.minute,
+      next.second,
+      next.millisecond,
+      next.microsecond,
+    );
+  }
+  return next;
+}
+
+DateTime _projectCivilDate(CivilDate date, DateTime template) {
+  if (template.isUtc) {
+    return DateTime.utc(
+      date.year,
+      date.month,
+      date.day,
+      template.hour,
+      template.minute,
+      template.second,
+      template.millisecond,
+      template.microsecond,
+    );
+  }
+  return DateTime(
+    date.year,
+    date.month,
+    date.day,
+    template.hour,
+    template.minute,
+    template.second,
+    template.millisecond,
+    template.microsecond,
+  );
 }
 
 /// Scheduling semantics shared by the Tasks screen, filters and reminders.

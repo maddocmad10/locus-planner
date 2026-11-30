@@ -56,14 +56,62 @@ class MobileSyncStatus {
     this.host,
     this.lastSync,
     this.needsRepair = false,
+    this.peerId,
+    this.epoch,
   });
   final bool paired;
   final String? host;
   final DateTime? lastSync;
 
+  /// The peer identity and epoch proven by this pairing. Null when unpaired,
+  /// and deliberately not taken from another peer's recorded exchange.
+  final String? peerId;
+  final String? epoch;
+
   /// This phone paired with an earlier version that used plain HTTP. It has no
   /// pinned certificate, so it must pair again.
   final bool needsRepair;
+}
+
+/// Typed bootstrap outcome. `reviewRequired` is an expected, actionable state
+/// (staged local-only rows need a decision), not an operation failure, so it
+/// must never be recorded as `failed`.
+enum SyncBootstrapStatus { complete, partial, reviewRequired }
+
+class SyncBootstrapResult implements Exception {
+  const SyncBootstrapResult._({
+    required this.status,
+    required this.stagedCount,
+    required this.message,
+  });
+
+  const SyncBootstrapResult.reviewRequired(int stagedCount)
+    : this._(
+        status: SyncBootstrapStatus.reviewRequired,
+        stagedCount: stagedCount,
+        message:
+            'Local-only items need reconciliation before the snapshot '
+            'can finish.',
+      );
+
+  const SyncBootstrapResult.partial({int stagedCount = 0})
+    : this._(
+        status: SyncBootstrapStatus.partial,
+        stagedCount: stagedCount,
+        message: 'The initial snapshot continues from its saved position.',
+      );
+
+  final SyncBootstrapStatus status;
+  final int stagedCount;
+  final String message;
+
+  bool get reviewRequired => status == SyncBootstrapStatus.reviewRequired;
+
+  @override
+  String toString() => stagedCount == 0
+      ? message
+      : '$message ($stagedCount staged item'
+            '${stagedCount == 1 ? '' : 's'}).';
 }
 
 /// Where the bearer token is kept. Production uses Keystore-backed secure
@@ -149,7 +197,17 @@ class MobileSyncClient {
   static const _epochKey = 'locus.sync.server_epoch';
   static const _tokenExpiryKey = 'locus.sync.token_expires';
   static const _peerIdKey = 'locus.sync.peer_device_id';
+  static const _bootstrapReasonKey = 'locus.sync.bootstrap_reason';
+  static const _priorEpochKey = 'locus.sync.prior_epoch';
   static const _epochHeader = 'X-Locus-Epoch';
+
+  /// Kept separate from the receipt warning: an older desktop can support
+  /// change receipts but not portable completion slots, and vice versa.
+  static const _completionSlotsMissingKey =
+      'locus.sync.peer_completion_slots_missing';
+  static const _recurrenceSpecMissingKey =
+      'locus.sync.peer_recurrence_spec_missing';
+  static const _lastSyncKey = 'locus.sync.last_sync';
   static const _maxBatch = 100;
   // Keep requests comfortably below the desktop server's 1 MiB body limit.
   static const _maxBatchBytes = 512 * 1024;
@@ -165,13 +223,16 @@ class MobileSyncClient {
     final token = await _tokenStore.read();
     final host = prefs.getString(_hostKey);
     final pin = prefs.getString(_pinKey);
-    final last = prefs.getString('locus.sync.last_sync');
+    final last = prefs.getString(_lastSyncKey);
     final hasCredentials = token != null && token.isNotEmpty && host != null;
+    final paired = hasCredentials && pin != null;
     return MobileSyncStatus(
-      paired: hasCredentials && pin != null,
+      paired: paired,
       needsRepair: hasCredentials && pin == null,
       host: host,
-      lastSync: last == null ? null : DateTime.tryParse(last),
+      lastSync: paired && last != null ? DateTime.tryParse(last) : null,
+      peerId: paired ? prefs.getString(_peerIdKey) : null,
+      epoch: paired ? prefs.getString(_epochKey) : null,
     );
   }
 
@@ -237,11 +298,14 @@ class MobileSyncClient {
     await prefs.setString(_pinKey, pin);
     await prefs.remove(_snapshotKey);
     await prefs.remove(_remoteCursorKey);
+    await prefs.remove(_lastSyncKey);
     await prefs.setInt(_pushedCursorKey, 0);
     await _storeEpoch(prefs, result['epoch']);
     if (result['serverDeviceId'] is String) {
       await prefs.setString(_peerIdKey, result['serverDeviceId'] as String);
     }
+    await prefs.setString(_bootstrapReasonKey, 'first_pair');
+    await prefs.remove(_priorEpochKey);
     final expires = result['tokenExpiresAt'];
     if (expires is String) {
       await prefs.setString(_tokenExpiryKey, expires);
@@ -266,6 +330,7 @@ class MobileSyncClient {
     await prefs.remove(_pushedCursorKey);
     await prefs.remove(_epochKey);
     await prefs.remove(_peerIdKey);
+    await prefs.remove(_lastSyncKey);
   }
 
   /// Clears this phone's outbox while it has no desktop to send changes to.
@@ -306,25 +371,32 @@ class MobileSyncClient {
       return 'This database was restored. Pair this phone with the desktop '
           'again using the QR code in desktop Settings.';
     }
+    // Bind failure status to the pairing that started this exchange. If the
+    // user re-pairs while a request is awaiting a reply, the old peer must not
+    // receive the new pairing's result.
+    final prefs = await SharedPreferences.getInstance();
+    final startedPeerId = prefs.getString(_peerIdKey);
+    final startedEpoch = prefs.getString(_epochKey);
     try {
-      return await _syncRecovering();
+      return await _syncRecovering(expectedPeerId: startedPeerId);
     } catch (error) {
-      await _recordFailedExchange();
+      if (error is! SyncBootstrapResult) {
+        await _recordFailedExchange(peerId: startedPeerId, epoch: startedEpoch);
+      }
       if (!_mayHaveMoved(error)) rethrow;
       final moved = await _rediscoverDesktop();
       if (moved == null) rethrow;
-      final message = await _syncRecovering();
+      final message = await _syncRecovering(expectedPeerId: startedPeerId);
       return '$message The desktop is now at $moved; the saved address was '
           'updated.';
     }
   }
 
-  Future<void> _recordFailedExchange() async {
+  Future<void> _recordFailedExchange({String? peerId, String? epoch}) async {
+    if (peerId == null || peerId.isEmpty || epoch == null || epoch.isEmpty) {
+      return;
+    }
     try {
-      final prefs = await SharedPreferences.getInstance();
-      final epoch = prefs.getString(_epochKey);
-      final peerId = prefs.getString(_peerIdKey);
-      if (epoch == null || epoch.isEmpty || peerId == null) return;
       await SyncReceiptStore(_db).recordExchangeOutcome(
         peerId: peerId,
         epoch: epoch,
@@ -379,31 +451,53 @@ class MobileSyncClient {
     return '${found.host}:${found.port}';
   }
 
-  Future<String> _syncRecovering() async {
+  Future<String> _syncRecovering({String? expectedPeerId}) async {
     try {
       return await _syncOnce();
-    } on SyncResyncRequired {
-      // The desktop was reset or pruned past this phone's position. Forget the
-      // old position and start over from a snapshot; local changes are pushed
-      // back, so nothing on the phone is lost. One retry only.
+    } on SyncResyncRequired catch (error) {
+      // The desktop was reset or pruned past this phone's position. Record why
+      // before clearing cursors so the replacement capture can classify rows.
       final prefs = await SharedPreferences.getInstance();
       final epoch = prefs.getString(_epochKey);
       final peerId = prefs.getString(_peerIdKey);
-      if (epoch != null && epoch.isNotEmpty && peerId != null) {
-        await SyncReceiptStore(
-          _db,
-        ).resetPeerForResync(peerId: peerId, epoch: epoch);
+      final reason = error.reason == 'epoch_mismatch'
+          ? 'epoch_reset'
+          : 'pruned_history';
+      final samePairing =
+          expectedPeerId == null || peerId == null || peerId == expectedPeerId;
+      if (samePairing && peerId != null) {
+        await prefs.setString(_bootstrapReasonKey, reason);
+        if (epoch != null && epoch.isNotEmpty) {
+          await prefs.setString(_priorEpochKey, epoch);
+        }
       }
-      await prefs.remove(_snapshotKey);
-      await prefs.remove(_remoteCursorKey);
-      await prefs.remove(_epochKey);
+      if (samePairing && epoch != null && epoch.isNotEmpty && peerId != null) {
+        await SyncReceiptStore(_db).resetPeerForResync(
+          peerId: peerId,
+          epoch: epoch,
+          bootstrapReason: reason,
+          priorEpoch: epoch,
+        );
+      }
+      if (samePairing) {
+        await prefs.remove(_snapshotKey);
+        await prefs.remove(_remoteCursorKey);
+        await _storeEpoch(prefs, null, expectedPeerId: expectedPeerId);
+      }
       final message = await _syncOnce();
       return '$message The desktop data was reset or replaced, so everything '
           'was re-synced.';
     }
   }
 
-  Future<void> _storeEpoch(SharedPreferences prefs, Object? epoch) async {
+  Future<void> _storeEpoch(
+    SharedPreferences prefs,
+    Object? epoch, {
+    String? expectedPeerId,
+  }) async {
+    if (expectedPeerId != null) {
+      if (prefs.getString(_peerIdKey) != expectedPeerId) return;
+    }
     if (epoch is String && epoch.isNotEmpty) {
       await prefs.setString(_epochKey, epoch);
     } else {
@@ -447,12 +541,6 @@ class MobileSyncClient {
     await _maybeRotateToken(host, prefs);
 
     final status = await _serverStatus(host);
-    if (status?['features'] is List &&
-        !(status!['features'] as List).contains(
-          LanSyncServer.featureCompletionSlots,
-        )) {
-      await _db.setSetting(AppDatabase.syncPeerUpdateNeededSettingKey, '1');
-    }
     final deviceId = await _db.ensureDeviceIdentity();
     final receiptStore = SyncReceiptStore(_db);
     var epoch =
@@ -470,9 +558,56 @@ class MobileSyncClient {
         'before syncing; local work is kept.',
       );
     }
+
+    // Capabilities belong to this exact peer/epoch. A missing status route is
+    // recorded as unknown, not as a peer without features.
+    final reportedFeatures = status?['features'] is List
+        ? (status!['features'] as List).whereType<String>().toSet()
+        : null;
+    if (epoch.isNotEmpty) {
+      final priorCapabilities = await receiptStore.peerCapabilities(
+        peerId: peerId,
+        epoch: epoch,
+      );
+      if (reportedFeatures == null) {
+        await receiptStore.recordPeerFeaturesUnavailable(
+          peerId: peerId,
+          epoch: epoch,
+        );
+      } else {
+        await receiptStore.recordPeerFeatures(
+          peerId: peerId,
+          epoch: epoch,
+          features: reportedFeatures,
+        );
+        if (!priorCapabilities.known ||
+            !_sameFeatures(priorCapabilities.features, reportedFeatures)) {
+          // A peer update or a changed feature set may make unsupported
+          // repairs retryable.
+          await receiptStore.requeueRepairsForCapabilityChange(
+            peerId: peerId,
+            epoch: epoch,
+          );
+        }
+      }
+    }
+    final completionSlotsSupported =
+        reportedFeatures != null &&
+        reportedFeatures.contains(LanSyncServer.featureCompletionSlots);
+    final recurrenceSpecSupported =
+        reportedFeatures != null &&
+        reportedFeatures.contains(LanSyncServer.featureRecurrenceSpec);
+    await _db.setSetting(
+      _completionSlotsMissingKey,
+      reportedFeatures != null && !completionSlotsSupported ? '1' : '0',
+    );
+    await _db.setSetting(
+      _recurrenceSpecMissingKey,
+      reportedFeatures != null && !recurrenceSpecSupported ? '1' : '0',
+    );
     var pushPartial = false;
     var pullPartial = false;
-    var attention = false;
+    var recurrenceHeld = false;
     var requested = 0;
     var accounted = 0;
 
@@ -484,15 +619,23 @@ class MobileSyncClient {
         peerId: peerId,
         epoch: epoch,
       );
-      if (session == null) {
+      final bootstrapReason =
+          prefs.getString(_bootstrapReasonKey) ??
+          (prefs.getString(_peerIdKey) == null
+              ? 'first_pair'
+              : 'pruned_history');
+      final priorEpoch = prefs.getString(_priorEpochKey);
+      Future<void> createCapture() async {
         final snapshotId = 'snap_${AppClock.now().microsecondsSinceEpoch}';
         await receiptStore.captureSnapshot(
           snapshotId: snapshotId,
           peerId: peerId,
           epoch: epoch,
           // A new bootstrap has no trusted pre-deletion checkpoint on the
-          // phone, so phone-only rows must be reviewed rather than uploaded.
+          // phone, so unexplained phone-only rows may need review.
           trustedBaselineServerMs: null,
+          bootstrapReason: bootstrapReason,
+          priorEpoch: priorEpoch,
           readInventory: () async {
             final localState = await SyncChangeApplier.readFullState(_db);
             final captured =
@@ -523,6 +666,8 @@ class MobileSyncClient {
             return captured;
           },
         );
+        await prefs.remove(_bootstrapReasonKey);
+        await prefs.remove(_priorEpochKey);
         session = await receiptStore.latestSnapshotSession(
           peerId: peerId,
           epoch: epoch,
@@ -532,14 +677,44 @@ class MobileSyncClient {
         }
       }
 
-      final snapshotId = session['snapshot_id'] as String;
-      var sessionEpoch = '${session['epoch']}';
-      var snapshotCursor = session['remote_cursor'] is int
-          ? session['remote_cursor'] as int
+      if (session == null) {
+        await createCapture();
+      } else {
+        final currentSession = session!;
+        if ((currentSession['capture_complete'] as int? ?? 0) != 1) {
+          // A schema-29 capture or an interrupted upload cannot prove its
+          // inventory. Retire it, preserve approved evidence, and recapture
+          // from one consistent local read.
+          final oldSnapshotId = currentSession['snapshot_id'] as String;
+          await receiptStore.retireSnapshotSessions(
+            peerId: peerId,
+            epoch: epoch,
+            reason: 'legacy_recapture',
+          );
+          await createCapture();
+          final recaptured = session;
+          if (recaptured == null) {
+            throw StateError('Could not stage the initial sync snapshot.');
+          }
+          await receiptStore.carryRecoveryEvidence(
+            fromSnapshotId: oldSnapshotId,
+            toSnapshotId: recaptured['snapshot_id'] as String,
+          );
+        }
+      }
+      final activeSession = session;
+      if (activeSession == null) {
+        throw StateError('Could not stage the initial sync snapshot.');
+      }
+
+      final snapshotId = activeSession['snapshot_id'] as String;
+      var sessionEpoch = '${activeSession['epoch']}';
+      var snapshotCursor = activeSession['remote_cursor'] is int
+          ? activeSession['remote_cursor'] as int
           : null;
-      var after = session['resume_token'] as String?;
+      var after = activeSession['resume_token'] as String?;
       var offset = 0;
-      if (session['phase'] != 'upload') {
+      if (activeSession['phase'] != 'upload') {
         var snapshotPages = 0;
         while (true) {
           snapshotPages++;
@@ -580,7 +755,7 @@ class MobileSyncClient {
             );
           }
           snapshotCursor = cursor;
-          await _storeEpoch(prefs, sessionEpoch);
+          await _storeEpoch(prefs, sessionEpoch, expectedPeerId: peerId);
           final page = raw.cast<Map<String, dynamic>>();
           final pageKeys = <String>{};
           for (final change in page) {
@@ -649,14 +824,23 @@ class MobileSyncClient {
         phase: 'upload',
       );
 
-      final baseline = session['trusted_baseline_server_ms'];
+      final baseline = activeSession['trusted_baseline_server_ms'];
       final horizon = status?['tombstoneHorizonMs'] is int
           ? status!['tombstoneHorizonMs'] as int
           : null;
-      final ambiguousHistory =
-          horizon != null &&
-          horizon > 0 &&
-          (baseline is! int || baseline < horizon);
+      final sessionBootstrapReason =
+          activeSession['bootstrap_reason'] as String? ?? 'first_pair';
+      final uncertainHistory = sessionBootstrapReason != 'first_pair';
+      final ambiguousHistory = sessionBootstrapReason == 'explicit_restore'
+          ? false
+          : uncertainHistory
+          ? horizon == null ||
+                horizon <= 0 ||
+                baseline is! int ||
+                baseline < horizon
+          : horizon != null &&
+                horizon > 0 &&
+                (baseline is! int || baseline < horizon);
       if (ambiguousHistory) {
         final capturedItems = await receiptStore.snapshotItems(snapshotId);
         for (final item in capturedItems) {
@@ -676,12 +860,20 @@ class MobileSyncClient {
             final digest = payload is Map
                 ? sha256.convert(utf8.encode(jsonEncode(payload))).toString()
                 : null;
+            final counter = payload is Map && payload['hlc_counter'] is int
+                ? payload['hlc_counter'] as int
+                : 0;
+            final writer = decoded['deviceId'] is String
+                ? decoded['deviceId'] as String
+                : null;
             await receiptStore.markSnapshotItem(
               snapshotId: snapshotId,
               changeId: item['change_id'] as String,
               disposition: 'review',
-              reason: 'phone_only_after_reset',
+              reason: 'phone_only_$bootstrapReason',
               reviewedRevision: revision is int ? revision : null,
+              reviewedCounter: counter,
+              reviewedWriter: writer,
               reviewedDigest: digest,
             );
           }
@@ -710,6 +902,13 @@ class MobileSyncClient {
           host.resolve('/api/v1/changes/apply'),
           body: {'changes': batch},
         );
+        await _noteReceiptSupport(
+          response,
+          batch,
+          peerId: peerId,
+          epoch: epoch,
+          receiptStore: receiptStore,
+        );
         final outcomes = _readReceipts(response, batch);
         final needsAttention = outcomes.values.any(
           (outcome) =>
@@ -718,7 +917,7 @@ class MobileSyncClient {
         await _recordPushReceipts(
           receiptStore,
           peerId: peerId,
-          epoch: sessionEpoch,
+          epoch: epoch,
           changes: batch,
           outcomes: outcomes,
           clean: !needsAttention,
@@ -750,29 +949,30 @@ class MobileSyncClient {
           .where((item) => item['disposition'] == 'review')
           .length;
       if (reviewCount > 0) {
+        // Review is a typed, actionable bootstrap state, not an operation
+        // failure. The durable summary keeps the staged row count so the
+        // status survives a restart.
         await receiptStore.recordExchangeOutcome(
           peerId: peerId,
-          epoch: sessionEpoch,
+          epoch: epoch,
           outcome: SyncExchangeOutcome.attention,
-          requested: items.length,
-          accounted: items.length - reviewCount,
+          requested: reviewCount,
+          accounted: 0,
           errorCode: 'snapshot_review',
         );
-        throw StateError(
-          '$reviewCount local-only item'
-          '${reviewCount == 1 ? '' : 's'} need reconciliation before the '
-          'snapshot can finish.',
-        );
+        throw SyncBootstrapResult.reviewRequired(reviewCount);
       }
       await receiptStore.completeSnapshotSession(snapshotId);
       await receiptStore.noteExchange(
         peerId: peerId,
-        epoch: sessionEpoch,
+        epoch: epoch,
         direction: 'pull',
         cursor: snapshotCursor,
       );
-      await prefs.setInt(_remoteCursorKey, snapshotCursor!);
-      await prefs.setBool(_snapshotKey, true);
+      if (_pairingStillCurrent(prefs, peerId)) {
+        await prefs.setInt(_remoteCursorKey, snapshotCursor!);
+        await prefs.setBool(_snapshotKey, true);
+      }
     }
 
     final store = await _storeOrNull();
@@ -817,17 +1017,31 @@ class MobileSyncClient {
             };
           })
           .toList(growable: false);
-      for (final batch in _splitIntoBatches(changes)) {
+      var sendableChanges = changes;
+      if (reportedFeatures != null && !recurrenceSpecSupported) {
+        final held = changes.where(_hasRichRecurrence).toList(growable: false);
+        if (held.isNotEmpty) {
+          recurrenceHeld = true;
+          sendableChanges = changes
+              .where((change) => !_hasRichRecurrence(change))
+              .toList(growable: false);
+        }
+      }
+      if (sendableChanges.isEmpty) break pushLoop;
+      for (final batch in _splitIntoBatches(sendableChanges)) {
         final response = await _request(
           'POST',
           host.resolve('/api/v1/changes/apply'),
           body: {'changes': batch},
         );
-        final outcomes = _readReceipts(response, batch);
-        await _db.setSetting(
-          AppDatabase.syncPeerUpdateNeededSettingKey,
-          response['receipts'] is List ? '0' : '1',
+        await _noteReceiptSupport(
+          response,
+          batch,
+          peerId: peerId,
+          epoch: epoch,
+          receiptStore: receiptStore,
         );
+        final outcomes = _readReceipts(response, batch);
         final expectedIds = [
           for (final change in batch)
             if (change['changeId'] is String) change['changeId'] as String,
@@ -838,10 +1052,6 @@ class MobileSyncClient {
           if (changeId == null || !outcomes.containsKey(changeId)) break;
           answeredPrefix.add(change);
         }
-        final rejected = outcomes.values.any(
-          (outcome) =>
-              outcome.outcome == 'rejected' || outcome.outcome == 'unsupported',
-        );
         final prefixCursor = answeredPrefix.isEmpty
             ? null
             : answeredPrefix.last['id'] as int?;
@@ -856,7 +1066,6 @@ class MobileSyncClient {
         );
         requested += expectedIds.length;
         accounted += answeredPrefix.length;
-        if (rejected) attention = true;
         // A confirmed outcome is durable even when it was rejected: the repair
         // record keeps the original revision for review.
         final confirmed = <int>{
@@ -876,29 +1085,37 @@ class MobileSyncClient {
           // sends it again instead of silently skipping it.
           if (prefixCursor != null) {
             pushed = prefixCursor;
-            await prefs.setInt(_pushedCursorKey, pushed);
+            if (_pairingStillCurrent(prefs, peerId)) {
+              await prefs.setInt(_pushedCursorKey, pushed);
+            }
           }
           pushPartial = true;
           pushedCount += answeredPrefix.length;
           break pushLoop;
         }
         pushed = prefixCursor!;
-        await prefs.setInt(_pushedCursorKey, pushed);
+        if (_pairingStillCurrent(prefs, peerId)) {
+          await prefs.setInt(_pushedCursorKey, pushed);
+        }
         pushedCount += answeredPrefix.length;
       }
     }
 
-    // Retry durable repairs with the exact original envelope. A missing
-    // parent often arrives in this same exchange, so this runs after the
-    // normal outbox push.
-    if (await _retryPushRepairs(
+    // A dependency may have arrived in this same exchange. Requeue only rows
+    // blocked on it, then let the scheduler claim what is due under its budget.
+    await receiptStore.requeueRepairs(
+      peerId: peerId,
+      epoch: epoch,
+      direction: 'push',
+      reasonCode: 'missing_parent',
+    );
+    // Retry durable repairs with the exact original envelope.
+    await _retryPushRepairs(
       host: host,
       peerId: peerId,
       epoch: epoch,
       receiptStore: receiptStore,
-    )) {
-      attention = true;
-    }
+    );
 
     var remoteCursor = await _initialCursor(
       receiptStore: receiptStore,
@@ -920,10 +1137,13 @@ class MobileSyncClient {
       if (raw is! List || next is! int) {
         throw const FormatException('Invalid changes response from desktop.');
       }
-      if (prefs.getString(_epochKey) == null) {
-        await _storeEpoch(prefs, response['epoch']);
+      if (epoch.isEmpty && response['epoch'] is String) {
+        epoch = response['epoch'] as String;
+        await _storeEpoch(prefs, epoch, expectedPeerId: peerId);
       }
-      final pageEpoch = prefs.getString(_epochKey) ?? '';
+      // Stay bound to the epoch this exchange started with. Re-reading prefs
+      // here would let a concurrent re-pair relabel this page to a new peer.
+      final pageEpoch = epoch;
       final changes = _prepareChanges(
         raw.cast<Map<String, dynamic>>(),
         peerId: peerId,
@@ -946,7 +1166,6 @@ class MobileSyncClient {
         pulledCount += changes.length;
         requested += changes.length;
         accounted += changes.length;
-        if (pageNeedsAttention) attention = true;
       }
       remoteCursor = next;
       if (response['serverTimeMs'] is int) {
@@ -964,7 +1183,9 @@ class MobileSyncClient {
         cursor: remoteCursor,
         errorCode: pageNeedsAttention ? 'changes_need_attention' : null,
       );
-      await prefs.setInt(_remoteCursorKey, remoteCursor);
+      if (_pairingStillCurrent(prefs, peerId)) {
+        await prefs.setInt(_remoteCursorKey, remoteCursor);
+      }
       await _request(
         'POST',
         host.resolve('/api/v1/changes/ack'),
@@ -974,13 +1195,18 @@ class MobileSyncClient {
       if (pullPages == 19) pullPartial = true;
     }
 
-    if (await _retryPullRepairs(
+    // Pulled rows may have supplied a missing parent for a blocked repair.
+    await receiptStore.requeueRepairs(
+      peerId: peerId,
+      epoch: epoch,
+      direction: 'pull',
+      reasonCode: 'missing_parent',
+    );
+    await _retryPullRepairs(
       peerId: peerId,
       epoch: epoch,
       receiptStore: receiptStore,
-    )) {
-      attention = true;
-    }
+    );
 
     var downloadedCount = 0;
     if (status != null && store != null) {
@@ -991,16 +1217,17 @@ class MobileSyncClient {
       peerId: peerId,
       epoch: epoch,
     );
-    final reviewCount = await SnapshotReconciliationService(_db).reviewCount();
-    final clean =
-        !pushPartial &&
-        !pullPartial &&
-        !attention &&
-        openRepairs == 0 &&
-        reviewCount == 0;
+    final reviewCount = await SnapshotReconciliationService(
+      _db,
+    ).reviewCount(peerId: peerId, epoch: epoch);
+    // Only durable, still-actionable work blocks a clean checkpoint. A repair
+    // that was rejected and then successfully retried in this same exchange no
+    // longer blocks it.
+    final actionable = openRepairs > 0 || reviewCount > 0 || recurrenceHeld;
+    final clean = !pushPartial && !pullPartial && !actionable;
     final outcome = clean
         ? SyncExchangeOutcome.clean
-        : (attention || openRepairs > 0 || reviewCount > 0)
+        : actionable
         ? SyncExchangeOutcome.attention
         : SyncExchangeOutcome.partial;
     await receiptStore.recordExchangeOutcome(
@@ -1018,10 +1245,9 @@ class MobileSyncClient {
           ? 'exchange_partial'
           : 'exchange_needs_attention',
     );
-    await prefs.setString(
-      'locus.sync.last_sync',
-      AppClock.now().toIso8601String(),
-    );
+    if (_pairingStillCurrent(prefs, peerId)) {
+      await prefs.setString(_lastSyncKey, AppClock.now().toIso8601String());
+    }
     final attachmentNote = uploadedCount == 0 && downloadedCount == 0
         ? ''
         : ', $uploadedCount files uploaded, $downloadedCount downloaded';
@@ -1066,6 +1292,14 @@ class MobileSyncClient {
       cursor: legacy,
     );
     return legacy;
+  }
+
+  bool _hasRichRecurrence(Map<String, dynamic> change) {
+    if (change['operation'] != 'upsert') return false;
+    final payload = change['payload'];
+    if (payload is! Map) return false;
+    final spec = payload['recurrence_spec'];
+    return spec is String && spec.trim().isNotEmpty;
   }
 
   /// Splits changes by both row count and encoded request size. The size
@@ -1332,59 +1566,68 @@ class MobileSyncClient {
     required String epoch,
     required SyncReceiptStore receiptStore,
   }) async {
-    final repairs = await receiptStore.openRepairPayloads(
+    final claims = await receiptStore.claimRepairs(
       peerId: peerId,
       epoch: epoch,
       direction: 'push',
     );
-    if (repairs.isEmpty) return false;
+    if (claims.isEmpty) return false;
     var unresolved = false;
+    final byChangeId = <String, SyncRepairClaim>{};
+    final repairs = <Map<String, dynamic>>[];
+    for (final claim in claims) {
+      final envelope = claim.decodeEnvelope();
+      if (envelope == null) {
+        unresolved = true;
+        await receiptStore.markRepairMalformed(claim);
+        continue;
+      }
+      byChangeId[claim.changeId] = claim;
+      repairs.add(envelope);
+    }
     for (final batch in _splitIntoBatches(repairs)) {
       final response = await _request(
         'POST',
         host.resolve('/api/v1/changes/apply'),
         body: {'changes': batch},
       );
+      await _noteReceiptSupport(
+        response,
+        batch,
+        peerId: peerId,
+        epoch: epoch,
+        receiptStore: receiptStore,
+      );
       final outcomes = _readReceipts(response, batch);
-      final now = AppClock.now().millisecondsSinceEpoch;
       for (final change in batch) {
         final changeId = change['changeId'] as String?;
-        if (changeId == null) continue;
+        final claim = changeId == null ? null : byChangeId[changeId];
+        if (claim == null) continue;
         final outcome = outcomes[changeId];
         if (outcome == null) {
+          // The reply did not account for this envelope. Keep the repair open;
+          // its claim lease expires on its own, so the next pass can retry.
           unresolved = true;
+          await receiptStore.deferRepair(
+            claim,
+            reasonCode: 'no_receipt',
+            incrementAttempts: false,
+          );
           continue;
         }
         final needsAttention =
             outcome.outcome == 'rejected' || outcome.outcome == 'unsupported';
         if (needsAttention) {
           unresolved = true;
-          await _db.customStatement(
-            'UPDATE sync_rejected_changes SET attempts = attempts + 1, '
-            'last_seen_ms = ?, last_attempt_ms = ?, reason_code = ?, '
-            'capability_version = CASE WHEN ? = 1 THEN ? '
-            'ELSE capability_version END '
-            'WHERE peer_id = ? AND epoch = ? AND direction = ? '
-            'AND change_id = ? AND resolved_ms IS NULL',
-            [
-              now,
-              now,
-              outcome.reason ?? 'rejected',
-              outcome.outcome == 'unsupported' ? 1 : 0,
-              SyncReceiptStore.currentCapabilityVersion,
-              peerId,
-              epoch,
-              'push',
-              changeId,
-            ],
+          await receiptStore.deferRepair(
+            claim,
+            reasonCode: outcome.reason ?? 'rejected',
+            capabilityGated: outcome.outcome == 'unsupported',
           );
         } else {
-          await _db.customStatement(
-            'UPDATE sync_rejected_changes SET resolved_ms = ?, '
-            'resolution_kind = ?, last_attempt_ms = ? '
-            'WHERE peer_id = ? AND epoch = ? AND direction = ? '
-            'AND change_id = ? AND resolved_ms IS NULL',
-            [now, outcome.outcome, now, peerId, epoch, 'push', changeId],
+          await receiptStore.resolveRepair(
+            claim,
+            resolutionKind: outcome.outcome,
           );
         }
       }
@@ -1405,14 +1648,28 @@ class MobileSyncClient {
     required String epoch,
     required SyncReceiptStore receiptStore,
   }) async {
-    final repairs = await receiptStore.openRepairPayloads(
+    final claims = await receiptStore.claimRepairs(
       peerId: peerId,
       epoch: epoch,
       direction: 'pull',
     );
-    if (repairs.isEmpty) return false;
+    if (claims.isEmpty) return false;
+    var unresolved = false;
+    final byChangeId = <String, SyncRepairClaim>{};
+    final repairs = <Map<String, dynamic>>[];
+    for (final claim in claims) {
+      final envelope = claim.decodeEnvelope();
+      if (envelope == null) {
+        unresolved = true;
+        await receiptStore.markRepairMalformed(claim);
+        continue;
+      }
+      byChangeId[claim.changeId] = claim;
+      repairs.add(envelope);
+    }
+    if (repairs.isEmpty) return unresolved;
     try {
-      await SyncChangeApplier(_db).apply(
+      final result = await SyncChangeApplier(_db).apply(
         repairs,
         receiptContext: SyncReceiptContext(
           peerId: peerId,
@@ -1420,15 +1677,85 @@ class MobileSyncClient {
           direction: 'pull',
         ),
       );
+      final outcomes = {
+        for (final receipt in result.receipts)
+          if (receipt.changeId != null) receipt.changeId!: receipt,
+      };
+      for (final entry in byChangeId.entries) {
+        final receipt = outcomes[entry.key];
+        if (receipt == null) {
+          unresolved = true;
+          await receiptStore.deferRepair(
+            entry.value,
+            reasonCode: 'no_receipt',
+            incrementAttempts: false,
+          );
+          continue;
+        }
+        final needsAttention =
+            receipt.outcome == 'rejected' || receipt.outcome == 'unsupported';
+        if (needsAttention) {
+          unresolved = true;
+          // The applier already counted this rejection once.
+          await receiptStore.deferRepair(
+            entry.value,
+            reasonCode: receipt.reason ?? 'rejected',
+            incrementAttempts: false,
+            capabilityGated: receipt.outcome == 'unsupported',
+          );
+        } else {
+          await receiptStore.resolveRepair(
+            entry.value,
+            resolutionKind: receipt.outcome,
+          );
+        }
+      }
     } catch (_) {
+      for (final claim in byChangeId.values) {
+        await receiptStore.deferRepair(claim, reasonCode: 'apply_failed');
+      }
       return true;
     }
-    return await receiptStore.openRejectionCount(
-          peerId: peerId,
-          epoch: epoch,
-          direction: 'pull',
-        ) >
-        0;
+    return unresolved ||
+        await receiptStore.openRejectionCount(
+              peerId: peerId,
+              epoch: epoch,
+              direction: 'pull',
+            ) >
+            0;
+  }
+
+  /// Receipt support is proven only by an apply response that actually echoes
+  /// a `receipts` array. Exchange outcomes never change this evidence.
+  Future<void> _noteReceiptSupport(
+    Map<String, dynamic> response,
+    List<Map<String, dynamic>> batch, {
+    required String peerId,
+    required String epoch,
+    required SyncReceiptStore receiptStore,
+  }) async {
+    if (response['receipts'] is List) {
+      await receiptStore.recordObservedReceipts(peerId: peerId, epoch: epoch);
+      // Kept for older callers; live status derives receipt support from the
+      // peer/epoch-scoped capability row.
+      await _db.setSetting(AppDatabase.syncPeerUpdateNeededSettingKey, '0');
+      return;
+    }
+    if (batch.isNotEmpty) {
+      await _db.setSetting(AppDatabase.syncPeerUpdateNeededSettingKey, '1');
+    }
+  }
+
+  static bool _sameFeatures(Set<String> a, Set<String> b) {
+    if (a.length != b.length) return false;
+    for (final feature in a) {
+      if (!b.contains(feature)) return false;
+    }
+    return true;
+  }
+
+  bool _pairingStillCurrent(SharedPreferences prefs, String peerId) {
+    return prefs.getString(_peerIdKey) == peerId;
   }
 
   Future<void> _recordPushReceipts(

@@ -11,7 +11,11 @@ class _SyncReconciliationDialog extends ConsumerStatefulWidget {
 class _SyncReconciliationDialogState
     extends ConsumerState<_SyncReconciliationDialog> {
   List<SnapshotReviewItem>? _items;
+  SnapshotReviewScope? _scope;
+  final Map<String, SnapshotReviewToken> _tokens = {};
   final Map<String, String> _decisions = {};
+  final Map<String, ({String type, String id})> _owners = {};
+  final Map<String, List<SnapshotOwnerCandidate>> _candidates = {};
   bool _busy = false;
 
   @override
@@ -22,22 +26,62 @@ class _SyncReconciliationDialogState
 
   Future<void> _load() async {
     final db = ref.read(databaseProvider);
-    final items = await SnapshotReconciliationService(db).reviewItems();
+    final service = SnapshotReconciliationService(db);
+    final scope = await service.activeScope();
+    final items = scope == null
+        ? <SnapshotReviewItem>[]
+        : await service.reviewItems(
+            peerId: scope.peerId,
+            epoch: scope.epoch,
+            snapshotId: scope.snapshotId,
+          );
+    if (!mounted) return;
+    final candidates = <String, List<SnapshotOwnerCandidate>>{};
+    if (scope != null) {
+      for (final item in items) {
+        if (item.entityType == 'attachment' ||
+            item.entityType == 'daily_plan_item' ||
+            item.entityType == 'task_schedule_block') {
+          candidates[item.changeId] = await service.ownerCandidates(item);
+        }
+      }
+    }
     if (!mounted) return;
     setState(() {
+      _scope = scope;
       _items = items;
+      _tokens.clear();
+      _candidates
+        ..clear()
+        ..addAll(candidates);
+      _owners.removeWhere(
+        (key, _) => !items.any((item) => item.changeId == key),
+      );
+      final ids = {for (final item in items) item.changeId};
+      _decisions.removeWhere((key, _) => !ids.contains(key));
       for (final item in items) {
-        _decisions.putIfAbsent(item.changeId, () => 'leave');
+        if (item.reason == 'stale_review' ||
+            !_decisions.containsKey(item.changeId)) {
+          _decisions[item.changeId] = 'leave';
+        }
+        if (item.token != null) _tokens[item.changeId] = item.token!;
       }
     });
   }
 
-  Future<void> _apply() async {
+  Future<void> _apply({bool restoreAll = false}) async {
     setState(() => _busy = true);
     try {
-      final result = await SnapshotReconciliationService(
-        ref.read(databaseProvider),
-      ).resolve(_decisions);
+      final result =
+          await SnapshotReconciliationService(
+            ref.read(databaseProvider),
+          ).resolve(
+            _decisions,
+            scope: _scope,
+            tokens: _tokens,
+            owners: _owners,
+            explicitRestoreAll: restoreAll,
+          );
       if (!mounted) return;
       _message(
         'Recovery queued: ${result.recovered} recovered, '
@@ -54,6 +98,11 @@ class _SyncReconciliationDialogState
     } on SnapshotReviewChangedException catch (error) {
       if (mounted) {
         _message('$error Review the updated items again.');
+        await _load();
+      }
+    } on SnapshotReviewRefreshException catch (error) {
+      if (mounted) {
+        _message('$error Review the refreshed title and choose again.');
         await _load();
       }
     } on SnapshotRecoveryRequiresOwnerException catch (error) {
@@ -98,18 +147,48 @@ class _SyncReconciliationDialogState
                   return ListTile(
                     dense: true,
                     title: Text(item.displayTitle),
-                    subtitle: Text(
-                      [
-                        if ((item.desktopName ?? item.peerId).isNotEmpty)
-                          'Desktop: ${item.desktopName ?? item.peerId}',
-                        item.reason,
-                        if (item.attachmentCount > 0)
-                          '${item.attachmentCount} attachment'
-                              '${item.attachmentCount == 1 ? '' : 's'}',
-                        if (item.childCount > 0)
-                          '${item.childCount} linked row'
-                              '${item.childCount == 1 ? '' : 's'}',
-                      ].join(' · '),
+                    subtitle: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          [
+                            if ((item.desktopName ?? item.peerId).isNotEmpty)
+                              'Desktop: ${item.desktopName ?? item.peerId}',
+                            item.reason,
+                            if (item.attachmentCount > 0)
+                              '${item.attachmentCount} attachment'
+                                  '${item.attachmentCount == 1 ? '' : 's'}',
+                            if (item.childCount > 0)
+                              '${item.childCount} linked row'
+                                  '${item.childCount == 1 ? '' : 's'}',
+                          ].join(' · '),
+                        ),
+                        if (_decisions[item.changeId] == 'recover' &&
+                            (_candidates[item.changeId]?.isNotEmpty ?? false))
+                          DropdownButton<({String type, String id})>(
+                            isDense: true,
+                            hint: const Text('Choose surviving owner'),
+                            value: _owners[item.changeId],
+                            items: [
+                              for (final candidate
+                                  in _candidates[item.changeId]!)
+                                DropdownMenuItem(
+                                  value: (
+                                    type: candidate.type,
+                                    id: candidate.id,
+                                  ),
+                                  child: Text(candidate.label),
+                                ),
+                            ],
+                            onChanged: (value) => setState(() {
+                              if (value == null) {
+                                _owners.remove(item.changeId);
+                              } else {
+                                _owners[item.changeId] = value;
+                              }
+                            }),
+                          ),
+                      ],
                     ),
                     trailing: DropdownButton<String>(
                       value: _decisions[item.changeId] ?? 'leave',
@@ -141,11 +220,19 @@ class _SyncReconciliationDialogState
           child: const Text('Archived'),
         ),
         TextButton(
+          onPressed: _busy || items == null || items.isEmpty
+              ? null
+              : () => _apply(restoreAll: true),
+          child: const Text('Recover all undecided'),
+        ),
+        TextButton(
           onPressed: _busy ? null : () => Navigator.pop(context),
           child: const Text('Cancel'),
         ),
         FilledButton(
-          onPressed: _busy || items == null || items.isEmpty ? null : _apply,
+          onPressed: _busy || items == null || items.isEmpty
+              ? null
+              : () => _apply(),
           child: Text(_busy ? 'Working…' : 'Apply decisions'),
         ),
       ],

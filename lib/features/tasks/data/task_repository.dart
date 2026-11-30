@@ -90,8 +90,13 @@ class TaskRepository {
     final dateKey =
         dueDateKey ??
         (kind == CompletionSlot.dateOnly && dueDate != null
-            ? CompletionSlot.civilDateKey(dueDate)
+            ? CompletionSlot.civilDateKeyFromFields(dueDate)
             : null);
+    final storedDue = CompletionSlot.dueFor(
+      kind: kind,
+      due: dueDate,
+      dateKey: dateKey,
+    );
     final generation =
         undatedGeneration ??
         (kind == CompletionSlot.undated
@@ -99,7 +104,7 @@ class TaskRepository {
             : null);
     final todoId = await _db.addTodoItem(
       title,
-      dueDate,
+      storedDue,
       id: id,
       notes: notes,
       notesFormat: notesFormat,
@@ -143,9 +148,19 @@ class TaskRepository {
       throw ArgumentError('A task cannot be nested inside its own subtask.');
     }
     final existing = await _db.getTodoItem(id);
+    // An undated after-completion series stores only a projected due moment
+    // after it advances. Editing the title must not reinterpret that
+    // projection as a timed occurrence and drop the series back to `instant`.
+    final keepsUndatedSeries =
+        existing?.dueKind == CompletionSlot.undated &&
+        dueDateKey == null &&
+        recurrenceSpec != null &&
+        recurrenceSpec.isNotEmpty;
     final kind =
         dueKind ??
-        (dueDate == null && recurrenceSpec == null && existing != null
+        (keepsUndatedSeries
+            ? CompletionSlot.undated
+            : dueDate == null && recurrenceSpec == null && existing != null
             ? existing.dueKind
             : dueDate == null && recurrenceSpec != null
             ? CompletionSlot.undated
@@ -153,8 +168,13 @@ class TaskRepository {
     final dateKey =
         dueDateKey ??
         (kind == CompletionSlot.dateOnly && dueDate != null
-            ? CompletionSlot.civilDateKey(dueDate)
+            ? CompletionSlot.civilDateKeyFromFields(dueDate)
             : null);
+    final storedDue = CompletionSlot.dueFor(
+      kind: kind,
+      due: dueDate,
+      dateKey: dateKey,
+    );
     final generation =
         undatedGeneration ??
         (kind == CompletionSlot.undated
@@ -166,7 +186,7 @@ class TaskRepository {
       notes: notes,
       notesFormat: notesFormat,
       startDate: startDate,
-      dueDate: dueDate,
+      dueDate: storedDue,
       priority: priority.value,
       tags: TaskTags.encode(tags),
       recurrenceRule: recurrenceRule,
@@ -211,40 +231,36 @@ class TaskRepository {
       return null;
     }
 
-    final nextDue = nextTodoDueDate(
-      dueDate: task.dueDate,
+    // One completion instant supplies both identity/evidence and the successor
+    // calculation. The helper is pure, so a replay cannot move the civil result
+    // by reading the device clock a second time.
+    final completedAt = AppClock.now();
+    final advance = advanceTaskOccurrence(
+      taskId: task.id,
+      slotKind: task.dueKind,
+      slotDateKey: task.dueDateKey,
+      slotDue: task.dueDate,
+      slotGeneration: task.undatedGeneration,
       recurrenceRule: task.recurrenceRule,
       recurrenceSpec: task.recurrenceSpec,
-      now: AppClock.now(),
+      completedAt: completedAt,
+      completedDateKey: CompletionSlot.civilDateKey(completedAt),
     );
-    if (nextDue == null) {
+    final nextDue = advance?.due;
+    if (advance == null) {
       await _db.toggleTodoItem(id, true);
       _cancelReminderFor(task);
       return null;
     }
     _cancelReminderFor(task);
-    final slotKey = occurrenceKeyFor(task);
-    final nextKind = task.dueKind == CompletionSlot.dateOnly
-        ? CompletionSlot.dateOnly
-        : task.dueKind == CompletionSlot.undated
-        ? CompletionSlot.undated
-        : task.dueKind == CompletionSlot.instant
-        ? CompletionSlot.instant
-        : CompletionSlot.legacyInstant;
-    final nextDateKey = nextKind == CompletionSlot.dateOnly
-        ? CompletionSlot.civilDateKey(nextDue)
-        : null;
-    final nextGeneration = nextKind == CompletionSlot.undated
-        ? CompletionSlot.newGeneration()
-        : task.undatedGeneration;
+    final slotKey = advance.completedOccurrenceKey;
 
     // Move the reminder with the due date so a repeating task keeps its lead
     // time instead of firing at the previous occurrence's moment.
-    final shift = task.dueDate == null
+    final shift = task.dueDate == null || nextDue == null
         ? Duration.zero
         : nextDue.difference(task.dueDate!);
     final reminderAt = task.reminderAt?.add(shift);
-    final completedAt = AppClock.now();
     // The due-date advance and its history row must commit together: a crash
     // between them would either lose the completion or show the task as done
     // twice.
@@ -264,9 +280,9 @@ class TaskRepository {
         parentId: task.parentId,
         projectId: task.projectId,
         reminderAt: reminderAt,
-        dueKind: nextKind,
-        dueDateKey: nextDateKey,
-        undatedGeneration: nextGeneration,
+        dueKind: advance.kind,
+        dueDateKey: advance.dueDateKey,
+        undatedGeneration: advance.generation,
       );
       completionId = await _db.addTodoCompletion(
         id: completionIdFor(task.id, slotKey),

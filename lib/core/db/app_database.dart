@@ -202,6 +202,7 @@ class AppDatabase extends _$AppDatabase {
       await _createImportReceiptTables();
       await _createSchema29Stores();
       await _createSchema30Stores();
+      await _createSchema31Stores();
       await _createSyncOutboxTriggers();
     },
     onUpgrade: (Migrator m, int from, int to) async {
@@ -484,6 +485,11 @@ class AppDatabase extends _$AppDatabase {
         // portable completion slots and per-file share retry evidence.
         await _createSchema30Stores(m);
         await _createSyncOutboxTriggers();
+      }
+      if (from < 31 && to >= 31) {
+        // Scoped bootstrap/review evidence, repair scheduling and negotiated
+        // peer capabilities.
+        await _createSchema31Stores(m);
       }
     },
     beforeOpen: (details) async {

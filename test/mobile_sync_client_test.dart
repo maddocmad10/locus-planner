@@ -1,12 +1,14 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:drift/drift.dart' show Variable;
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:locus_planner/core/db/app_database.dart';
 import 'package:locus_planner/core/services/lan_sync_server.dart';
 import 'package:locus_planner/core/services/snapshot_reconciliation_service.dart';
 import 'package:locus_planner/core/services/sync_discovery.dart';
+import 'package:locus_planner/core/services/sync_receipt_store.dart';
 import 'package:locus_planner/core/utils/diary_merge.dart';
 import 'package:locus_planner/features/mobile/data/mobile_sync_client.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -212,6 +214,37 @@ void main() {
     );
   });
 
+  test(
+    'status features and observed receipts are stored for the pairing',
+    () async {
+      await pair();
+      await insertTodo(phone, 'feature-1', 'feature');
+      await client.syncNow();
+
+      final status = await client.status();
+      final caps = await SyncReceiptStore(
+        phone,
+      ).peerCapabilities(peerId: status.peerId!, epoch: status.epoch!);
+      expect(caps.known, isTrue);
+      expect(caps.features, contains(LanSyncServer.featureCompletionSlots));
+      expect(caps.receiptsObserved, isTrue);
+    },
+  );
+
+  test('a genuine socket failure is recorded as failed', () async {
+    await pair();
+    final status = await client.status();
+    await server.stop();
+
+    await expectLater(client.syncNow(), throwsA(isA<SocketException>()));
+
+    final exchange = await SyncReceiptStore(
+      phone,
+    ).latestExchange(peerId: status.peerId, epoch: status.epoch);
+    expect(exchange?.outcome, SyncExchangeOutcome.failed);
+    expect(exchange?.errorCode, 'sync_failed');
+  });
+
   test('syncing before pairing explains what to do', () async {
     await expectLater(client.syncNow(), throwsStateError);
   });
@@ -228,6 +261,44 @@ void main() {
     expect(message, startsWith('Sync complete'));
     expect(await todoCount(phone), 110);
     expect(await todoCount(desktop), 110);
+  });
+
+  test('an interrupted legacy capture is retired and recaptured', () async {
+    await insertTodo(phone, 'legacy-capture', 'Legacy capture');
+    await pair();
+    final prefs = await SharedPreferences.getInstance();
+    final peerId = prefs.getString('locus.sync.peer_device_id');
+    final epoch = prefs.getString('locus.sync.server_epoch');
+    expect(peerId, isNotNull);
+    expect(epoch, isNotNull);
+    final store = SyncReceiptStore(phone);
+    await store.createSnapshotSession(
+      snapshotId: 'legacy-snapshot',
+      peerId: peerId!,
+      epoch: epoch!,
+      phase: 'upload',
+      captureComplete: false,
+    );
+
+    final message = await client.syncNow();
+
+    expect(message, startsWith('Sync complete'));
+    expect(await titles(desktop), ['Legacy capture']);
+    final retired = await phone
+        .customSelect(
+          "SELECT phase FROM snapshot_session WHERE snapshot_id = 'legacy-snapshot'",
+        )
+        .getSingle();
+    expect(retired.read<String>('phase'), 'retired');
+    final active = await phone
+        .customSelect(
+          "SELECT capture_complete FROM snapshot_session "
+          "WHERE peer_id = ? AND epoch = ? AND phase IN "
+          "('capture', 'download', 'upload')",
+          variables: [Variable.withString(peerId), Variable.withString(epoch)],
+        )
+        .getSingleOrNull();
+    expect(active, isNull);
   });
 
   test('a snapshot larger than one page is transferred completely', () async {
@@ -254,7 +325,24 @@ void main() {
       await insertTodo(phone, 'phone-only', 'phone only');
       await pair();
 
-      await expectLater(client.syncNow(), throwsA(isA<StateError>()));
+      await expectLater(
+        client.syncNow(),
+        throwsA(
+          isA<SyncBootstrapResult>().having(
+            (result) => result.reviewRequired,
+            'reviewRequired',
+            isTrue,
+          ),
+        ),
+      );
+
+      final status = await client.status();
+      final exchange = await SyncReceiptStore(
+        phone,
+      ).latestExchange(peerId: status.peerId, epoch: status.epoch);
+      expect(exchange?.outcome, SyncExchangeOutcome.attention);
+      expect(exchange?.errorCode, 'snapshot_review');
+      expect(exchange?.requested, 1);
 
       final rows = await phone
           .customSelect('SELECT entity_id, disposition FROM snapshot_item')
@@ -471,9 +559,21 @@ void main() {
     await desktop.setSetting(AppDatabase.syncEpochSettingKey, 'new-epoch');
     expect(await titles(desktop), isEmpty);
 
-    final message = await client.syncNow();
+    // A desktop reset with no tombstone horizon cannot prove which phone rows
+    // were deleted on the old desktop, so bootstrap asks for a decision
+    // instead of guessing.
+    await expectLater(client.syncNow(), throwsA(isA<SyncBootstrapResult>()));
+    final review = await phone
+        .customSelect(
+          "SELECT change_id FROM snapshot_item "
+          "WHERE disposition = 'review' AND entity_id = 'p1'",
+        )
+        .getSingle();
+    await SnapshotReconciliationService(
+      phone,
+    ).resolve({review.read<String>('change_id'): 'recover'});
 
-    expect(message, contains('re-synced'));
+    await client.syncNow();
     expect(await titles(desktop), ['kept on phone']);
     expect(await titles(phone), ['kept on phone']);
 

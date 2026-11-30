@@ -86,3 +86,21 @@ Record pass / fail / unverified for the exact candidate below.
 | Calendar and import | Truncated refresh keeps the existing meeting; valid empty removes it. 304 freshness and coverage extension, monthly boundaries and skips, stable Today reads. Replay modified CSV imports and an older-peer recurrence edit. |
 | Signed artifacts | Clean checkout with the canonical Android script; inspect AAB and splits, native load-segment and packaging alignment. Encrypted open/sync on 4 KB and 16 KB. Signed Windows installer, publisher, support address and live privacy URL. |
 
+## H — Schema 31 remediation runs
+
+| Run | Evidence |
+| --- | --- |
+| R1 parent/child recovery | Capture parent P, create child C offline, recover P as P2. Live child, flat outbox payload and wire envelope reference P2. Drop the first reply, restart and sync twice: one parent, one attached child, no pending C repair. |
+| R2 scope isolation | Seed A/current, A/old and B/current with the same task ID and both repair directions. Recover only A/current; byte-compare other scopes and replay the original pull envelope against its hash. |
+| R3 review refresh | Edit A after staging A and B; commit B alone. Attempt A with the old token and observe refreshed title/cleared choice. Repeat same-wall-time/different-counter, missing row, and edit-between-preview-and-commit. |
+| R4 impossible owners | Keep a parent and recover its completion: block with both rows/review records intact. Recover a valid parent, reassign an attachment to an existing owner, delete that owner before commit and verify rollback. |
+| R5 bootstrap reason | Paired desktop delete X, phone create Y, replace desktop with horizon zero. X absent, Y recoverable; repeat missing horizon, positive horizon, true first pairing; explicit restore persists. |
+| R6 legacy recapture | Schema-29 local rows plus an interrupted staged capture and no outbox; upgrade 29→30→31, restart twice. Both rows arrive or appear in scoped review. Repeat empty completed capture and partially acknowledged upload. |
+| R7 civil recurrence | Kolkata/UTC before overdue, two process zones, timed midnight, DST, overdue across midnight, undated replay, monthly and legacy history: one history row per closed day and identical successor. |
+| R8 features | Receipts-capable desktop without completion slots: specific warning survives restart; supported edits continue. Upgrade, refresh capabilities, send pending work, one history entry. |
+| R9 repair scheduler | 100 older blocked + eligible 101st, two passes at same wall time; 101st succeeds. Repeat push/pull, tied times, malformed JSON, process death after claim. |
+| R10 active status | Clean A, add A repair, pair B with no history: B shows no prior clean and zero A repairs. Review on B persists after restart; socket failure records failed. |
+| R11 unsupported receipts | Seed old unsupported receipt/envelope for now-handled entity; retry twice after upgrade: one entity, successful receipt, one closed repair. Same-version, NULL-version, hash mismatch, interrupted commit. |
+| R12 clean checkout | Fresh checkout, pinned Flutter, pub get, build_runner, `git check-ignore`, no tracked generated file, encoding/format/analyze/test and both platform builds green. Record SHA. |
+
+

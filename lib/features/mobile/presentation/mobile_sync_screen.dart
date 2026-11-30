@@ -184,30 +184,35 @@ class _SyncScreenState extends ConsumerState<_SyncScreen> {
                     ),
                   ],
                 ),
-                if (status?.lastSync != null)
+                if (durable?.lastAttempt != null)
                   Padding(
                     padding: const EdgeInsets.only(top: 8),
                     child: Text(
-                      'Last sync: ${DateFormat.yMMMd().add_jm().format(status!.lastSync!.toLocal())}',
+                      'Last sync attempt: '
+                      '${DateFormat.yMMMd().add_jm().format(durable!.lastAttempt!.toLocal())}',
                     ),
                   ),
                 if (durable != null) ...[
                   Padding(
                     padding: const EdgeInsets.only(top: 8),
                     child: Text(
-                      '${durable.pendingEdits} pending edit'
-                      '${durable.pendingEdits == 1 ? '' : 's'}',
+                      durable.paired
+                          ? durable.pendingWorkLabel
+                          : '${durable.pendingEdits} edit'
+                                '${durable.pendingEdits == 1 ? '' : 's'} saved '
+                                'on this device',
                     ),
                   ),
-                  Padding(
-                    padding: const EdgeInsets.only(top: 4),
-                    child: Text(
-                      durable.lastClean == null
-                          ? 'No clean sync recorded yet'
-                          : 'Last clean sync: '
-                                '${DateFormat.yMMMd().add_jm().format(durable.lastClean!.toLocal())}',
+                  if (durable.paired)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 4),
+                      child: Text(
+                        durable.lastClean == null
+                            ? 'No clean sync with this desktop yet'
+                            : 'Last clean sync: '
+                                  '${DateFormat.yMMMd().add_jm().format(durable.lastClean!.toLocal())}',
+                      ),
                     ),
-                  ),
                   if (durable.isPartial)
                     Align(
                       alignment: Alignment.centerLeft,
@@ -270,12 +275,38 @@ class _SyncScreenState extends ConsumerState<_SyncScreen> {
                         ),
                       ),
                     ),
-                  if (durable.peerUpdateNeeded)
+                  if (durable.receiptsUnsupported)
                     const Padding(
                       padding: EdgeInsets.only(top: 4),
                       child: Text(
-                        'Peer update needed. This desktop does not confirm '
-                        'individual changes yet, so affected local work is kept.',
+                        'This desktop does not confirm individual changes yet, '
+                        'so affected local work is kept.',
+                      ),
+                    ),
+                  if (durable.completionSlotsMissing)
+                    const Padding(
+                      padding: EdgeInsets.only(top: 4),
+                      child: Text(
+                        'This desktop does not support portable completion '
+                        'slots. Update Locus on the desktop to sync repeating '
+                        'task completions exactly.',
+                      ),
+                    ),
+                  if (durable.recurrenceSpecMissing)
+                    const Padding(
+                      padding: EdgeInsets.only(top: 4),
+                      child: Text(
+                        'This desktop cannot round-trip rich recurrence edits. '
+                        'Those edits stay queued on this device until the '
+                        'desktop is updated; ordinary edits continue.',
+                      ),
+                    ),
+                  if (durable.paired && !durable.capabilitiesKnown)
+                    const Padding(
+                      padding: EdgeInsets.only(top: 4),
+                      child: Text(
+                        'Desktop capabilities are unavailable. This desktop '
+                        'may be an older version.',
                       ),
                     ),
                 ],

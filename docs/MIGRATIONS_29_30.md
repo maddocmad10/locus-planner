@@ -2,7 +2,8 @@
 
 Schema 30 is additive. It carries the durability fields required by the 1.6.1
 fix specification without changing existing ids, tombstones, outbox rows or
-keys. The pre-upgrade backup runs before this migration.
+keys. The pre-upgrade backup runs before this migration. The follow-on schema-31
+remediation is documented in [`MIGRATIONS_30_31.md`](MIGRATIONS_30_31.md).
 
 ## Stores
 

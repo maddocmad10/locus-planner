@@ -349,4 +349,62 @@ void main() {
     expect(receipt.readNullable<int>('capability_version'), isNull);
     await db.close();
   });
+
+  test(
+    'schema 30 gains scoped recovery, repair scheduling and features',
+    () async {
+      final schema = await verifier.schemaAt(30);
+      final db = AppDatabase.forTesting(
+        schema.newConnection(),
+        schemaVersion: 31,
+      );
+      await verifier.migrateAndValidate(db, 31);
+
+      Future<Set<String>> columnsOf(String table) async {
+        final rows = await db.customSelect("PRAGMA table_info('$table')").get();
+        return {for (final row in rows) row.read<String>('name')};
+      }
+
+      expect(
+        await columnsOf('snapshot_session'),
+        containsAll(['bootstrap_reason', 'prior_epoch']),
+      );
+      expect(
+        await columnsOf('snapshot_item'),
+        containsAll(['reviewed_counter', 'reviewed_writer']),
+      );
+      expect(
+        await columnsOf('sync_rejected_changes'),
+        containsAll(['next_attempt_ms', 'replacement_change_id']),
+      );
+      expect(
+        await columnsOf('sync_peer_exchange'),
+        containsAll(['features_json', 'features_checked_ms']),
+      );
+      final indexes = await db
+          .customSelect(
+            "SELECT name FROM sqlite_master WHERE type = 'index' "
+            "AND name = 'idx_src_eligible'",
+          )
+          .get();
+      expect(indexes, hasLength(1));
+
+      await db.customStatement(
+        'INSERT INTO snapshot_session '
+        '(snapshot_id, peer_id, epoch, phase, created_at, updated_at, '
+        'bootstrap_reason, prior_epoch) '
+        "VALUES ('s31', 'desktop', 'e31', 'upload', 1, 1, "
+        "'pruned_history', 'e30')",
+      );
+      final session = await db
+          .customSelect(
+            "SELECT bootstrap_reason, prior_epoch FROM snapshot_session "
+            "WHERE snapshot_id = 's31'",
+          )
+          .getSingle();
+      expect(session.read<String>('bootstrap_reason'), 'pruned_history');
+      expect(session.read<String>('prior_epoch'), 'e30');
+      await db.close();
+    },
+  );
 }
