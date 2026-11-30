@@ -256,14 +256,19 @@ class _SyncScreenState extends ConsumerState<_SyncScreen> {
                         ),
                       ),
                     ),
-                  if (durable.reconciliation > 0)
+                  if (durable.reconciliation > 0 &&
+                      durable.peerId != null &&
+                      durable.epoch != null)
                     Align(
                       alignment: Alignment.centerLeft,
                       child: TextButton.icon(
                         onPressed: () async {
                           await showDialog<void>(
                             context: context,
-                            builder: (_) => const _SyncReconciliationDialog(),
+                            builder: (_) => _SyncReconciliationDialog(
+                              peerId: durable.peerId!,
+                              epoch: durable.epoch!,
+                            ),
                           );
                           await _refreshStatus();
                           ref.invalidate(mobileSyncStatusProvider);

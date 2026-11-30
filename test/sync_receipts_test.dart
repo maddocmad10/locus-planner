@@ -145,6 +145,13 @@ void main() {
       originalId: 't1',
       recoveredId: 't1-recovered',
     );
+    await store.saveSnapshotItems('new', [
+      (
+        changeId: 'fresh',
+        ordinal: 0,
+        payloadJson: jsonEncode({...change('approved-1'), 'changeId': 'fresh'}),
+      ),
+    ]);
     await store.carryRecoveryEvidence(
       fromSnapshotId: 'old',
       toSnapshotId: 'new',

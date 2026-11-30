@@ -65,9 +65,12 @@ class _MobileSyncStatusCard extends ConsumerWidget {
                   'Desktop capabilities unavailable',
               ].join(' · '),
             ),
-            trailing: status.reconciliation > 0
+            trailing:
+                status.reconciliation > 0 &&
+                    status.peerId != null &&
+                    status.epoch != null
                 ? TextButton(
-                    onPressed: () => _openReconciliation(context, ref),
+                    onPressed: () => _openReconciliation(context, ref, status),
                     child: const Text('Review'),
                   )
                 : status.needsAttention || status.isPartial
@@ -109,10 +112,17 @@ class _MobileSyncStatusCard extends ConsumerWidget {
     ref.invalidate(mobileSyncStatusProvider);
   }
 
-  Future<void> _openReconciliation(BuildContext context, WidgetRef ref) async {
+  Future<void> _openReconciliation(
+    BuildContext context,
+    WidgetRef ref,
+    MobileSyncStatusSnapshot status,
+  ) async {
     await showDialog<void>(
       context: context,
-      builder: (_) => const _SyncReconciliationDialog(),
+      builder: (_) => _SyncReconciliationDialog(
+        peerId: status.peerId!,
+        epoch: status.epoch!,
+      ),
     );
     ref.invalidate(mobileSyncStatusProvider);
   }

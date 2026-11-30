@@ -1,7 +1,9 @@
 part of '../mobile_app.dart';
 
 class _SyncReconciliationDialog extends ConsumerStatefulWidget {
-  const _SyncReconciliationDialog();
+  const _SyncReconciliationDialog({required this.peerId, required this.epoch});
+  final String peerId;
+  final String epoch;
 
   @override
   ConsumerState<_SyncReconciliationDialog> createState() =>
@@ -27,7 +29,10 @@ class _SyncReconciliationDialogState
   Future<void> _load() async {
     final db = ref.read(databaseProvider);
     final service = SnapshotReconciliationService(db);
-    final scope = await service.activeScope();
+    final scope = await service.activeScope(
+      peerId: widget.peerId,
+      epoch: widget.epoch,
+    );
     final items = scope == null
         ? <SnapshotReviewItem>[]
         : await service.reviewItems(
@@ -55,14 +60,19 @@ class _SyncReconciliationDialogState
         ..clear()
         ..addAll(candidates);
       _owners.removeWhere(
-        (key, _) => !items.any((item) => item.changeId == key),
+        (key, owner) =>
+            !(candidates[key]?.any(
+                  (choice) =>
+                      choice.type == owner.type && choice.id == owner.id,
+                ) ??
+                false),
       );
       final ids = {for (final item in items) item.changeId};
       _decisions.removeWhere((key, _) => !ids.contains(key));
       for (final item in items) {
-        if (item.reason == 'stale_review' ||
-            !_decisions.containsKey(item.changeId)) {
-          _decisions[item.changeId] = 'leave';
+        if (item.reason == 'stale_review') {
+          _decisions.remove(item.changeId);
+          _owners.remove(item.changeId);
         }
         if (item.token != null) _tokens[item.changeId] = item.token!;
       }
@@ -72,12 +82,21 @@ class _SyncReconciliationDialogState
   Future<void> _apply({bool restoreAll = false}) async {
     setState(() => _busy = true);
     try {
+      final scope = _scope;
+      if (scope == null) return;
+      final client = ref.read(mobileSyncClientProvider);
       final result =
           await SnapshotReconciliationService(
             ref.read(databaseProvider),
           ).resolve(
             _decisions,
-            scope: _scope,
+            scope: scope,
+            pairingIsCurrent: () async {
+              final current = await client.status();
+              return current.paired &&
+                  current.peerId == scope.peerId &&
+                  current.epoch == scope.epoch;
+            },
             tokens: _tokens,
             owners: _owners,
             explicitRestoreAll: restoreAll,
@@ -93,11 +112,12 @@ class _SyncReconciliationDialogState
       } catch (_) {
         // The next ordinary sync completes the staged upload.
       }
+      if (!mounted) return;
       ref.invalidate(mobileSyncStatusProvider);
-      if (mounted) Navigator.pop(context);
+      Navigator.pop(context);
     } on SnapshotReviewChangedException catch (error) {
       if (mounted) {
-        _message('$error Review the updated items again.');
+        _message('$error');
         await _load();
       }
     } on SnapshotReviewRefreshException catch (error) {
@@ -131,6 +151,11 @@ class _SyncReconciliationDialogState
   @override
   Widget build(BuildContext context) {
     final items = _items;
+    final deleting = {
+      for (final item in items ?? const <SnapshotReviewItem>[])
+        if (_decisions[item.changeId] == 'keep')
+          (type: item.entityType, id: item.entityId),
+    };
     return AlertDialog(
       title: const Text('Local items need reconciliation'),
       content: SizedBox(
@@ -172,13 +197,17 @@ class _SyncReconciliationDialogState
                             items: [
                               for (final candidate
                                   in _candidates[item.changeId]!)
-                                DropdownMenuItem(
-                                  value: (
-                                    type: candidate.type,
-                                    id: candidate.id,
+                                if (!deleting.contains((
+                                  type: candidate.type,
+                                  id: candidate.id,
+                                )))
+                                  DropdownMenuItem(
+                                    value: (
+                                      type: candidate.type,
+                                      id: candidate.id,
+                                    ),
+                                    child: Text(candidate.label),
                                   ),
-                                  child: Text(candidate.label),
-                                ),
                             ],
                             onChanged: (value) => setState(() {
                               if (value == null) {
@@ -191,8 +220,12 @@ class _SyncReconciliationDialogState
                       ],
                     ),
                     trailing: DropdownButton<String>(
-                      value: _decisions[item.changeId] ?? 'leave',
+                      value: _decisions[item.changeId] ?? 'undecided',
                       items: const [
+                        DropdownMenuItem(
+                          value: 'undecided',
+                          child: Text('Undecided'),
+                        ),
                         DropdownMenuItem(
                           value: 'leave',
                           child: Text('Leave for later'),
@@ -207,7 +240,19 @@ class _SyncReconciliationDialogState
                         ),
                       ],
                       onChanged: (value) => setState(() {
-                        _decisions[item.changeId] = value ?? 'leave';
+                        if (value == null || value == 'undecided') {
+                          _decisions.remove(item.changeId);
+                        } else {
+                          _decisions[item.changeId] = value;
+                        }
+                        if (value != 'recover') _owners.remove(item.changeId);
+                        if (value == 'keep') {
+                          _owners.removeWhere(
+                            (_, owner) =>
+                                owner.type == item.entityType &&
+                                owner.id == item.entityId,
+                          );
+                        }
                       }),
                     ),
                   );

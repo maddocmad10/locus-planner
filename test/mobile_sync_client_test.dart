@@ -8,6 +8,7 @@ import 'package:locus_planner/core/db/app_database.dart';
 import 'package:locus_planner/core/services/lan_sync_server.dart';
 import 'package:locus_planner/core/services/snapshot_reconciliation_service.dart';
 import 'package:locus_planner/core/services/sync_discovery.dart';
+import 'package:locus_planner/core/services/sync_change_applier.dart';
 import 'package:locus_planner/core/services/sync_receipt_store.dart';
 import 'package:locus_planner/core/utils/diary_merge.dart';
 import 'package:locus_planner/features/mobile/data/mobile_sync_client.dart';
@@ -38,6 +39,7 @@ void main() {
   late MobileSyncClient client;
   late String host;
   late List<String> locatorCalls;
+  late List<String> advertisedFeatures;
   DiscoveredDesktop? locatorResult;
 
   setUp(() async {
@@ -46,8 +48,10 @@ void main() {
     phone = AppDatabase.forTesting(NativeDatabase.memory());
     await desktop.ensureDeviceIdentity();
     await phone.ensureDeviceIdentity();
+    advertisedFeatures = [...LanSyncServer.features];
     server = LanSyncServer(
       desktop,
+      advertisedFeatures: advertisedFeatures,
       listenPort: 0,
       discoveryPort: 0,
       identityLoader: () async => testTlsIdentity,
@@ -127,6 +131,223 @@ void main() {
     expect((await client.status()).paired, isFalse);
     expect(tokens.token, isNull);
   });
+
+  test(
+    'held snapshot and incremental edits survive restart and peer upgrade',
+    () async {
+      advertisedFeatures.remove(LanSyncServer.featureRecurrenceSpec);
+      Future<void> rich(String id) => phone.customStatement(
+        'INSERT INTO todo_items(id,title,created_at,recurrence_spec) VALUES(?,?,1,?)',
+        [id, id, '{"type":"after_completion","days":2}'],
+      );
+      await pair();
+      await rich('snapshot-rich');
+      await client.syncNow();
+      expect(await desktop.getTodoItem('snapshot-rich'), isNull);
+      final store = SyncReceiptStore(phone);
+      expect(await store.openRejectionCount(), greaterThan(0));
+      await phone.transaction(() async {
+        for (var i = 0; i < 100; i++) {
+          await rich('rich-$i');
+        }
+        await insertTodo(phone, 'plain', 'Plain');
+      });
+      final pairing = await client.status();
+      // Simulate the cursor left behind by a build that skipped a held row.
+      await store.noteExchange(
+        peerId: pairing.peerId!,
+        epoch: pairing.epoch!,
+        direction: 'push',
+        cursor: 10000,
+      );
+      await client.syncNow();
+      expect(await desktop.getTodoItem('plain'), isNotNull);
+      expect(await desktop.getTodoItem('rich-0'), isNull);
+      advertisedFeatures.add(LanSyncServer.featureRecurrenceSpec);
+      final restarted = MobileSyncClient(
+        phone,
+        tokenStore: tokens,
+        locator: (_) async => null,
+      );
+      await restarted.syncNow();
+      await restarted.syncNow();
+      expect(await store.openRejectionCount(), 0);
+      expect(await todoCount(desktop), 102);
+      expect(
+        (await desktop.getTodoItem('rich-99'))!.recurrenceSpec,
+        isNotEmpty,
+      );
+      expect(await outboxCount(phone), 0);
+    },
+  );
+
+  test(
+    'a known desktop with unproven history requires a restore decision',
+    () async {
+      await pair();
+      await client.unpair();
+      server.regeneratePairingCode();
+      await pair();
+      await insertTodo(phone, 'private', 'Phone only');
+      await expectLater(client.syncNow(), throwsA(isA<SyncBootstrapResult>()));
+      expect(await desktop.getTodoItem('private'), isNull);
+      expect(await SnapshotReconciliationService(phone).reviewCount(), 1);
+    },
+  );
+
+  test(
+    'a complete migrated session with unknown provenance requires review',
+    () async {
+      await pair();
+      final scope = await client.status();
+      await insertTodo(phone, 'migrated', 'Migrated');
+      final store = SyncReceiptStore(phone);
+      await store.createSnapshotSession(
+        snapshotId: 'legacy31',
+        peerId: scope.peerId!,
+        epoch: scope.epoch!,
+        phase: 'upload',
+        captureComplete: true,
+      );
+      await store.saveSnapshotItems('legacy31', [
+        (
+          changeId: 'frozen',
+          ordinal: 0,
+          payloadJson: jsonEncode({
+            'changeId': 'frozen',
+            'entityType': 'todo',
+            'entityId': 'migrated',
+            'operation': 'upsert',
+            'payload': {'id': 'migrated', 'title': 'Migrated'},
+          }),
+        ),
+      ]);
+      await expectLater(client.syncNow(), throwsA(isA<SyncBootstrapResult>()));
+      expect(await desktop.getTodoItem('migrated'), isNull);
+      expect(
+        (await store.snapshotItems('legacy31')).single['reason'],
+        'phone_only_unknown_history',
+      );
+    },
+  );
+
+  test('the next client exchange reaches repair 101 in both directions', () async {
+    await pair();
+    await client.syncNow();
+    final scope = await client.status();
+    await phone.transaction(() async {
+      for (final direction in ['push', 'pull']) {
+        for (var i = 0; i <= 100; i++) {
+          final id = '$direction-${i.toString().padLeft(3, '0')}';
+          final valid = i == 100;
+          final type = valid ? 'todo' : 'todo_completion';
+          final envelope = {
+            'changeId': id,
+            'entityType': type,
+            'entityId': id,
+            'operation': 'upsert',
+            'deviceId': 'origin',
+            'payload': {
+              'id': id,
+              'updated_at': 1000,
+              if (valid) ...{
+                'title': id,
+                'created_at': 1,
+                'completed': 0,
+              } else ...{
+                'todo_id': 'missing',
+                'completed_at': 1,
+              },
+            },
+          };
+          await phone.customStatement(
+            'INSERT INTO sync_rejected_changes(peer_id,epoch,direction,change_id,entity_type,'
+            'entity_id,operation,payload_json,reason_code,first_seen_ms,last_seen_ms) '
+            "VALUES(?,?,?,?,?,?,'upsert',?,'missing_parent',1,1)",
+            [
+              scope.peerId,
+              scope.epoch,
+              direction,
+              id,
+              type,
+              id,
+              jsonEncode(envelope),
+            ],
+          );
+        }
+      }
+    });
+    await client.syncNow();
+    expect(await desktop.getTodoItem('push-100'), isNull);
+    expect(await phone.getTodoItem('pull-100'), isNull);
+    await client.syncNow();
+    expect(await desktop.getTodoItem('push-100'), isNotNull);
+    expect(await phone.getTodoItem('pull-100'), isNotNull);
+  });
+
+  test(
+    'a failed legacy recapture rolls back and retries the approval once',
+    () async {
+      await pair();
+      final scope = await client.status();
+      final store = SyncReceiptStore(phone);
+      await insertTodo(phone, 'saved', 'Recovered');
+      await store.createSnapshotSession(
+        snapshotId: 'old-inventory',
+        peerId: scope.peerId!,
+        epoch: scope.epoch!,
+        phase: 'upload',
+        bootstrapReason: 'epoch_reset',
+      );
+      final wire = (await SyncChangeApplier.readFullState(
+        phone,
+      )).singleWhere((e) => e['entityId'] == 'saved');
+      await store.saveSnapshotItems('old-inventory', [
+        (
+          changeId: 'approved',
+          ordinal: 0,
+          payloadJson: jsonEncode({...wire, 'changeId': 'approved'}),
+        ),
+      ]);
+      await phone.customStatement(
+        "UPDATE snapshot_item SET disposition='approved_upload' WHERE change_id='approved'",
+      );
+      await phone.customStatement(
+        "CREATE TRIGGER stop_recapture BEFORE UPDATE ON snapshot_item "
+        "WHEN NEW.disposition='approved_upload' AND NEW.snapshot_id!='old-inventory' "
+        "BEGIN SELECT RAISE(ABORT,'interrupted recapture'); END",
+      );
+      await expectLater(
+        client.syncNow(),
+        throwsA(
+          predicate((e) => e.toString().contains('interrupted recapture')),
+        ),
+      );
+      expect(
+        (await store.latestSnapshotSession(
+          peerId: scope.peerId!,
+          epoch: scope.epoch!,
+        ))!['snapshot_id'],
+        'old-inventory',
+      );
+      expect(
+        (await phone
+            .customSelect('SELECT snapshot_id FROM snapshot_session')
+            .get()),
+        hasLength(1),
+      );
+      await phone.customStatement('DROP TRIGGER stop_recapture');
+      await client.syncNow();
+      final receipts = await desktop
+          .customSelect(
+            "SELECT change_id, outcome FROM sync_change_receipts WHERE change_id='approved' OR change_id LIKE 'snapshot:%:todo:saved:%'",
+          )
+          .get();
+      expect(receipts.single.read<String>('change_id'), 'approved');
+      expect(receipts.single.read<String>('outcome'), 'applied');
+      expect(await titles(desktop), ['Recovered']);
+    },
+  );
 
   test('a wrong pairing code is rejected', () async {
     await expectLater(

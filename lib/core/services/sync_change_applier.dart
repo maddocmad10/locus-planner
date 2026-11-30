@@ -8,11 +8,7 @@ import 'package:sqlite3/sqlite3.dart' show SqliteException;
 import '../db/app_database.dart';
 import '../domain/project_status.dart';
 import '../utils/app_clock.dart';
-import '../utils/completion_slot.dart';
 import '../utils/diary_merge.dart';
-import '../utils/recurrence.dart';
-import '../utils/recurrence_spec.dart';
-import '../../features/tasks/data/task_metadata.dart';
 import 'sync_receipt_store.dart';
 
 /// A row that an inbound change actually modified.
@@ -133,9 +129,6 @@ class SyncChangeApplier {
   /// To-do notes and event descriptions whose losing text was merged into the
   /// winner. Re-saved with capture on so the sender receives the merged text.
   final _republishTextRows = <({String type, String id})>{};
-
-  /// Tasks whose recurrence should be normalized after a completion arrives.
-  final _completionTasks = <String>{};
 
   static const _schemas =
       <
@@ -522,19 +515,30 @@ class SyncChangeApplier {
   /// last row it sent (the server's `after` token) even if an earlier row is
   /// deleted while the transfer is in progress. Tombstones are sorted into the
   /// same buckets as live rows, which also keeps a delete in place of the row
-  /// it replaced.
+  /// it replaced. Recovery passes [liveEntityIds] to serialize only the live
+  /// rows it changed, using the same versioned wire format.
   static Future<List<Map<String, dynamic>>> readFullState(
-    AppDatabase db,
-  ) async {
+    AppDatabase db, {
+    Map<String, Set<String>>? liveEntityIds,
+  }) async {
     return db.transaction(() async {
       final changes = <Map<String, dynamic>>[];
       final liveIds = <String, Set<String>>{};
       // field-origins-v2 travels with snapshots and relays as well as ordinary
       // trigger output. Read it once from committed rows.
+      final includeAll = liveEntityIds == null;
+      final filter = liveEntityIds == null
+          ? null
+          : jsonEncode({
+              for (final entry in liveEntityIds.entries)
+                entry.key: entry.value.toList(),
+            });
       final fieldOriginRows = await db
           .customSelect(
             'SELECT entity_type, entity_id, field, updated_at, hlc_counter, '
-            'device_id FROM sync_field_versions',
+            'device_id FROM sync_field_versions '
+            "${filter == null ? '' : 'WHERE (entity_type, entity_id) IN (SELECT kind.key, ids.value FROM json_each(?) kind, json_each(kind.value) ids)'}",
+            variables: [if (filter != null) Variable.withString(filter)],
           )
           .get();
       final fieldOrigins = <String, Map<String, List<Object?>>>{};
@@ -549,14 +553,21 @@ class SyncChangeApplier {
       }
       for (final entry in _schemas.entries) {
         final type = entry.key;
+        final idsForType = liveEntityIds?[type];
+        if (!includeAll && (idsForType == null || idsForType.isEmpty)) continue;
         final rows = await db
             .customSelect(
               'SELECT t.*, COALESCE(v.updated_at, 0) AS sync_updated_at, '
               'COALESCE(v.hlc_counter, 0) AS sync_hlc_counter, '
               'v.device_id AS sync_device_id FROM ${entry.value.table} t '
               'LEFT JOIN sync_row_versions v '
-              'ON v.entity_type = ? AND v.entity_id = t.id',
-              variables: [Variable.withString(type)],
+              'ON v.entity_type = ? AND v.entity_id = t.id '
+              "${idsForType == null ? '' : 'WHERE t.id IN (SELECT value FROM json_each(?))'}",
+              variables: [
+                Variable.withString(type),
+                if (idsForType != null)
+                  Variable.withString(jsonEncode(idsForType.toList())),
+              ],
             )
             .get();
         final ids = liveIds.putIfAbsent(type, () => <String>{});
@@ -577,6 +588,10 @@ class SyncChangeApplier {
             'originDeviceId': deviceId,
           });
         }
+      }
+      if (!includeAll) {
+        changes.sort(_compareSnapshotRows);
+        return changes;
       }
       final tombstones = await db
           .customSelect(
@@ -609,6 +624,25 @@ class SyncChangeApplier {
       changes.sort(_compareSnapshotRows);
       return changes;
     });
+  }
+
+  /// Materialize implicit field clocks before replacing a legacy row version.
+  /// Peers without per-field metadata used that row's clock for every column.
+  static Future<void> preserveImplicitFieldVersions(
+    AppDatabase db,
+    String type,
+    String id,
+  ) async {
+    if (!_fieldMergeTypes.contains(type)) return;
+    final fields = _schemas[type]!.columns
+        .where((field) => field != 'id')
+        .toList();
+    await db.customStatement(
+      'INSERT OR IGNORE INTO sync_field_versions(entity_type,entity_id,field,updated_at,hlc_counter,device_id) '
+      'SELECT ?, ?, f.value, COALESCE(v.updated_at,0), COALESCE(v.hlc_counter,0), v.device_id '
+      'FROM json_each(?) f LEFT JOIN sync_row_versions v ON v.entity_type=? AND v.entity_id=?',
+      [type, id, jsonEncode(fields), type, id],
+    );
   }
 
   /// Rank of a synced entity type in snapshot order. Unknown types sort last
@@ -666,7 +700,6 @@ class SyncChangeApplier {
     // leak ids into this one.
     _republishPlanItems.clear();
     _republishTextRows.clear();
-    _completionTasks.clear();
     await _db.transaction(() async {
       await _db.setSetting(AppDatabase.syncSuppressOutboxSettingKey, '1');
       try {
@@ -781,11 +814,6 @@ class SyncChangeApplier {
           try {
             if (await _applyOne(change)) {
               changed.add((type: type, id: id, deleted: operation == 'delete'));
-              if (type == 'todo_completion' &&
-                  rawPayload is Map<String, dynamic> &&
-                  rawPayload['todo_id'] is String) {
-                _completionTasks.add(rawPayload['todo_id'] as String);
-              }
               receipts.add(makeReceipt('applied'));
             } else {
               skipped++;
@@ -863,7 +891,10 @@ class SyncChangeApplier {
       if (receiptContext != null) {
         await _persistExchangeSummary(receiptContext, receipts);
       }
-      await _normalizeCompletedTasks();
+      // The completing device writes history and its chosen successor in one
+      // transaction. Only its versioned task update may advance the series.
+      // Recomputing on receipt would use the receiver's civil day and publish
+      // a competing edit when history arrives before the task.
       final republishedDiaryIds = _republish.toSet();
       for (final id in republishedDiaryIds) {
         await _db.customStatement(
@@ -914,99 +945,6 @@ class SyncChangeApplier {
       rejected: rejected,
       receipts: receipts,
     );
-  }
-
-  /// Recomputes a recurring task's next due date from the canonical latest
-  /// completion. This runs with outbox capture on so both peers converge even
-  /// when they completed the same opposite offline occurrences.
-  Future<void> _normalizeCompletedTasks() async {
-    for (final taskId in _completionTasks) {
-      try {
-        final task = await _db.getTodoItem(taskId);
-        if (task == null || task.completed) continue;
-        final rule = task.recurrenceRule;
-        final spec = RecurrenceSpec.tryParse(task.recurrenceSpec);
-        if (!Recurrence.isRecurring(rule) && spec == null) continue;
-        final rows = await _db
-            .customSelect(
-              'SELECT c.id, c.occurrence_due, c.completed_at, '
-              'c.occurrence_key, c.slot_kind, c.slot_date, '
-              'c.slot_generation, v.updated_at, v.hlc_counter '
-              'FROM todo_completions c '
-              'LEFT JOIN sync_row_versions v '
-              "ON v.entity_type = 'todo_completion' AND v.entity_id = c.id "
-              'WHERE c.todo_id = ? ORDER BY COALESCE(v.updated_at, 0) DESC, '
-              'COALESCE(v.hlc_counter, 0) DESC, c.id ASC LIMIT 1',
-              variables: [Variable.withString(taskId)],
-            )
-            .getSingleOrNull();
-        if (rows == null) continue;
-        final dueSeconds = rows.readNullable<int>('occurrence_due');
-        final completedSeconds = rows.read<int>('completed_at');
-        final slotKind =
-            rows.readNullable<String>('slot_kind') ?? 'legacy_instant';
-        final completion = CompletionEvidence(
-          id: rows.read<String>('id'),
-          completedAt: DateTime.fromMillisecondsSinceEpoch(
-            completedSeconds * 1000,
-          ),
-        );
-        final advance = advanceTaskOccurrence(
-          taskId: taskId,
-          slotKind: slotKind,
-          slotOccurrenceKey: rows.readNullable<String>('occurrence_key'),
-          slotDateKey: rows.readNullable<String>('slot_date'),
-          slotDue: dueSeconds == null
-              ? task.dueDate
-              : DateTime.fromMillisecondsSinceEpoch(dueSeconds * 1000),
-          slotGeneration: rows.readNullable<String>('slot_generation'),
-          recurrenceRule: rule,
-          recurrenceSpec: task.recurrenceSpec,
-          completedAt: completion.completedAt,
-          completedDateKey: CompletionSlot.civilDateKey(completion.completedAt),
-        );
-        if (advance == null) continue;
-        final currentKey = CompletionSlot.keyFor(
-          taskId: taskId,
-          kind: task.dueKind,
-          due: task.dueDate,
-          dateKey: task.dueDateKey,
-          generation: task.undatedGeneration,
-        );
-        if (advance.completedOccurrenceKey != currentKey) continue;
-        final next = advance.due;
-        if (task.dueDate == next &&
-            task.dueKind == advance.kind &&
-            task.dueDateKey == advance.dueDateKey &&
-            task.undatedGeneration == advance.generation) {
-          continue;
-        }
-        final shift = task.dueDate == null || next == null
-            ? Duration.zero
-            : next.difference(task.dueDate!);
-        final reminder = task.reminderAt?.add(shift);
-        final reminderSeconds = reminder == null
-            ? null
-            : reminder.millisecondsSinceEpoch ~/ 1000;
-        await _db.customStatement(
-          'UPDATE todo_items SET due_date = ?, reminder_at = ?, '
-          'due_kind = ?, due_date_key = ?, undated_generation = ? '
-          'WHERE id = ?',
-          [
-            next == null ? null : next.millisecondsSinceEpoch ~/ 1000,
-            reminderSeconds,
-            advance.kind,
-            advance.dueDateKey,
-            advance.generation,
-            taskId,
-          ],
-        );
-      } catch (_) {
-        // History normalization is best-effort; the completion itself is
-        // already durable and must not be rolled back.
-      }
-    }
-    _completionTasks.clear();
   }
 
   Future<SyncChangeReceipt> _classifySkipped(
@@ -1618,29 +1556,26 @@ class SyncChangeApplier {
         'VALUES (${List.filled(schema.columns.length, '?').join(', ')})',
         values,
       );
-      var rowWall = incomingVersion;
-      var rowCounter = incomingCounter;
-      var rowDevice = incomingDevice;
+      var rowVersion = _LocalVersion(
+        incomingVersion,
+        incomingCounter,
+        incomingDevice,
+      );
       for (final column in schema.columns) {
         if (column == 'id') continue;
         final version =
             winning[column] ??
             _LocalVersion(incomingVersion, incomingCounter, incomingDevice);
         await _writeFieldVersion(type, id, column, version);
-        if (version.updatedAt > rowWall ||
-            (version.updatedAt == rowWall && version.counter > rowCounter)) {
-          rowWall = version.updatedAt;
-          rowCounter = version.counter;
-          rowDevice = version.deviceId;
-        }
+        rowVersion = _latestVersion(rowVersion, version);
       }
       await _recordVersion(
         type,
         id,
-        rowWall,
-        rowDevice,
+        rowVersion.updatedAt,
+        rowVersion.deviceId,
         local,
-        incomingCounter: rowCounter,
+        incomingCounter: rowVersion.counter,
         deleted: false,
       );
       return true;
@@ -1654,6 +1589,25 @@ class SyncChangeApplier {
           await _mergeLosingText(type, id, payload)) {
         _republishTextRows.add((type: type, id: id));
         return true;
+      }
+      // Older builds could persist the losing row writer when its wall and
+      // counter tied the winning fields. Repair that metadata on a replay.
+      if (local != null &&
+          _incomingWins(
+            incomingVersion,
+            incomingCounter,
+            incomingDevice,
+            local,
+          )) {
+        await _recordVersion(
+          type,
+          id,
+          incomingVersion,
+          incomingDevice,
+          local,
+          incomingCounter: incomingCounter,
+          deleted: false,
+        );
       }
       return false;
     }
@@ -1687,30 +1641,22 @@ class SyncChangeApplier {
       await _writeFieldVersion(type, id, entry.key, entry.value);
     }
 
-    var rowWall = local?.updatedAt ?? 0;
-    var rowCounter = local?.counter ?? 0;
-    var rowDevice = local?.deviceId;
-    if (incomingVersion > rowWall ||
-        (incomingVersion == rowWall && incomingCounter > rowCounter)) {
-      rowWall = incomingVersion;
-      rowCounter = incomingCounter;
-      rowDevice = incomingDevice;
-    }
-    for (final version in winning.values) {
-      if (version.updatedAt > rowWall ||
-          (version.updatedAt == rowWall && version.counter > rowCounter)) {
-        rowWall = version.updatedAt;
-        rowCounter = version.counter;
-        rowDevice = version.deviceId;
-      }
-    }
+    final incoming = _LocalVersion(
+      incomingVersion,
+      incomingCounter,
+      incomingDevice,
+    );
+    final rowVersion = winning.values.fold<_LocalVersion>(
+      local == null ? incoming : _latestVersion(local, incoming),
+      _latestVersion,
+    );
     await _recordVersion(
       type,
       id,
-      rowWall,
-      rowDevice,
+      rowVersion.updatedAt,
+      rowVersion.deviceId,
       local,
-      incomingCounter: rowCounter,
+      incomingCounter: rowVersion.counter,
       deleted: false,
     );
 
@@ -2256,13 +2202,20 @@ class SyncChangeApplier {
       if (!(await _rowExists('todo_items', parent))) return false;
       final occurrenceKey = payload['occurrence_key'];
       if (occurrenceKey is String && occurrenceKey.isNotEmpty) {
+        final due = payload['occurrence_due'];
+        final legacyDue =
+            (payload['slot_kind'] ?? 'legacy_instant') == 'legacy_instant' &&
+            due is int;
         final existing = await _db
             .customSelect(
               'SELECT id FROM todo_completions '
-              'WHERE todo_id = ? AND occurrence_key = ? AND id != ?',
+              'WHERE todo_id = ? AND (occurrence_key = ? '
+              "${legacyDue ? "OR (slot_kind = 'legacy_instant' AND occurrence_due = ?)" : ''}"
+              ') AND id != ? ORDER BY id LIMIT 1',
               variables: [
                 Variable.withString(parent),
                 Variable.withString(occurrenceKey),
+                if (legacyDue) Variable.withInt(due),
                 Variable.withString(id),
               ],
             )
@@ -2610,6 +2563,9 @@ class SyncChangeApplier {
       [wall, counter],
     );
   }
+
+  _LocalVersion _latestVersion(_LocalVersion a, _LocalVersion b) =>
+      _incomingWins(b.updatedAt, b.counter, b.deviceId, a) ? b : a;
 
   bool _incomingWins(
     int incomingVersion,

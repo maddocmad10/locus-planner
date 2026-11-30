@@ -574,21 +574,77 @@ class SyncReceiptStore {
     });
   }
 
+  Future<bool> hasPeerHistory(String peerId) async {
+    final rows = await _db
+        .customSelect(
+          'SELECT 1 FROM snapshot_session WHERE peer_id = ? '
+          'UNION ALL SELECT 1 FROM sync_peer_exchange WHERE peer_id = ? LIMIT 1',
+          variables: [Variable.withString(peerId), Variable.withString(peerId)],
+        )
+        .get();
+    return rows.isNotEmpty;
+  }
+
+  /// Retain the original envelope locally, without manufacturing a peer receipt.
+  Future<void> holdForPeerUpgrade(
+    String peerId,
+    String epoch,
+    Map<String, dynamic> change,
+  ) async {
+    final now = AppClock.now().millisecondsSinceEpoch;
+    await _db.customStatement(
+      'INSERT INTO sync_rejected_changes '
+      '(peer_id, epoch, direction, change_id, entity_type, entity_id, operation, '
+      'payload_json, reason_code, first_seen_ms, last_seen_ms, capability_version) '
+      "VALUES (?, ?, 'push', ?, ?, ?, ?, ?, 'peer_upgrade', ?, ?, ?) "
+      'ON CONFLICT(peer_id, epoch, direction, change_id) DO NOTHING',
+      [
+        peerId,
+        epoch,
+        change['changeId'],
+        change['entityType'],
+        change['entityId'],
+        change['operation'],
+        jsonEncode(change),
+        now,
+        now,
+        currentCapabilityVersion,
+      ],
+    );
+  }
+
   /// Carries proven approvals and recovery mappings into a replacement capture.
   Future<void> carryRecoveryEvidence({
     required String fromSnapshotId,
     required String toSnapshotId,
   }) async {
     await _db.transaction(() async {
+      // Reuse the captured row and its dependency order. Carry approval only
+      // for an entity still present in the new inventory. An intervening edit
+      // already has a new immutable change ID and must retain its new bytes.
       await _db.customStatement(
-        'INSERT OR IGNORE INTO snapshot_item '
-        '(snapshot_id, change_id, ordinal, payload_json, disposition, reason, '
-        'updated_at, entity_type, entity_id, reviewed_revision, '
-        'reviewed_counter, reviewed_writer, reviewed_digest, upload_change_id) '
-        'SELECT ?, change_id, ordinal, payload_json, disposition, reason, '
-        'updated_at, entity_type, entity_id, reviewed_revision, '
-        'reviewed_counter, reviewed_writer, reviewed_digest, upload_change_id '
-        "FROM snapshot_item WHERE snapshot_id = ? AND disposition = 'approved_upload'",
+        r"""
+        UPDATE snapshot_item AS fresh
+        SET disposition = 'approved_upload',
+            change_id = CASE WHEN json_extract(fresh.payload_json, '$.payload')
+                                = json_extract(old.payload_json, '$.payload')
+                             THEN old.change_id ELSE fresh.change_id END,
+            upload_change_id = CASE WHEN json_extract(fresh.payload_json, '$.payload')
+                                = json_extract(old.payload_json, '$.payload')
+                             THEN old.change_id ELSE fresh.change_id END,
+            payload_json = CASE WHEN json_extract(fresh.payload_json, '$.payload')
+                                = json_extract(old.payload_json, '$.payload')
+                             THEN old.payload_json ELSE fresh.payload_json END,
+            reviewed_revision = old.reviewed_revision,
+            reviewed_counter = old.reviewed_counter,
+            reviewed_writer = old.reviewed_writer,
+            reviewed_digest = old.reviewed_digest
+        FROM snapshot_item AS old
+        WHERE fresh.snapshot_id = ? AND old.snapshot_id = ?
+          AND fresh.disposition = 'pending' AND old.disposition = 'approved_upload'
+          AND fresh.entity_type = old.entity_type AND fresh.entity_id = old.entity_id
+          AND json_extract(fresh.payload_json, '$.operation') = 'upsert'
+        """,
         [toSnapshotId, fromSnapshotId],
       );
       await _db.customStatement(
@@ -1250,7 +1306,8 @@ class SyncReceiptStore {
         ['complete', AppClock.now().millisecondsSinceEpoch, snapshotId],
       );
       await _db.customStatement(
-        'DELETE FROM snapshot_item WHERE snapshot_id = ?',
+        'DELETE FROM snapshot_item WHERE snapshot_id = ? '
+        "AND COALESCE(reason,'') NOT IN ('recovered_as_new','kept_desktop_deletion')",
         [snapshotId],
       );
     });

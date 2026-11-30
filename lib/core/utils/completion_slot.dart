@@ -198,14 +198,11 @@ abstract final class CompletionSlot {
       case legacyInstant:
       default:
         if (due == null) return 'undated:${generation ?? taskId}';
-        // Historical legacy rows used the civil key when the stored instant
-        // was exactly midnight, and the full instant otherwise. Keep that
-        // shape from the stored fields so replaying in another process zone
-        // cannot remap an existing completion id.
-        if (isCivilMidnight(due)) {
-          return 'due:${civilDateKeyFromFields(due)}';
-        }
-        return 'due:${due.toUtc().toIso8601String()}';
+        // A migrated instant has no origin zone. Classify its UTC fields
+        // consistently on every peer, preserving the UTC-midnight key shape.
+        final utc = due.toUtc();
+        if (isCivilMidnight(utc)) return 'due:${civilDateKeyFromFields(utc)}';
+        return instantKey(utc);
     }
   }
 

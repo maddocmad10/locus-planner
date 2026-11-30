@@ -2,6 +2,7 @@ import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:locus_planner/core/db/app_database.dart';
 import 'package:locus_planner/core/services/undo_service.dart';
+import 'package:locus_planner/core/services/sync_change_applier.dart';
 import 'package:locus_planner/core/utils/app_clock.dart';
 import 'package:locus_planner/core/utils/completion_slot.dart';
 import 'package:locus_planner/core/utils/recurrence.dart';
@@ -238,7 +239,11 @@ void main() {
         completedDateKey: '2026-05-01',
       )!;
 
-      expect(advance.completedOccurrenceKey, 'due:2026-05-01');
+      final utc = DateTime(2026, 5, 1).toUtc();
+      final expected = CompletionSlot.isCivilMidnight(utc)
+          ? 'due:${CompletionSlot.civilDateKeyFromFields(utc)}'
+          : CompletionSlot.instantKey(utc);
+      expect(advance.completedOccurrenceKey, expected);
       expect(advance.kind, CompletionSlot.legacyInstant);
       expect(advance.due, DateTime(2026, 5, 2));
       expect(advance.dueDateKey, isNull);
@@ -365,6 +370,47 @@ void main() {
       expect(completion.occurrenceKey, 'due:2026-12-01');
     });
 
+    test(
+      'overdue history and the authored successor converge in either delivery order',
+      () async {
+        final id = await repository.add(
+          title: 'Overdue',
+          dueDate: DateTime(2026, 11, 30),
+          recurrenceRule: Recurrence.daily,
+        );
+        final before = await SyncChangeApplier.readFullState(db);
+        final original = AppClock.now;
+        addTearDown(() => AppClock.now = original);
+        AppClock.now = () => DateTime(2026, 12, 2, 1, 30);
+        await repository.toggle(id, true);
+        // The author's December 2 civil date may still be December 1 on a receiver.
+        final after = await SyncChangeApplier.readFullState(db);
+        final task = after.singleWhere((e) => e['entityType'] == 'todo');
+        final history = after.singleWhere(
+          (e) => e['entityType'] == 'todo_completion',
+        );
+        history['payload']['completed_at'] =
+            DateTime.utc(2026, 12, 1, 20).millisecondsSinceEpoch ~/ 1000;
+        for (final historyFirst in [true, false]) {
+          final remote = AppDatabase.forTesting(NativeDatabase.memory());
+          addTearDown(remote.close);
+          final apply = SyncChangeApplier(remote);
+          await apply.apply(before);
+          if (historyFirst) {
+            await apply.apply([history]);
+            expect((await remote.getTodoItem(id))!.dueDateKey, '2026-11-30');
+          }
+          await apply.apply([task]);
+          await apply.apply([history]);
+          expect((await remote.getTodoItem(id))!.dueDateKey, '2026-12-03');
+          expect(
+            (await remote.todoCompletionsFor(id)).single.id,
+            history['entityId'],
+          );
+        }
+      },
+    );
+
     test('undo restores the exact kind, key and generation', () async {
       final original = AppClock.now;
       addTearDown(() => AppClock.now = original);
@@ -439,11 +485,12 @@ void main() {
       final completion = (await db.todoCompletionsFor(id)).single;
       expect(completion.slotKind, CompletionSlot.legacyInstant);
       expect(completion.occurrenceDue, DateTime(2026, 5, 1));
-      expect(completion.occurrenceKey, 'due:2026-05-01');
-      expect(
-        completion.id,
-        CompletionSlot.completionIdFor(id, 'due:2026-05-01'),
-      );
+      final utc = completion.occurrenceDue!.toUtc();
+      final key = CompletionSlot.isCivilMidnight(utc)
+          ? 'due:${CompletionSlot.civilDateKeyFromFields(utc)}'
+          : CompletionSlot.instantKey(utc);
+      expect(completion.occurrenceKey, key);
+      expect(completion.id, CompletionSlot.completionIdFor(id, key));
 
       final after = await db.getTodoItem(id);
       expect(after!.dueKind, CompletionSlot.legacyInstant);

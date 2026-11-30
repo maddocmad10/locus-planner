@@ -47,6 +47,7 @@ class LanSyncServer {
     this.requestReadTimeout = const Duration(seconds: 15),
     this.blobStoreLoader,
     this.maxConcurrentBlobUploads = 2,
+    this.advertisedFeatures = features,
   });
 
   static const port = 43821;
@@ -79,6 +80,8 @@ class LanSyncServer {
     featureCompletionSlots,
     featureSkew,
   ];
+  final List<String> advertisedFeatures;
+
   static const maxBlobBytes = AttachmentRules.maxFileBytes;
   static const _maxMissingHashes = 200;
 
@@ -644,7 +647,7 @@ class LanSyncServer {
           'apiVersion': 1,
           'service': 'locus-sync',
           'pairingAvailable': pairingCode != null,
-          'features': features,
+          'features': advertisedFeatures,
           'maxBlobBytes': maxBlobBytes,
           'serverTimeMs': AppClock.now().millisecondsSinceEpoch,
         });
@@ -676,7 +679,7 @@ class LanSyncServer {
         final store = await _blobStoreOrNull();
         await _json(request, 200, {
           'apiVersion': 1,
-          'features': features,
+          'features': advertisedFeatures,
           'maxBlobBytes': maxBlobBytes,
           'blobsAvailable': store != null,
           'serverDeviceId': await _db.getSetting(

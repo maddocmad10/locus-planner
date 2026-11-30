@@ -37,6 +37,42 @@ Future<void> _apply(AppDatabase target, Map<String, dynamic> change) async {
 }
 
 void main() {
+  test(
+    'an equal-clock winner remains replayable after its reply is lost',
+    () async {
+      final db = await _db('device-a');
+      addTearDown(db.close);
+      final apply = SyncChangeApplier(db);
+      Map<String, dynamic> wire(String device) => {
+        'entityType': 'todo',
+        'entityId': 't1',
+        'operation': 'upsert',
+        'deviceId': device,
+        'payload': {
+          'id': 't1',
+          'title': device,
+          'completed': 0,
+          'created_at': 100,
+          'updated_at': 1000,
+          'hlc_counter': 1,
+          'fv': {
+            'title': [1000, 1, device],
+          },
+        },
+      };
+      await apply.apply([wire('device-a')]);
+      final winner = wire('device-z');
+      expect((await apply.apply([winner])).receipts.single.outcome, 'applied');
+      expect((await apply.apply([winner])).receipts.single.outcome, 'replay');
+      // Simulate an affected database created before the row-writer fix.
+      await db.customStatement(
+        "UPDATE sync_row_versions SET device_id='device-a' WHERE entity_type='todo' AND entity_id='t1'",
+      );
+      expect((await apply.apply([winner])).receipts.single.outcome, 'replay');
+      expect((await db.getTodoItem('t1'))!.title, 'device-z');
+    },
+  );
+
   test('different fields edited on two devices both survive', () async {
     final a = await _db('device-a');
     final b = await _db('device-b');

@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:drift/drift.dart' show Value;
 import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
@@ -19,11 +21,17 @@ import 'helpers/fake_reminder_platform.dart';
 import 'helpers/memory_app_lock_store.dart';
 
 class _FakeMobileSyncClient extends MobileSyncClient {
-  _FakeMobileSyncClient(super.db);
+  _FakeMobileSyncClient(
+    super.db, [
+    this.pairing = const MobileSyncStatus(paired: false),
+  ]);
+  final MobileSyncStatus pairing;
 
   @override
-  Future<MobileSyncStatus> status() async =>
-      const MobileSyncStatus(paired: false);
+  Future<String> syncNow() async => 'Sync complete';
+
+  @override
+  Future<MobileSyncStatus> status() async => pairing;
 }
 
 void main() {
@@ -67,6 +75,87 @@ void main() {
     } finally {
       // Dispose Riverpod stream subscriptions while the test can still pump
       // Drift's zero-duration close timers, then close the backing database.
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 1));
+      await db.close();
+    }
+  });
+
+  testWidgets('Review recovers untouched items only for the current pairing', (
+    tester,
+  ) async {
+    try {
+      for (final peer in ['current', 'other']) {
+        final stamp = peer == 'other' ? 2 : 1;
+        await db.addTodoItem('Task $peer', null, id: peer);
+        await db.customStatement(
+          "INSERT INTO snapshot_session(snapshot_id,peer_id,epoch,phase,created_at,updated_at) VALUES(?,?,'e','upload',?,?)",
+          [peer, peer, stamp, stamp],
+        );
+        await db.customStatement(
+          "INSERT INTO snapshot_item(snapshot_id,change_id,ordinal,payload_json,disposition,entity_type,entity_id,updated_at) VALUES(?,?,0,?,'review','todo',?,1)",
+          [
+            peer,
+            peer,
+            jsonEncode({
+              'entityType': 'todo',
+              'entityId': peer,
+              'operation': 'upsert',
+              'payload': {'id': peer, 'title': 'Task $peer'},
+            }),
+            peer,
+          ],
+        );
+      }
+      tester.view.physicalSize = const Size(900, 1600);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            databaseProvider.overrideWithValue(db),
+            appLockServiceProvider.overrideWithValue(testAppLockService()),
+            reminderPlatformProvider.overrideWithValue(FakeReminderPlatform()),
+            mobileSyncClientProvider.overrideWith(
+              (ref) => _FakeMobileSyncClient(
+                db,
+                const MobileSyncStatus(
+                  paired: true,
+                  peerId: 'current',
+                  epoch: 'e',
+                ),
+              ),
+            ),
+          ],
+          child: const LocusMobileApp(),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.widgetWithText(TextButton, 'Review').first);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      final dialog = find.byType(AlertDialog);
+      expect(
+        find.descendant(of: dialog, matching: find.text('Task current')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: dialog, matching: find.text('Task other')),
+        findsNothing,
+      );
+      await tester.tap(find.text('Recover all undecided'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      final approved = await db
+          .customSelect(
+            "SELECT snapshot_id FROM snapshot_item WHERE disposition='approved_upload'",
+          )
+          .get();
+      expect(approved.map((r) => r.read<String>('snapshot_id')), ['current']);
+      expect(await db.getTodoItem('other'), isNotNull);
+    } finally {
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 1));

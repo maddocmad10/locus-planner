@@ -128,6 +128,7 @@ class SnapshotReviewItem {
     int? attachmentCount,
     int? childCount,
     String? title,
+    String? payloadJson,
     SnapshotReviewToken? token,
   }) => SnapshotReviewItem(
     snapshotId: snapshotId,
@@ -135,7 +136,7 @@ class SnapshotReviewItem {
     entityType: entityType,
     entityId: entityId,
     reason: reason,
-    payloadJson: payloadJson,
+    payloadJson: payloadJson ?? this.payloadJson,
     peerId: peerId,
     epoch: epoch,
     desktopName: desktopName,
@@ -154,9 +155,9 @@ class SnapshotReviewChangedException implements Exception {
   final List<SnapshotReviewItem> items;
 
   @override
-  String toString() =>
-      '${items.length} reviewed item${items.length == 1 ? '' : 's'} changed. '
-      'Review the new title and choose again.';
+  String toString() => items.isEmpty
+      ? 'The pairing or active recovery session changed. Reopen review from Sync.'
+      : '${items.length} reviewed item${items.length == 1 ? '' : 's'} changed. Review the new title and choose again.';
 }
 
 class SnapshotRecoveryRequiresOwnerException implements Exception {
@@ -221,7 +222,7 @@ class SnapshotReconciliationService {
     String? peerId,
     String? epoch,
     String? snapshotId,
-  }) async {
+  }) => _db.transaction(() async {
     final rows = await _db
         .customSelect(
           'SELECT i.snapshot_id, i.change_id, i.entity_type, i.entity_id, '
@@ -246,24 +247,37 @@ class SnapshotReconciliationService {
     for (final row in rows) {
       final item = _reviewFromRow(row);
       final token = await _liveToken(item.entityType, item.entityId);
-      final liveTitle = await _liveTitle(item);
+      final liveRow = await _liveRow(item);
+      final liveTitle = liveRow?['title'] ?? liveRow?['name'];
       items.add(
         item.copyWith(
           attachmentCount: await _attachmentCount(item),
-          childCount: rows.where((other) {
-            if (other.read<String>('change_id') == item.changeId) return false;
-            final otherPayload = other.read<String>('payload_json');
-            return _referencesToRaw(
-              otherPayload,
-            ).contains('${item.entityType}:${item.entityId}');
-          }).length,
-          title: liveTitle ?? item.title,
+          title: liveTitle is String ? liveTitle : item.title,
+          payloadJson: liveRow == null
+              ? null
+              : jsonEncode({
+                  'entityType': item.entityType,
+                  'entityId': item.entityId,
+                  'operation': 'upsert',
+                  'payload': liveRow,
+                }),
           token: token,
         ),
       );
     }
-    return items;
-  }
+    final childCounts = <String, int>{};
+    for (final item in items) {
+      for (final key in _referencesOf(item).map((ref) => ref.key).toSet()) {
+        childCounts[key] = (childCounts[key] ?? 0) + 1;
+      }
+    }
+    return [
+      for (final item in items)
+        item.copyWith(
+          childCount: childCounts['${item.entityType}:${item.entityId}'] ?? 0,
+        ),
+    ];
+  });
 
   Future<List<SnapshotOwnerCandidate>> ownerCandidates(
     SnapshotReviewItem item,
@@ -301,15 +315,25 @@ class SnapshotReconciliationService {
     return candidates;
   }
 
-  Future<SnapshotReviewScope?> activeScope() async {
+  Future<SnapshotReviewScope?> activeScope({
+    String? peerId,
+    String? epoch,
+  }) async {
     final rows = await _db
         .customSelect(
           'SELECT peer_id, epoch, snapshot_id FROM snapshot_session '
           "WHERE phase IN ('capture', 'download', 'upload') "
-          'ORDER BY updated_at DESC, created_at DESC LIMIT 1',
+          "${peerId == null ? '' : 'AND peer_id = ? '} "
+          "${epoch == null ? '' : 'AND epoch = ? '} "
+          'ORDER BY updated_at DESC, created_at DESC LIMIT 2',
+          variables: [
+            if (peerId != null) Variable.withString(peerId),
+            if (epoch != null) Variable.withString(epoch),
+          ],
         )
         .get();
     if (rows.isEmpty) return null;
+    if (rows.length != 1) throw const SnapshotReviewChangedException([]);
     final row = rows.first;
     return SnapshotReviewScope(
       peerId: row.read<String>('peer_id'),
@@ -367,7 +391,7 @@ class SnapshotReconciliationService {
     return sha256.convert(utf8.encode(jsonEncode(material))).toString();
   }
 
-  Future<String?> _liveTitle(SnapshotReviewItem item) async {
+  Future<Map<String, Object?>?> _liveRow(SnapshotReviewItem item) async {
     final table = _tables[item.entityType];
     if (table == null) return null;
     final rows = await _db
@@ -376,12 +400,7 @@ class SnapshotReconciliationService {
           variables: [Variable.withString(item.entityId)],
         )
         .getSingleOrNull();
-    if (rows == null) return null;
-    for (final key in const ['title', 'name']) {
-      final value = rows.data[key];
-      if (value is String && value.trim().isNotEmpty) return value;
-    }
-    return null;
+    return rows?.data;
   }
 
   Future<List<SnapshotReviewItem>> archivedReviewItems() async {
@@ -392,7 +411,7 @@ class SnapshotReconciliationService {
           's.peer_id, s.epoch, s.peer_name '
           'FROM snapshot_item i '
           'JOIN snapshot_session s ON s.snapshot_id = i.snapshot_id '
-          "WHERE i.disposition = 'review' "
+          "WHERE (i.disposition = 'review' OR i.reason IN ('recovered_as_new', 'kept_desktop_deletion')) "
           "AND s.phase IN ('retired', 'stale', 'complete') "
           'ORDER BY i.ordinal',
         )
@@ -494,364 +513,126 @@ class SnapshotReconciliationService {
     return row?.read<String>('recovered_id');
   }
 
-  Future<SnapshotReviewItem?> _reviewItemForChange(
-    String changeId,
-    String snapshotId,
+  // The snapshot and incremental routes must publish identical values and
+  // field clocks. Serialize only after every live edit and rename has settled.
+  Future<Map<String, Map<String, dynamic>>> _publishChanges(
+    SnapshotReviewScope scope,
+    Map<String, String> idMap,
+    Map<(String, String), Set<String>> affected,
   ) async {
-    final row = await _db
-        .customSelect(
-          'SELECT i.snapshot_id, i.change_id, i.entity_type, i.entity_id, '
-          'i.reason, i.payload_json, i.reviewed_revision, i.reviewed_digest, '
-          's.peer_id, s.epoch, s.peer_name '
-          'FROM snapshot_item i '
-          'JOIN snapshot_session s ON s.snapshot_id = i.snapshot_id '
-          'WHERE i.snapshot_id = ? AND i.change_id = ? LIMIT 1',
-          variables: [
-            Variable.withString(snapshotId),
-            Variable.withString(changeId),
-          ],
-        )
-        .getSingleOrNull();
-    return row == null ? null : _reviewFromRow(row);
-  }
-
-  Future<void> _rewriteStagedReferences({
-    required SnapshotReviewScope scope,
-    required Map<String, String> idMap,
-    required Map<String, ({String type, String id})> owners,
-  }) async {
-    final ownerByKey = <String, ({String type, String id})>{};
-    for (final entry in owners.entries) {
-      final item = await _reviewItemForChange(entry.key, scope.snapshotId);
-      if (item != null) {
-        ownerByKey['${item.entityType}:${item.entityId}'] = entry.value;
-      }
-    }
     final writer = await _db.ensureDeviceIdentity();
-    final snapshotRows = await _db
-        .customSelect(
-          'SELECT snapshot_id, change_id, payload_json FROM snapshot_item '
-          'WHERE snapshot_id = ?',
-          variables: [Variable.withString(scope.snapshotId)],
-        )
-        .get();
-    for (final row in snapshotRows) {
-      final decoded = _decodeEnvelope(row.read<String>('payload_json'));
-      if (decoded == null) continue;
-      if (_applyEnvelopeRemap(
-        decoded,
-        idMap,
-        ownerByKey,
-        '${decoded['entityType']}:${decoded['entityId']}',
-      )) {
+    await _db.customStatement(
+      'UPDATE sync_clock SET last_counter=0, last_wall=1+MAX(last_wall, ?, '
+      '(SELECT COALESCE(MAX(updated_at),0) FROM sync_row_versions), '
+      '(SELECT COALESCE(MAX(updated_at),0) FROM sync_field_versions)) WHERE id=1',
+      [AppClock.now().millisecondsSinceEpoch],
+    );
+    final wall =
+        (await _db
+                .customSelect('SELECT last_wall FROM sync_clock WHERE id=1')
+                .getSingle())
+            .read<int>('last_wall');
+    for (final entry in affected.entries) {
+      final (type, oldId) = entry.key;
+      if (!SyncChangeApplier.isSnapshotEntityType(type)) continue;
+      final id = idMap['$type:$oldId'] ?? oldId;
+      await SyncChangeApplier.preserveImplicitFieldVersions(_db, type, id);
+      await _db.customStatement(
+        'INSERT INTO sync_row_versions(entity_type,entity_id,updated_at,device_id,deleted,hlc_counter) '
+        'VALUES (?,?,?,?,0,0) ON CONFLICT(entity_type,entity_id) DO UPDATE SET '
+        'updated_at=excluded.updated_at, device_id=excluded.device_id, deleted=0, hlc_counter=0',
+        [type, id, wall, writer],
+      );
+      for (final field in entry.value) {
         await _db.customStatement(
-          'UPDATE snapshot_item SET payload_json = ? '
-          'WHERE snapshot_id = ? AND change_id = ?',
-          [
-            jsonEncode(decoded),
-            row.read<String>('snapshot_id'),
-            row.read<String>('change_id'),
-          ],
+          'INSERT INTO sync_field_versions(entity_type,entity_id,field,updated_at,hlc_counter,device_id) '
+          'VALUES(?,?,?,?,0,?) ON CONFLICT(entity_type,entity_id,field) DO UPDATE SET '
+          'updated_at=excluded.updated_at, hlc_counter=0, device_id=excluded.device_id',
+          [type, id, field, wall, writer],
         );
       }
     }
+    final envelopes = <String, Map<String, dynamic>>{};
+    final originalIds = {
+      for (final (type, oldId) in affected.keys)
+        '$type:${idMap['$type:$oldId'] ?? oldId}': oldId,
+    };
+    // readFullState also provides dependency order and the canonical wire
+    // encoding used by the normal snapshot path.
+    final selected = <String, Set<String>>{};
+    for (final (type, oldId) in affected.keys) {
+      (selected[type] ??= {}).add(idMap['$type:$oldId'] ?? oldId);
+    }
+    final snapshot = await SyncChangeApplier.readFullState(
+      _db,
+      liveEntityIds: selected,
+    );
+    final pending = {
+      for (final wire in snapshot)
+        if (wire['operation'] == 'upsert' &&
+            originalIds.containsKey(
+              "${wire['entityType']}:${wire['entityId']}",
+            ))
+          "${wire['entityType']}:${wire['entityId']}": wire,
+    };
+    // A to-do may reference another to-do; lexical UUID order cannot
+    // guarantee its parent reaches the receiver first.
+    final ordered = <Map<String, dynamic>>[];
+    final visiting = <String>{};
+    void append(String key) {
+      final wire = pending[key];
+      if (wire == null) return;
+      if (!visiting.add(key)) {
+        throw StateError('Recovery contains a reference cycle.');
+      }
+      final payload = wire['payload'] as Map;
+      for (final field in _references[wire['entityType']] ?? const <String>[]) {
+        final parent = payload[field];
+        if (parent is String) append('${_referenceTargets[field]}:$parent');
+      }
+      visiting.remove(key);
+      ordered.add(pending.remove(key)!);
+    }
 
-    // Pull repairs are remote-authored evidence: never rewrite their bytes or
-    // fabricate a replacement receipt. Local push repairs may be superseded by
-    // a fresh outbox row after that successor is durable.
-    final repairs = await _db
-        .customSelect(
-          'SELECT peer_id, epoch, direction, change_id, entity_type, '
-          'entity_id, operation, payload_json FROM sync_rejected_changes '
-          'WHERE peer_id = ? AND epoch = ? AND resolved_ms IS NULL',
-          variables: [
-            Variable.withString(scope.peerId),
-            Variable.withString(scope.epoch),
-          ],
-        )
-        .get();
-    final now = AppClock.now().millisecondsSinceEpoch;
-    for (final row in repairs) {
-      final direction = row.read<String>('direction');
-      final type = row.read<String>('entity_type');
-      final id = row.read<String>('entity_id');
-      if (direction != 'push') continue;
-      if (idMap.containsKey('$type:$id')) {
-        await _db.customStatement(
-          'UPDATE sync_rejected_changes SET resolved_ms = ?, '
-          "resolution_kind = 'superseded_by_recovery', last_attempt_ms = ? "
-          'WHERE peer_id = ? AND epoch = ? AND direction = ? AND change_id = ?',
-          [
-            now,
-            now,
-            row.read<String>('peer_id'),
-            row.read<String>('epoch'),
-            direction,
-            row.read<String>('change_id'),
-          ],
-        );
-        continue;
-      }
-      final decoded = _decodeEnvelope(row.read<String>('payload_json'));
-      if (decoded == null) continue;
-      if (!_applyEnvelopeRemap(decoded, idMap, ownerByKey, '$type:$id')) {
-        continue;
-      }
-      final payload = decoded['payload'];
-      if (payload is! Map<String, dynamic>) continue;
-      final successor = await _db.customInsert(
-        'INSERT INTO sync_outbox '
-        '(entity_type, entity_id, operation, payload, device_id, created_at) '
-        'VALUES (?, ?, ?, ?, ?, ?)',
+    for (final key in pending.keys.toList()) {
+      append(key);
+    }
+    for (final wire in ordered) {
+      final type = wire['entityType'] as String;
+      final id = wire['entityId'] as String;
+      final key = '$type:$id';
+      final oldId = originalIds[key]!;
+      envelopes[key] = wire;
+      await _db.customStatement(
+        'DELETE FROM sync_outbox WHERE entity_type=? AND entity_id IN (?,?)',
+        [type, oldId, id],
+      );
+      final outboxId = await _db.customInsert(
+        'INSERT INTO sync_outbox(entity_type,entity_id,operation,payload,device_id,created_at) '
+        "VALUES(?,?,'upsert',?,?,?)",
         variables: [
           Variable.withString(type),
           Variable.withString(id),
-          Variable.withString(row.read<String>('operation')),
-          Variable.withString(jsonEncode(payload)),
+          Variable.withString(jsonEncode(wire['payload'])),
           Variable.withString(writer),
-          Variable.withInt(now),
+          Variable.withInt(AppClock.now().millisecondsSinceEpoch),
         ],
       );
       await _db.customStatement(
-        'UPDATE sync_rejected_changes SET resolved_ms = ?, '
-        "resolution_kind = 'replaced', replacement_change_id = ?, "
-        'last_attempt_ms = ? WHERE peer_id = ? AND epoch = ? AND direction = ? '
-        'AND change_id = ?',
-        [
-          now,
-          successor.toString(),
-          now,
-          row.read<String>('peer_id'),
-          row.read<String>('epoch'),
-          direction,
-          row.read<String>('change_id'),
-        ],
+        "UPDATE sync_rejected_changes SET resolved_ms=?,resolution_kind='replaced',replacement_change_id=? "
+        "WHERE peer_id=? AND epoch=? AND direction='push' AND resolved_ms IS NULL "
+        'AND entity_type=? AND entity_id=?',
+        [wall, '$writer/$outboxId', scope.peerId, scope.epoch, type, oldId],
+      );
+      // A newer durable successor replaces any still-pending upload. Preserve
+      // the old immutable envelope and any unresolved user decision.
+      await _db.customStatement(
+        "UPDATE snapshot_item SET disposition='superseded' WHERE snapshot_id=? "
+        "AND entity_type=? AND entity_id=? AND disposition IN ('pending','approved_upload')",
+        [scope.snapshotId, type, oldId],
       );
     }
-
-    // The flat outbox payload has no envelope wrapper. Replace an altered
-    // queued payload with a fresh AUTOINCREMENT row so a transmitted change ID
-    // never changes content. Supersede the old row only after the successor is
-    // durable in this transaction.
-    final outbox = await _db
-        .customSelect(
-          'SELECT id, entity_type, entity_id, operation, payload, device_id, '
-          'created_at FROM sync_outbox ORDER BY id',
-        )
-        .get();
-    for (final row in outbox) {
-      final type = row.read<String>('entity_type');
-      final id = row.read<String>('entity_id');
-      final operation = row.read<String>('operation');
-      final oldId = '$type:$id';
-      if (operation != 'upsert' && idMap.containsKey(oldId)) {
-        await _db.customStatement('DELETE FROM sync_outbox WHERE id = ?', [
-          row.read<int>('id'),
-        ]);
-        continue;
-      }
-      if (operation != 'upsert') continue;
-      final decoded = _decodeFlat(row.read<String>('payload'));
-      if (decoded == null) continue;
-      final changed = _applyFlatRemap(
-        decoded,
-        type: type,
-        originalId: id,
-        idMap: idMap,
-        ownerByKey: ownerByKey,
-      );
-      if (!changed && !idMap.containsKey(oldId)) continue;
-      final successor = await _db.customInsert(
-        'INSERT INTO sync_outbox '
-        '(entity_type, entity_id, operation, payload, device_id, created_at) '
-        'VALUES (?, ?, ?, ?, ?, ?)',
-        variables: [
-          Variable.withString(type),
-          Variable.withString(
-            idMap[oldId] ?? (decoded['id'] is String ? decoded['id'] : id),
-          ),
-          Variable.withString(operation),
-          Variable.withString(jsonEncode(decoded)),
-          Variable.withString(row.readNullable<String>('device_id') ?? writer),
-          Variable.withInt(row.read<int>('created_at')),
-        ],
-      );
-      await _db.customStatement('DELETE FROM sync_outbox WHERE id = ?', [
-        row.read<int>('id'),
-      ]);
-      if (successor <= 0) {
-        throw StateError('Could not enqueue the recovered outbox change.');
-      }
-    }
-
-    await _touchReferenceVersions(idMap, owners, writer);
-  }
-
-  Map<String, dynamic>? _decodeEnvelope(String payloadJson) {
-    try {
-      final decoded = jsonDecode(payloadJson);
-      if (decoded is! Map<String, dynamic>) return null;
-      if (decoded['payload'] is! Map) return null;
-      return decoded;
-    } catch (_) {
-      return null;
-    }
-  }
-
-  Map<String, dynamic>? _decodeFlat(String payloadJson) {
-    try {
-      final decoded = jsonDecode(payloadJson);
-      return decoded is Map<String, dynamic> ? decoded : null;
-    } catch (_) {
-      return null;
-    }
-  }
-
-  bool _applyEnvelopeRemap(
-    Map<String, dynamic> envelope,
-    Map<String, String> idMap,
-    Map<String, ({String type, String id})> ownerByKey,
-    String ownerKey,
-  ) {
-    final payload = envelope['payload'];
-    final type = envelope['entityType'];
-    if (payload is! Map<String, dynamic> || type is! String) return false;
-    var changed = false;
-    final refs = _references[type] ?? const <String>[];
-    for (final field in refs) {
-      final old = payload[field];
-      final target = _referenceTargets[field];
-      if (old is! String || target == null) continue;
-      final replacement = idMap['$target:$old'];
-      if (replacement != null) {
-        payload[field] = replacement;
-        changed = true;
-      }
-    }
-    final owner = ownerByKey[ownerKey];
-    final ownerFields = _ownerFields[type];
-    final chosenField = owner == null ? null : ownerFields?[owner.type];
-    if (chosenField != null) {
-      final selectedOwner = owner!;
-      for (final field in ownerFields!.values) {
-        payload[field] = field == chosenField
-            ? idMap['${selectedOwner.type}:${selectedOwner.id}'] ??
-                  selectedOwner.id
-            : null;
-      }
-      changed = true;
-    }
-    return changed;
-  }
-
-  bool _applyFlatRemap(
-    Map<String, dynamic> payload, {
-    required String type,
-    required String originalId,
-    required Map<String, String> idMap,
-    required Map<String, ({String type, String id})> ownerByKey,
-  }) {
-    var changed = false;
-    final ownKey = '$type:$originalId';
-    final recovered = idMap[ownKey];
-    if (recovered != null) {
-      payload['id'] = recovered;
-      changed = true;
-    }
-    for (final field in _references[type] ?? const <String>[]) {
-      final old = payload[field];
-      final target = _referenceTargets[field];
-      if (old is! String || target == null) continue;
-      final replacement = idMap['$target:$old'];
-      if (replacement != null) {
-        payload[field] = replacement;
-        changed = true;
-      }
-    }
-    final owner = ownerByKey[ownKey];
-    final ownerFields = _ownerFields[type];
-    final chosenField = owner == null ? null : ownerFields?[owner.type];
-    if (chosenField != null) {
-      final selectedOwner = owner!;
-      for (final field in ownerFields!.values) {
-        payload[field] = field == chosenField
-            ? idMap['${selectedOwner.type}:${selectedOwner.id}'] ??
-                  selectedOwner.id
-            : null;
-      }
-      changed = true;
-    }
-    return changed;
-  }
-
-  Future<void> _touchReferenceVersions(
-    Map<String, String> idMap,
-    Map<String, ({String type, String id})> owners,
-    String writer,
-  ) async {
-    final now = AppClock.now().millisecondsSinceEpoch;
-    for (final entry in _references.entries) {
-      final childType = entry.key;
-      final table = _tables[childType];
-      if (table == null) continue;
-      for (final column in entry.value) {
-        final targetType = _referenceTargets[column];
-        if (targetType == null) continue;
-        final newIds = <String>[
-          for (final map in idMap.entries)
-            if (map.key.startsWith('$targetType:')) map.value,
-        ];
-        if (newIds.isEmpty) continue;
-        final placeholders = List.filled(newIds.length, '?').join(', ');
-        final rows = await _db
-            .customSelect(
-              'SELECT id FROM $table WHERE $column IN ($placeholders)',
-              variables: [for (final id in newIds) Variable.withString(id)],
-            )
-            .get();
-        for (final row in rows) {
-          await _touchField(
-            childType,
-            row.read<String>('id'),
-            column,
-            writer,
-            now,
-          );
-        }
-      }
-    }
-    for (final entry in owners.entries) {
-      final type = owners[entry.key]?.type;
-      if (type == null) continue;
-      // The child row is touched below by its own recovered entity branch.
-    }
-  }
-
-  Future<void> _touchField(
-    String type,
-    String id,
-    String field,
-    String writer,
-    int now,
-  ) async {
-    await _db.customStatement(
-      'INSERT INTO sync_field_versions '
-      '(entity_type, entity_id, field, updated_at, hlc_counter, device_id) '
-      'VALUES (?, ?, ?, ?, 0, ?) '
-      'ON CONFLICT(entity_type, entity_id, field) DO UPDATE SET '
-      'updated_at = MAX(sync_field_versions.updated_at, excluded.updated_at), '
-      'device_id = excluded.device_id',
-      [type, id, field, now, writer],
-    );
-    await _db.customStatement(
-      'INSERT INTO sync_row_versions '
-      '(entity_type, entity_id, updated_at, device_id, deleted, hlc_counter) '
-      'VALUES (?, ?, ?, ?, 0, 0) '
-      'ON CONFLICT(entity_type, entity_id) DO UPDATE SET '
-      'updated_at = MAX(sync_row_versions.updated_at, excluded.updated_at), '
-      'device_id = excluded.device_id',
-      [type, id, now, writer],
-    );
+    return envelopes;
   }
 
   static const _exclusiveOwnerFields = <String, Set<String>>{
@@ -875,20 +656,9 @@ class SnapshotReconciliationService {
   bool _ownerTypeAllowed(String entityType, String ownerType) =>
       _ownerFields[entityType]?.containsKey(ownerType) ?? false;
 
-  Future<bool> _ownerAvailable(
-    String ownerType,
-    String ownerId,
-    List<SnapshotReviewItem> all,
-  ) async {
+  Future<bool> _ownerAvailable(String ownerType, String ownerId) async {
     final table = _tables[ownerType];
     if (table == null) return false;
-    final matching = all.where(
-      (item) =>
-          item.entityType == ownerType &&
-          item.entityId == ownerId &&
-          (item.reason != 'kept_desktop_deletion'),
-    );
-    if (matching.isNotEmpty) return true;
     final rows = await _db
         .customSelect(
           'SELECT 1 AS present FROM $table WHERE id = ?',
@@ -929,160 +699,170 @@ class SnapshotReconciliationService {
     return owners.any((ref) => !keptKeys.contains(ref.key));
   }
 
-  Future<bool> _sessionIsActive(String snapshotId) async {
-    final rows = await _db
-        .customSelect(
-          'SELECT phase FROM snapshot_session WHERE snapshot_id = ?',
-          variables: [Variable.withString(snapshotId)],
-        )
-        .get();
-    if (rows.isEmpty) return false;
-    final phase = rows.first.read<String>('phase');
-    return phase == 'capture' || phase == 'download' || phase == 'upload';
-  }
-
   /// [decisions] maps change id to `keep` or `recover`. Omitted or `leave`
-  /// rows stay for later unless a kept parent deletes their branch, in which
-  /// case they follow it. Recovering a parent pulls its referenced children in.
+  /// rows remain staged. Undecided children follow a resolved parent. An
+  /// explicit deferral that conflicts with a deletion requires a new choice.
   Future<({int recovered, int kept, int remaining})> resolve(
     Map<String, String> decisions, {
     SnapshotReviewScope? scope,
     Map<String, SnapshotReviewToken> tokens = const {},
     Map<String, ({String type, String id})> owners = const {},
     bool explicitRestoreAll = false,
+    Future<bool> Function()? pairingIsCurrent,
   }) async {
-    final active = scope ?? await activeScope();
-    if (active == null) {
-      return (recovered: 0, kept: 0, remaining: 0);
-    }
-    final all = await reviewItems(
-      peerId: active.peerId,
-      epoch: active.epoch,
-      snapshotId: active.snapshotId,
-    );
-    if (all.isEmpty) {
-      return (recovered: 0, kept: 0, remaining: 0);
-    }
-    if (!await _sessionIsActive(active.snapshotId)) {
-      throw const SnapshotReviewChangedException([]);
-    }
-    final byId = {for (final item in all) item.changeId: item};
-    final needsOwner = <String, SnapshotReviewItem>{};
-    final status = <String, String>{
-      for (final item in all)
-        item.changeId:
-            decisions[item.changeId] ??
-            (explicitRestoreAll ? 'recover' : 'leave'),
-    };
-
-    // Validate the rendered tokens and selected replacement owners against the
-    // live rows before any mutation. Unselected rows left for later do not
-    // block the submission.
     final refreshed = <SnapshotReviewItem>[];
-    for (final item in all) {
-      final action = status[item.changeId];
-      if (action == null || action == 'leave') continue;
-      final expected = tokens[item.changeId] ?? item.token;
-      final live = await _liveToken(item.entityType, item.entityId);
-      if (expected != null && !expected.matches(live)) {
-        await _refreshReviewItem(item, live);
-        refreshed.add(
-          item.copyWith(token: live, title: await _liveTitle(item)),
-        );
-        continue;
+    final result = await _db.transaction(() async {
+      final active = await activeScope(
+        peerId: scope?.peerId,
+        epoch: scope?.epoch,
+      );
+      if (scope != null && active?.snapshotId != scope.snapshotId) {
+        throw const SnapshotReviewChangedException([]);
       }
-      final owner = owners[item.changeId];
-      if (owner != null && action == 'recover') {
-        if (!_ownerTypeAllowed(item.entityType, owner.type) ||
-            !await _ownerAvailable(owner.type, owner.id, all)) {
+      if (pairingIsCurrent != null && !await pairingIsCurrent()) {
+        throw const SnapshotReviewChangedException([]);
+      }
+      if (active == null) {
+        return (recovered: 0, kept: 0, remaining: 0);
+      }
+      final all = await reviewItems(
+        peerId: active.peerId,
+        epoch: active.epoch,
+        snapshotId: active.snapshotId,
+      );
+      if (all.isEmpty) {
+        return (recovered: 0, kept: 0, remaining: 0);
+      }
+      final byId = {for (final item in all) item.changeId: item};
+      final needsOwner = <String, SnapshotReviewItem>{};
+      final status = <String, String>{
+        for (final item in all)
+          item.changeId:
+              decisions[item.changeId] ??
+              (explicitRestoreAll ? 'recover' : 'leave'),
+      };
+
+      // Settle the graph before touching rows. Explicit decisions win unless
+      // they are impossible (a recovered row cannot keep a NOT NULL reference to
+      // a deleted row), and an undecided row follows its parent. Iterating to a
+      // fixed point handles chains such as project -> task -> completion.
+      final detach = <String, Set<String>>{};
+      var changed = true;
+      while (changed) {
+        changed = false;
+        final keptKeys = <String>{
+          for (final item in all)
+            if (status[item.changeId] == 'keep')
+              '${item.entityType}:${item.entityId}',
+        };
+        final recoveredKeys = <String>{
+          for (final item in all)
+            if (status[item.changeId] == 'recover')
+              '${item.entityType}:${item.entityId}',
+        };
+        for (final item in all) {
+          final current = status[item.changeId];
+          if (current == 'keep') continue;
+          final refs = _referencesOf(item);
+          if (current == 'recover') {
+            for (final ref in refs) {
+              if (!keptKeys.contains(ref.key)) continue;
+              if (_detachable(item.entityType, ref.field)) {
+                (detach[item.changeId] ??= <String>{}).add(ref.field);
+              } else {
+                if (decisions[item.changeId] == 'recover' ||
+                    explicitRestoreAll && decisions[item.changeId] == null) {
+                  throw SnapshotRecoveryRequiresOwnerException([item]);
+                }
+                status[item.changeId] = 'keep';
+                changed = true;
+                break;
+              }
+            }
+            if (status[item.changeId] == 'recover' &&
+                owners[item.changeId] == null &&
+                !_exclusiveOwnerSurvives(item, keptKeys)) {
+              if (decisions[item.changeId] == 'recover' ||
+                  explicitRestoreAll && decisions[item.changeId] == null) {
+                needsOwner[item.changeId] = item;
+              } else {
+                // An undecided dependent follows the deleted branch.
+                status[item.changeId] = 'keep';
+                changed = true;
+              }
+            }
+          } else if (refs.any((ref) => keptKeys.contains(ref.key))) {
+            if (decisions[item.changeId] == 'leave') {
+              throw SnapshotRecoveryRequiresOwnerException([item]);
+            }
+            status[item.changeId] = 'keep';
+            changed = true;
+          } else if (decisions[item.changeId] != 'leave' &&
+              refs.any((ref) => recoveredKeys.contains(ref.key))) {
+            status[item.changeId] = 'recover';
+            changed = true;
+          }
+        }
+      }
+
+      final deleting = {
+        for (final item in all)
+          if (status[item.changeId] == 'keep') (item.entityType, item.entityId),
+      };
+      for (final item in all) {
+        final action = status[item.changeId];
+        if (action == 'leave') continue;
+        final live = item.token!;
+        final expected = tokens[item.changeId];
+        if (tokens.isNotEmpty && expected == null ||
+            expected != null && !expected.matches(live) ||
+            action == 'recover' && !live.exists) {
+          await _refreshReviewItem(item, live);
+          refreshed.add(item);
+        }
+        final owner = owners[item.changeId];
+        if (action == 'recover' &&
+            owner != null &&
+            (!_ownerTypeAllowed(item.entityType, owner.type) ||
+                deleting.contains((owner.type, owner.id)) ||
+                !await _ownerAvailable(owner.type, owner.id))) {
           needsOwner[item.changeId] = item;
         }
       }
-    }
-    if (refreshed.isNotEmpty) {
-      throw SnapshotReviewRefreshException(refreshed);
-    }
-
-    // Settle the graph before touching rows. Explicit decisions win unless
-    // they are impossible (a recovered row cannot keep a NOT NULL reference to
-    // a deleted row), and an undecided row follows its parent. Iterating to a
-    // fixed point handles chains such as project -> task -> completion.
-    final detach = <String, Set<String>>{};
-    var changed = true;
-    while (changed) {
-      changed = false;
-      final keptKeys = <String>{
-        for (final item in all)
-          if (status[item.changeId] == 'keep')
-            '${item.entityType}:${item.entityId}',
-      };
-      final recoveredKeys = <String>{
-        for (final item in all)
-          if (status[item.changeId] == 'recover')
-            '${item.entityType}:${item.entityId}',
-      };
-      for (final item in all) {
-        final current = status[item.changeId];
-        if (current == 'keep') continue;
-        final refs = _referencesOf(item);
-        if (current == 'recover') {
-          for (final ref in refs) {
-            if (!keptKeys.contains(ref.key)) continue;
-            if (_detachable(item.entityType, ref.field)) {
-              (detach[item.changeId] ??= <String>{}).add(ref.field);
-            } else {
-              // The child cannot exist without the deleted parent.
-              status[item.changeId] = 'keep';
-              changed = true;
-              break;
-            }
-          }
-          if (status[item.changeId] == 'recover' &&
-              owners[item.changeId] == null &&
-              !_exclusiveOwnerSurvives(item, keptKeys)) {
-            if (decisions[item.changeId] == 'recover') {
-              needsOwner[item.changeId] = item;
-            } else {
-              // An undecided dependent follows the deleted branch.
-              status[item.changeId] = 'keep';
-              changed = true;
-            }
-          }
-        } else if (refs.any((ref) => keptKeys.contains(ref.key))) {
-          status[item.changeId] = 'keep';
-          changed = true;
-        } else if (refs.any((ref) => recoveredKeys.contains(ref.key))) {
-          status[item.changeId] = 'recover';
-          changed = true;
-        }
+      // Commit refreshed preview metadata while declining all user mutations.
+      if (refreshed.isNotEmpty) {
+        return (recovered: 0, kept: 0, remaining: all.length);
       }
-    }
+      if (needsOwner.isNotEmpty) {
+        throw SnapshotRecoveryRequiresOwnerException(
+          needsOwner.values.toList(),
+        );
+      }
 
-    if (needsOwner.isNotEmpty) {
-      throw SnapshotRecoveryRequiresOwnerException(needsOwner.values.toList());
-    }
-
-    final recovered = <String, SnapshotReviewItem>{
-      for (final item in all)
-        if (status[item.changeId] == 'recover') item.changeId: item,
-    };
-    final kept = <String, SnapshotReviewItem>{
-      for (final item in all)
-        if (status[item.changeId] == 'keep') item.changeId: item,
-    };
-    final idMap = <String, String>{};
-    for (final item in recovered.values) {
-      final existing = await _recoveredIdFor(
-        active.snapshotId,
-        item.entityType,
-        item.entityId,
-      );
-      idMap['${item.entityType}:${item.entityId}'] =
-          existing ?? const Uuid().v4();
-    }
-    var recoveredCount = 0;
-    final now = AppClock.now().millisecondsSinceEpoch;
-    await _db.transaction(() async {
+      final recovered = <String, SnapshotReviewItem>{
+        for (final item in all)
+          if (status[item.changeId] == 'recover') item.changeId: item,
+      };
+      final kept = <String, SnapshotReviewItem>{
+        for (final item in all)
+          if (status[item.changeId] == 'keep') item.changeId: item,
+      };
+      final idMap = <String, String>{};
+      for (final item in recovered.values) {
+        final existing = await _recoveredIdFor(
+          active.snapshotId,
+          item.entityType,
+          item.entityId,
+        );
+        idMap['${item.entityType}:${item.entityId}'] =
+            existing ?? const Uuid().v4();
+      }
+      var recoveredCount = 0;
+      final now = AppClock.now().millisecondsSinceEpoch;
+      final affected = <(String, String), Set<String>>{
+        for (final item in recovered.values)
+          (item.entityType, item.entityId): <String>{},
+      };
       await _db.customStatement('PRAGMA defer_foreign_keys = ON');
       await _db.setSetting(AppDatabase.syncSuppressOutboxSettingKey, '1');
       try {
@@ -1095,6 +875,7 @@ class SnapshotReconciliationService {
           final table = _tables[item.entityType];
           if (table == null) continue;
           for (final field in entry.value) {
+            affected[(item.entityType, item.entityId)]!.add(field);
             await _db.customStatement(
               'UPDATE $table SET $field = NULL WHERE id = ?',
               [item.entityId],
@@ -1113,7 +894,8 @@ class SnapshotReconciliationService {
           if (chosenField == null || table == null) continue;
           final newOwner =
               idMap['${entry.value.type}:${entry.value.id}'] ?? entry.value.id;
-          final clear = fields!.values
+          affected[(item.entityType, item.entityId)]!.addAll(fields!.values);
+          final clear = fields.values
               .where((field) => field != chosenField)
               .map((field) => '$field = NULL')
               .join(', ');
@@ -1154,12 +936,18 @@ class SnapshotReconciliationService {
         }
 
         // A pending insert for a kept row would recreate it. Recovered rows
-        // are handled by _rewriteStagedReferences, which allocates fresh
+        // receive fresh
         // outbox rows after their successors are durable.
         for (final item in kept.values) {
           await _db.customStatement(
             'DELETE FROM sync_outbox WHERE entity_type = ? AND entity_id = ?',
             [item.entityType, item.entityId],
+          );
+          await _db.customStatement(
+            "UPDATE sync_rejected_changes SET resolved_ms=?, resolution_kind='kept_desktop_deletion' "
+            "WHERE peer_id=? AND epoch=? AND direction='push' AND resolved_ms IS NULL "
+            'AND entity_type=? AND entity_id=?',
+            [now, active.peerId, active.epoch, item.entityType, item.entityId],
           );
         }
 
@@ -1177,6 +965,20 @@ class SnapshotReconciliationService {
             if (table == null) continue;
             for (final column in ref.value) {
               if (_referenceTargets[column] != entityType) continue;
+              final children = await _db
+                  .customSelect(
+                    'SELECT id FROM $table WHERE $column = ?',
+                    variables: [Variable.withString(oldId)],
+                  )
+                  .get();
+              for (final child in children) {
+                affected
+                    .putIfAbsent((
+                      ref.key,
+                      child.read<String>('id'),
+                    ), () => <String>{})
+                    .add(column);
+              }
               await _db.customStatement(
                 'UPDATE $table SET $column = ? WHERE $column = ?',
                 [newId, oldId],
@@ -1184,12 +986,6 @@ class SnapshotReconciliationService {
             }
           }
         }
-
-        await _rewriteStagedReferences(
-          scope: active,
-          idMap: idMap,
-          owners: owners,
-        );
 
         for (final item in recovered.values) {
           final table = _tables[item.entityType];
@@ -1203,19 +999,7 @@ class SnapshotReconciliationService {
             ],
           );
           if (updated == 0) {
-            // The local row is already gone; there is nothing to recover.
-            await _db.customStatement(
-              'UPDATE snapshot_item SET disposition = ?, reason = ?, '
-              'updated_at = ? WHERE snapshot_id = ? AND change_id = ?',
-              [
-                'superseded',
-                'local_row_missing',
-                now,
-                item.snapshotId,
-                item.changeId,
-              ],
-            );
-            continue;
+            throw SnapshotRecoveryRequiresOwnerException([item]);
           }
           recoveredCount++;
           await _db.customStatement(
@@ -1228,41 +1012,28 @@ class SnapshotReconciliationService {
             'WHERE entity_type = ? AND entity_id = ?',
             [newId, item.entityType, item.entityId],
           );
-
-          final decoded = jsonDecode(item.payloadJson);
-          if (decoded is! Map<String, dynamic>) continue;
-          decoded['entityId'] = newId;
-          final payload = decoded['payload'];
-          if (payload is Map<String, dynamic>) {
-            payload['id'] = newId;
-            for (final field
-                in _references[item.entityType] ?? const <String>[]) {
-              final old = payload[field];
-              final target = _referenceTargets[field];
-              if (old is! String || target == null) continue;
-              final replacement = idMap['$target:$old'];
-              if (replacement != null) {
-                payload[field] = replacement;
-              } else if (detach[item.changeId]?.contains(field) ?? false) {
-                payload[field] = null;
-              }
-            }
-            final owner = owners[item.changeId];
-            final ownerFields = _ownerFields[item.entityType];
-            final chosenField = owner == null ? null : ownerFields?[owner.type];
-            if (chosenField != null) {
-              for (final field in ownerFields!.values) {
-                payload[field] = field == chosenField
-                    ? idMap['${owner!.type}:${owner.id}'] ?? owner.id
-                    : null;
-              }
-            }
-          }
+        }
+        final envelopes = affected.isEmpty
+            ? <String, Map<String, dynamic>>{}
+            : await _publishChanges(active, idMap, affected);
+        final approvedItems = {
+          for (final item in recovered.values)
+            '${item.entityType}:${idMap['${item.entityType}:${item.entityId}']}':
+                item,
+        };
+        if (!envelopes.keys.toSet().containsAll(approvedItems.keys)) {
+          throw SnapshotReviewChangedException(recovered.values.toList());
+        }
+        for (final entry in envelopes.entries) {
+          final item = approvedItems[entry.key];
+          if (item == null) continue;
+          final decoded = entry.value;
+          final newId = decoded['entityId'] as String;
           final newChangeId =
               'recovered:${item.snapshotId}:${item.entityType}:$newId';
           decoded['changeId'] = newChangeId;
           await _db.customStatement(
-            'DELETE FROM snapshot_item WHERE snapshot_id = ? AND change_id = ?',
+            "UPDATE snapshot_item SET disposition='superseded', reason='recovered_as_new' WHERE snapshot_id = ? AND change_id = ?",
             [item.snapshotId, item.changeId],
           );
           await _db.customStatement(
@@ -1281,8 +1052,8 @@ class SnapshotReconciliationService {
               now,
               item.entityType,
               newId,
-              item.reviewedRevision ?? _payloadRevision(item),
-              item.reviewedDigest,
+              item.token?.revision,
+              item.token?.digest,
               newChangeId,
             ],
           );
@@ -1305,28 +1076,27 @@ class SnapshotReconciliationService {
       } finally {
         await _db.setSetting(AppDatabase.syncSuppressOutboxSettingKey, '0');
       }
+      if (pairingIsCurrent != null && !await pairingIsCurrent()) {
+        throw const SnapshotReviewChangedException([]);
+      }
+      final remaining = await reviewCount(
+        peerId: active.peerId,
+        epoch: active.epoch,
+        snapshotId: active.snapshotId,
+      );
+      return (
+        recovered: recoveredCount,
+        kept: kept.length,
+        remaining: remaining,
+      );
     });
-    final remaining = await reviewCount();
-    return (recovered: recoveredCount, kept: kept.length, remaining: remaining);
-  }
-
-  int? _payloadRevision(SnapshotReviewItem item) {
-    try {
-      final decoded = jsonDecode(item.payloadJson);
-      if (decoded is! Map) return null;
-      final payload = decoded['payload'];
-      if (payload is! Map) return null;
-      final key = SyncChangeApplier.versionKeyFor(item.entityType);
-      final value = key == null ? null : payload[key];
-      return value is int ? value : null;
-    } catch (_) {
-      return null;
-    }
+    if (refreshed.isNotEmpty) throw SnapshotReviewRefreshException(refreshed);
+    return result;
   }
 
   /// References that can be cleared when a recovered row loses its parent but
   /// still makes sense on its own. Every other reference is NOT NULL, so a
-  /// recovered child of a kept parent must keep the deletion instead.
+  /// recovered child needs a surviving parent.
   static const _detachableReferences = <String, Set<String>>{
     'todo': {'parent_id', 'project_id'},
     'daily_plan_item': {'todo_item_id', 'project_task_id'},
@@ -1371,20 +1141,6 @@ class SnapshotReconciliationService {
               field: field,
               key: '${_referenceTargets[field]}:${payload[field]}',
             ),
-      ];
-    } catch (_) {
-      return const [];
-    }
-  }
-
-  List<String> _referencesToRaw(String payloadJson) {
-    try {
-      final decoded = jsonDecode(payloadJson);
-      if (decoded is! Map) return const [];
-      final type = decoded['entityType'];
-      if (type is! String) return const [];
-      return [
-        for (final ref in _referencesOfPayload(type, payloadJson)) ref.key,
       ];
     } catch (_) {
       return const [];

@@ -5,6 +5,7 @@ import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:locus_planner/core/db/app_database.dart';
 import 'package:locus_planner/core/services/snapshot_reconciliation_service.dart';
+import 'package:locus_planner/core/services/sync_change_applier.dart';
 
 void main() {
   late AppDatabase db;
@@ -130,10 +131,7 @@ void main() {
       }),
     );
 
-    final result = await service.resolve({
-      'phone/1': 'recover',
-      'phone/2': 'leave',
-    });
+    final result = await service.resolve({'phone/1': 'recover'});
     expect(result.recovered, 2);
     final rows = await db.select(db.todoItems).get();
     final parent = rows.singleWhere((row) => row.title == 'Parent');
@@ -274,14 +272,13 @@ void main() {
       }),
     );
 
-    final result = await service.resolve({
-      'phone/1': 'keep',
-      'phone/2': 'recover',
-    });
-    expect(result.kept, 2);
-    expect(result.recovered, 0);
-    expect(await db.select(db.todoItems).get(), isEmpty);
-    expect(await db.select(db.todoCompletions).get(), isEmpty);
+    await expectLater(
+      service.resolve({'phone/1': 'keep', 'phone/2': 'recover'}),
+      throwsA(isA<SnapshotRecoveryRequiresOwnerException>()),
+    );
+    expect(await db.select(db.todoItems).get(), hasLength(1));
+    expect(await db.select(db.todoCompletions).get(), hasLength(1));
+    expect(await service.reviewCount(), 2);
   });
 
   test(
@@ -483,6 +480,15 @@ void main() {
           'payload': {'id': 'p1', 'name': 'Project'},
         }),
       );
+      final remote = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(remote.close);
+      final receiver = SyncChangeApplier(remote);
+      final before = await SyncChangeApplier.readFullState(db);
+      await receiver.apply(before);
+      expect((await remote.getTodoItem(childId))!.projectId, 'p1');
+      final originalFields = before.singleWhere(
+        (e) => e['entityId'] == childId,
+      )['payload']['fv'];
       final beforeOutbox = await db
           .customSelect('SELECT COALESCE(MAX(id), 0) AS n FROM sync_outbox')
           .getSingle();
@@ -512,6 +518,23 @@ void main() {
       expect(queued.read<int>('id'), greaterThan(oldMax));
       final payload = jsonDecode(queued.read<String>('payload'));
       expect(payload['project_id'], project.id);
+      expect(
+        payload['fv']['project_id'][0],
+        greaterThan(originalFields['project_id'][0] as int),
+      );
+      expect(payload['fv']['title'], originalFields['title']);
+      final snapshot = await SyncChangeApplier.readFullState(db);
+      final successor = {
+        ...snapshot.singleWhere((e) => e['entityId'] == childId),
+        'payload': payload,
+      };
+      for (var pass = 0; pass < 2; pass++) {
+        await receiver.apply([
+          snapshot.singleWhere((e) => e['entityId'] == project.id),
+          successor,
+        ]);
+        expect((await remote.getTodoItem(childId))!.projectId, project.id);
+      }
     },
   );
 
@@ -676,6 +699,22 @@ void main() {
       );
       expect(refreshed.single.reason, 'stale_review');
       expect(refreshed.single.title, 'A edited');
+      await service.resolve(
+        {'row-a': 'recover'},
+        scope: scope,
+        tokens: {'row-a': refreshed.single.token!},
+      );
+      final uploads = await db
+          .customSelect(
+            "SELECT payload_json FROM snapshot_item WHERE disposition='approved_upload'",
+          )
+          .get();
+      expect(
+        uploads.map(
+          (r) => jsonDecode(r.read<String>('payload_json'))['payload']['title'],
+        ),
+        unorderedEquals(['A edited', 'B']),
+      );
     },
   );
 
@@ -792,9 +831,56 @@ void main() {
       ),
       throwsA(isA<SnapshotRecoveryRequiresOwnerException>()),
     );
+    await expectLater(
+      service.resolve(
+        {'owner2': 'keep', 'attachment2': 'recover'},
+        scope: scope2,
+        owners: {'attachment2': (type: 'todo', id: 'owner-todo-2')},
+      ),
+      throwsA(isA<SnapshotRecoveryRequiresOwnerException>()),
+    );
     expect(await db.select(db.attachments).get(), hasLength(2));
     expect(await service.reviewCount(), 2);
   });
+
+  test(
+    'bulk recovery preserves a deferred choice and refuses a changed pairing',
+    () async {
+      for (final id in ['a', 'b']) {
+        await db.addTodoItem(id, null, id: id);
+        await reviewItem(
+          changeId: id,
+          type: 'todo',
+          id: id,
+          payloadJson: jsonEncode({
+            'entityType': 'todo',
+            'entityId': id,
+            'operation': 'upsert',
+            'payload': {'id': id, 'title': id},
+          }),
+        );
+      }
+      final scope = await service.activeScope(peerId: 'desktop', epoch: 'e1');
+      var checks = 0;
+      await expectLater(
+        service.resolve(
+          {'a': 'leave'},
+          scope: scope,
+          explicitRestoreAll: true,
+          pairingIsCurrent: () async => ++checks == 1,
+        ),
+        throwsA(isA<SnapshotReviewChangedException>()),
+      );
+      expect(await service.reviewCount(), 2);
+      final result = await service.resolve(
+        {'a': 'leave'},
+        scope: scope,
+        explicitRestoreAll: true,
+      );
+      expect(result.recovered, 1);
+      expect((await service.reviewItems()).single.entityId, 'a');
+    },
+  );
 
   test('leaving a row keeps it staged for later', () async {
     await db.addTodoItem('Later', null, id: 't1');
