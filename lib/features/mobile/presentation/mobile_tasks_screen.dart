@@ -78,7 +78,9 @@ class _TasksScreen extends ConsumerWidget {
                           if (value != 'delete') return;
                           final task = items[i];
                           final repository = ref.read(taskRepositoryProvider);
-                          final subtree = await repository.deleteCascade(task);
+                          final undoDeletion = await repository.deleteForUndo(
+                            task,
+                          );
                           if (!context.mounted) return;
                           ScaffoldMessenger.of(context)
                             ..hideCurrentSnackBar()
@@ -87,8 +89,7 @@ class _TasksScreen extends ConsumerWidget {
                                 content: Text('Deleted “${task.title}”'),
                                 action: SnackBarAction(
                                   label: 'Undo',
-                                  onPressed: () =>
-                                      repository.restoreSubtree(subtree),
+                                  onPressed: undoDeletion,
                                 ),
                               ),
                             );

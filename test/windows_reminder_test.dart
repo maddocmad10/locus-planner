@@ -136,6 +136,29 @@ void main() {
     expect(rows.every((row) => !row.degraded), isTrue);
   });
 
+  test('failed cancellation retains state until a verified retry', () async {
+    await insertTask(db, DateTime.now(), id: 'retain');
+    await service.refresh();
+    expect(await store.all(), isNotEmpty);
+    await db.setSetting(AppDatabase.eventRemindersSettingKey, 'false');
+    await db.setSetting(AppDatabase.taskRemindersSettingKey, 'false');
+    toast.cancelThrows = true;
+    await service.refresh();
+    expect(
+      await db.getSetting(AppDatabase.reminderSchedulingDegradedSettingKey),
+      '1',
+    );
+    expect(await store.all(), isNotEmpty);
+    toast.cancelThrows = false;
+    await service.refresh();
+    expect(toast.accepted, isEmpty);
+    expect(await store.all(), isEmpty);
+    expect(
+      await db.getSetting(AppDatabase.reminderSchedulingDegradedSettingKey),
+      '0',
+    );
+  });
+
   test('hide titles never sends the title or body to the OS', () async {
     final now = DateTime.now();
     await db.setSetting(AppDatabase.hideNotificationTitlesSettingKey, '1');

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -83,6 +84,30 @@ void main() {
     code: server.pairingCode!,
     fingerprint: server.fingerprint!,
   );
+
+  test('a stalled JSON response releases sync for the next attempt', () async {
+    await pair();
+    final stalled = await HttpServer.bindSecure(
+      InternetAddress.loopbackIPv4,
+      0,
+      testTlsIdentity.toSecurityContext(),
+    );
+    addTearDown(() => stalled.close(force: true));
+    stalled.listen((request) async {
+      request.response.bufferOutput = false;
+      request.response.write('{');
+      await request.response.flush();
+    });
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+      'locus.sync.host',
+      'https://127.0.0.1:${stalled.port}',
+    );
+    await expectLater(client.syncNow(), throwsA(isA<TimeoutException>()));
+    await prefs.setString('locus.sync.host', host);
+    await client.syncNow();
+    expect((await client.status()).paired, isTrue);
+  }, timeout: const Timeout(Duration(minutes: 1)));
 
   Future<void> insertTodo(AppDatabase db, String id, String title) =>
       db.customStatement(

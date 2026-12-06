@@ -49,8 +49,8 @@ class AppLockSettings {
   /// 0 means "lock as soon as the app is left". Default is one minute.
   final int autoLockSeconds;
 
-  /// The stored verifier could not be read or understood. The lock is treated
-  /// as off (fail open) and the UI should tell the user to set a new PIN.
+  /// The store returned a malformed verifier. Settings prompts for a new PIN.
+  /// A storage read error instead keeps the privacy cover active.
   final bool damaged;
 }
 
@@ -299,15 +299,7 @@ class AppLockService {
     return max(now, lastSeenMs);
   }
 
-  Future<String?> _readRaw() async {
-    try {
-      return await store.read();
-    } catch (error, stack) {
-      _damaged = true;
-      await ErrorLogService.log(error, stack);
-      return null;
-    }
-  }
+  Future<String?> _readRaw() => store.read();
 
   Future<void> _write(_PinConfig config) =>
       store.write(jsonEncode(config.toJson()));

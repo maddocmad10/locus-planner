@@ -13,6 +13,15 @@ import 'package:locus_planner/features/app_lock/providers/app_lock_controller.da
 
 import 'helpers/memory_app_lock_store.dart';
 
+class _IntermittentLockStore extends MemoryAppLockStore {
+  bool unavailable = false;
+  @override
+  Future<String?> read() async {
+    if (unavailable) throw StateError('Credential store is offline');
+    return super.read();
+  }
+}
+
 AppLockService _service([MemoryAppLockStore? store]) =>
     testAppLockService(store);
 
@@ -562,6 +571,24 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 20));
     }
+
+    testWidgets('credential read failure keeps cover until retry and PIN', (
+      tester,
+    ) async {
+      final vault = _IntermittentLockStore();
+      service = testAppLockService(vault);
+      await service.enable('1234');
+      vault.unavailable = true;
+      await pumpGateWith(tester, const Scaffold(body: Text('Planner')));
+      expect(find.text('Retry'), findsOneWidget);
+      vault.unavailable = false;
+      await tester.tap(find.text('Retry'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 20));
+      expect(find.byKey(const ValueKey('app-lock-pin')), findsOneWidget);
+      await enterPin(tester, '1234');
+      expect(find.byKey(const ValueKey('app-lock-pin')), findsNothing);
+    });
 
     testWidgets('text survives locking and unlocking', (tester) async {
       await service.enable('1234', autoLockSeconds: 0);

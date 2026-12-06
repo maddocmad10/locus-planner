@@ -81,6 +81,20 @@ void main() {
     expect(find.text('Recovered unsaved draft'), findsOneWidget);
     expect(find.text('Recovered draft text'), findsOneWidget);
 
+    await tester.tap(find.text('Keep'));
+    await tester.pump();
+    expect(find.text('Recovered unsaved draft'), findsNothing);
+    expect((await repository.loadDraft())?.text, 'Recovered draft text');
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [databaseProvider.overrideWithValue(db)],
+        child: const MaterialApp(home: DiaryPage()),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
     await tester.tap(find.text('Discard'));
     await tester.pump();
     expect(find.text('Recovered unsaved draft'), findsNothing);

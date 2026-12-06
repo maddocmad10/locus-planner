@@ -3,6 +3,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:locus_planner/core/db/app_database.dart';
 import 'package:locus_planner/core/services/undo_service.dart';
 import 'package:locus_planner/core/utils/completion_slot.dart';
+import 'package:locus_planner/core/utils/app_clock.dart';
 import 'package:locus_planner/core/utils/recurrence_spec.dart';
 import 'package:locus_planner/features/tasks/data/task_repository.dart';
 
@@ -19,6 +20,9 @@ void main() {
   test(
     'a date-only slot survives completion and advances as a civil date',
     () async {
+      final original = AppClock.now;
+      addTearDown(() => AppClock.now = original);
+      AppClock.now = () => DateTime(2026, 12, 1, 10);
       final id = await repository.add(
         title: 'Civil',
         dueDate: DateTime(2026, 12, 1),

@@ -383,6 +383,8 @@ void main() {
         addTearDown(() => AppClock.now = original);
         AppClock.now = () => DateTime(2026, 12, 2, 1, 30);
         await repository.toggle(id, true);
+        // SQLite stamps versions using the real clock. Receive in that clock domain.
+        AppClock.now = original;
         // The author's December 2 civil date may still be December 1 on a receiver.
         final after = await SyncChangeApplier.readFullState(db);
         final task = after.singleWhere((e) => e['entityType'] == 'todo');

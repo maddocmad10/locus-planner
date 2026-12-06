@@ -18,10 +18,10 @@ what stays in plain form.
   lock-out time are persisted in the verifier record, so killing the app does
   not reset them. Moving the system clock backwards does not shorten a wait.
 - Key derivation runs on a worker isolate; the UI thread is not blocked.
-- If the verifier record cannot be read or is damaged, the lock fails open:
-  the user is not locked out of their own data. The error is logged and Settings
-  shows a notice asking for a new PIN. This is a deliberate availability
-  trade-off.
+- If reading the credential store fails, Locus covers the planner and offers
+  Retry. Once the store is available, the configured PIN is required.
+- If the store returns a malformed verifier, Locus logs the damage, disables
+  the unusable lock, and asks the owner to set a new PIN in Settings.
 - On Android, `FLAG_SECURE` is set while the lock is enabled, so the recent-apps
   thumbnail and screenshots do not show planner content. The lock overlay is
   installed above the Navigator, so dialogs and pushed routes are covered too.

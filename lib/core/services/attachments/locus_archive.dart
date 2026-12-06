@@ -13,6 +13,7 @@ import 'package:unorm_dart/unorm_dart.dart' as unorm;
 
 import '../../db/app_database.dart';
 import '../../utils/app_clock.dart';
+import '../../security/atomic_file.dart';
 import '../crypto/key_derivation.dart';
 import '../data_export_service.dart';
 import 'attachment_images.dart';
@@ -79,6 +80,8 @@ class LocusArchiveService {
   static const format = 'locus.archive';
   static const version = 1;
   static const iterations = 210000;
+  static const maxManifestBytes = 64 * 1024 * 1024;
+  static const maxBlobCount = 100000;
   static const chunkSize = 64 * 1024;
   static const maxPlainBytes = 4 * 1024 * 1024 * 1024;
   static const plainMagic = <int>[
@@ -126,17 +129,20 @@ class LocusArchiveService {
       throw const LocusArchiveException('The logical backup is not valid.');
     }
 
-    final rows = await db.select(db.attachments).get();
+    final rows = (backup['attachments'] as List).cast<Map<String, dynamic>>();
     // Keep only metadata here: blobs are read one at a time below so a large
     // archive does not hold every file in memory at once.
     final blobs = <({String sha256, int sizeBytes})>[];
     final missing = <String>[];
+    final seen = <String>{};
     for (final row in rows) {
-      if (!await attachments.store.hasBlob(row.sha256)) {
-        if (!missing.contains(row.sha256)) missing.add(row.sha256);
+      final hash = row['sha256'] as String;
+      if (!seen.add(hash)) continue;
+      if (!await attachments.store.hasBlob(hash)) {
+        missing.add(hash);
         continue;
       }
-      blobs.add((sha256: row.sha256, sizeBytes: row.sizeBytes));
+      blobs.add((sha256: hash, sizeBytes: row['sizeBytes'] as int));
     }
 
     final manifest = <String, dynamic>{
@@ -153,6 +159,17 @@ class LocusArchiveService {
     };
     final manifestBytes = utf8.encode(jsonEncode(manifest));
 
+    if (manifestBytes.length > maxManifestBytes ||
+        blobs.length > maxBlobCount) {
+      throw const LocusArchiveException(
+        'The archive exceeds the supported manifest or attachment limit.',
+      );
+    }
+    if (missing.isNotEmpty && await target.exists()) {
+      throw const LocusArchiveException(
+        'Missing attachments prevent replacing the existing archive.',
+      );
+    }
     final plainLength =
         plainMagic.length +
         8 +
@@ -178,36 +195,45 @@ class LocusArchiveService {
       iterations,
     );
 
-    final output = await target.open(mode: FileMode.write);
+    final temp = File('${target.path}.${_random.nextInt(1 << 32)}.tmp');
+    await temp.create(exclusive: true);
     try {
-      await output.writeFrom(headerBytes);
-      final writer = _ChunkedSealWriter(
-        output,
-        key,
-        nonceBase,
-        headerBytes,
-        expectedLength: plainLength,
-      );
-      await writer.add(plainMagic);
-      await writer.add(_uint64(manifestBytes.length));
-      await writer.add(manifestBytes);
-      await writer.add(_uint32(blobs.length));
-      for (final entry in blobs) {
-        // One blob at a time: verify its hash, then stream it straight through
-        // the chunked cipher. No plaintext container is ever written to disk.
-        final bytes = await attachments.store.readBytes(entry.sha256);
-        if (bytes.length != entry.sizeBytes) {
-          throw const LocusArchiveException(
-            'An attachment changed size while the archive was built.',
-          );
+      final output = await temp.open(mode: FileMode.write);
+      try {
+        await output.writeFrom(headerBytes);
+        final writer = _ChunkedSealWriter(
+          output,
+          key,
+          nonceBase,
+          headerBytes,
+          expectedLength: plainLength,
+        );
+        await writer.add(plainMagic);
+        await writer.add(_uint64(manifestBytes.length));
+        await writer.add(manifestBytes);
+        await writer.add(_uint32(blobs.length));
+        for (final entry in blobs) {
+          // One blob at a time: verify its hash, then stream it straight through
+          // the chunked cipher. No plaintext container is ever written to disk.
+          final bytes = await attachments.store.readBytes(entry.sha256);
+          if (bytes.length != entry.sizeBytes) {
+            throw const LocusArchiveException(
+              'An attachment changed size while the archive was built.',
+            );
+          }
+          await writer.add(ascii.encode(entry.sha256));
+          await writer.add(_uint64(bytes.length));
+          await writer.add(bytes);
         }
-        await writer.add(ascii.encode(entry.sha256));
-        await writer.add(_uint64(bytes.length));
-        await writer.add(bytes);
+        await writer.close();
+        await output.flush();
+      } finally {
+        await output.close();
       }
-      await writer.close();
+      await verifyArchive(archive: temp, passphrase: passphrase);
+      await AtomicFile.replace(temp, target);
     } finally {
-      await output.close();
+      await AtomicFile.deleteIfExists(temp);
     }
     return ArchiveBuildResult(
       file: target,
@@ -264,7 +290,7 @@ class LocusArchiveService {
         throw const LocusArchiveException('This is not a Locus archive.');
       }
       final manifestLength = _readUint64(await reader.readExact(8), 0);
-      if (manifestLength < 2 || manifestLength > 64 * 1024 * 1024) {
+      if (manifestLength < 2 || manifestLength > maxManifestBytes) {
         throw const LocusArchiveException('The archive manifest is invalid.');
       }
       final manifest = jsonDecode(
@@ -277,7 +303,7 @@ class LocusArchiveService {
         throw const LocusArchiveException('Unsupported archive version.');
       }
       final blobCount = _readUint32(await reader.readExact(4), 0);
-      if (blobCount < 0 || blobCount > 100000) {
+      if (blobCount < 0 || blobCount > maxBlobCount) {
         throw const LocusArchiveException('The archive blob list is invalid.');
       }
       final seen = <String>{};
@@ -298,6 +324,7 @@ class LocusArchiveService {
         }
         seen.add(hash);
       }
+      await reader.finish();
       final backup = manifest['backup'] as Map<String, dynamic>;
       final missing = {
         for (final value in (manifest['missing_hashes'] as List? ?? const []))
@@ -319,6 +346,8 @@ class LocusArchiveService {
 
   Future<ArchiveRestoreReport> restore({
     required AppDatabase db,
+    DataExportService? exportService,
+    Future<void> Function(BackupImportPlan)? confirmImport,
     required AttachmentService attachments,
     required File archive,
     required String passphrase,
@@ -366,7 +395,7 @@ class LocusArchiveService {
         throw const LocusArchiveException('This is not a Locus archive.');
       }
       final manifestLength = _readUint64(await reader.readExact(8), 0);
-      if (manifestLength < 2 || manifestLength > 64 * 1024 * 1024) {
+      if (manifestLength < 2 || manifestLength > maxManifestBytes) {
         throw const LocusArchiveException('The archive manifest is invalid.');
       }
       final manifestBytes = await reader.readExact(manifestLength.toInt());
@@ -380,6 +409,11 @@ class LocusArchiveService {
       if (backup is! Map<String, dynamic>) {
         throw const LocusArchiveException('The archive has no backup.');
       }
+      final json = jsonEncode(backup);
+      final plan = BackupImportPlan.parse(json);
+      if (confirmImport != null) await confirmImport(plan);
+      final export = exportService ?? DataExportService(db);
+      await export.createRecoveryBackup();
       // The manifest's backup rows know which hashes are images, so a restore
       // can regenerate thumbnails that were not carried in the archive.
       final imageHashes = <String>{
@@ -388,7 +422,7 @@ class LocusArchiveService {
             row['sha256'] as String,
       };
       final blobCount = _readUint32(await reader.readExact(4), 0);
-      if (blobCount < 0 || blobCount > 100000) {
+      if (blobCount < 0 || blobCount > maxBlobCount) {
         throw const LocusArchiveException('The archive blob list is invalid.');
       }
       final seen = <String>{};
@@ -450,9 +484,7 @@ class LocusArchiveService {
         }
       }
       await reader.finish();
-      final report = await DataExportService(
-        db,
-      ).restoreFromJson(jsonEncode(backup));
+      final report = await export.restoreFromJson(json);
       final restoredRows = backup.values.whereType<List<dynamic>>().fold<int>(
         0,
         (sum, rows) => sum + rows.length,

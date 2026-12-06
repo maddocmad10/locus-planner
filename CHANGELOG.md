@@ -2,6 +2,15 @@
 
 All notable changes to Locus Planner are recorded here.
 
+## [1.6.1] - unreleased
+
+- Preserve newer schedules and date-only tasks when syncing with offline or older peers. Edits made after receiving a task from a faster clock propagate correctly.
+- Restore My Day entries, time blocks, completion history and attachment references when undoing task deletion.
+- Verify attachment archives before replacing an export, preview archive imports, and save a recovery copy before applying them.
+- Keep recovered diary drafts until save or discard, and keep the planner locked if device credential storage is unavailable.
+- Improve Android reminder navigation, shared-file queuing and clipboard image handling. Retry interrupted mobile syncs on the next request and failed Windows reminder cancellation during reconciliation.
+- Calculate available time inside working hours and count overlapping breaks and meetings once.
+
 ## [1.6.0] - unreleased
 
 - Sync schema v23: HLC counters on row versions, per-field versions, a shared

@@ -272,6 +272,8 @@ object Reminders {
             .setAutoCancel(true)
         // Tapping the notification opens the app. Tasks open the Tasks tab.
         context.packageManager.getLaunchIntentForPackage(context.packageName)?.let { launch ->
+            // Categories participate in PendingIntent identity. Extras alone do not.
+            launch.addCategory("com.locusplanner.reminder.${reminder.kind}:${reminder.id}")
             launch.putExtra(
                 "locus.open_tab",
                 if (reminder.kind == "task") "tasks" else "today",

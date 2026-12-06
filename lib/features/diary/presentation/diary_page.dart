@@ -137,9 +137,7 @@ class _DiaryPageState extends ConsumerState<DiaryPage>
     );
   }
 
-  Future<void> _keepRecoveredDraft() async {
-    await _repository.clearDraft();
-    if (!mounted) return;
+  void _keepRecoveredDraft() {
     setState(() => _showDraftBanner = false);
   }
 

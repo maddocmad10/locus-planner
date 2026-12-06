@@ -2358,7 +2358,10 @@ class MobileSyncClient {
       final response = await request.close().timeout(
         const Duration(seconds: 20),
       );
-      final text = await utf8.decoder.bind(response).join();
+      final text = await utf8.decoder
+          .bind(response.timeout(const Duration(seconds: 20)))
+          .join()
+          .timeout(const Duration(minutes: 2));
       final decoded = text.isEmpty ? <String, dynamic>{} : jsonDecode(text);
       if (response.statusCode == HttpStatus.conflict &&
           decoded is Map &&

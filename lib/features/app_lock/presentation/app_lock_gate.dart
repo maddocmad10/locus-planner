@@ -63,8 +63,10 @@ class _AppLockGateState extends ConsumerState<AppLockGate>
 
   @override
   Widget build(BuildContext context) {
-    final lock = ref.watch(appLockControllerProvider).valueOrNull;
-    final blocked = lock == null || lock.locked;
+    final result = ref.watch(appLockControllerProvider);
+    final lock = result.valueOrNull;
+    final blocked =
+        result.hasError || result.isLoading || lock == null || lock.locked;
     return Stack(
       fit: StackFit.expand,
       children: [
@@ -77,7 +79,28 @@ class _AppLockGateState extends ConsumerState<AppLockGate>
         ),
         if (blocked)
           Positioned.fill(
-            child: lock == null
+            child: result.hasError
+                ? Material(
+                    child: Center(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Text(
+                            'The device credential store is unavailable.',
+                          ),
+                          const Text(
+                            'Unlock the device credential store, then try again.',
+                          ),
+                          FilledButton(
+                            onPressed: () =>
+                                ref.invalidate(appLockControllerProvider),
+                            child: const Text('Retry'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  )
+                : result.isLoading || lock == null
                 ? const _LockCover()
                 : _LockOverlayHost(lockedOutUntil: lock.lockedOutUntil),
           ),

@@ -30,6 +30,7 @@ class WindowsReminderService {
   StreamSubscription<List<Event>>? _eventSubscription;
   StreamSubscription<List<TodoItem>>? _taskSubscription;
   Timer? _midnightTimer;
+  Timer? _cancelRetry;
   Future<void>? _inFlight;
   bool _again = false;
   Future<void> _queue = Future<void>.value();
@@ -62,6 +63,7 @@ class WindowsReminderService {
   }
 
   Future<void> stop() async {
+    _cancelRetry?.cancel();
     NotificationService.clearOsScheduledIds();
     _midnightTimer?.cancel();
     _midnightTimer = null;
@@ -196,11 +198,25 @@ class WindowsReminderService {
     if (!eventsEnabled) _notification?.cancelAllEventReminders();
     if (!tasksEnabled) _notification?.cancelAllTaskReminders();
 
+    _cancelRetry?.cancel();
     if (!eventsEnabled && !tasksEnabled) {
+      var cleared = false;
       try {
         await _toast.cancelAllExcept(const {});
+        cleared = (await _toast.listScheduled())?.isEmpty == true;
       } catch (_) {
-        // Reconciliation must continue even when the native side is unhappy.
+        // Keep the persisted ownership records until Windows confirms removal.
+      }
+      if (!cleared) {
+        await _recordSchedulingHealth(degraded: true);
+        await _updateBadge(now);
+        if (_eventSubscription != null) {
+          _cancelRetry = Timer(
+            const Duration(minutes: 1),
+            () => unawaited(refresh()),
+          );
+        }
+        return _confirmedIds;
       }
       await _store.removeExcept(const {});
       NotificationService.setOsOwned(ids: const {}, entityKeys: const {});

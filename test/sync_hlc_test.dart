@@ -4,6 +4,8 @@ import 'package:drift/drift.dart';
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:locus_planner/core/db/app_database.dart';
+import 'package:locus_planner/core/services/undo_service.dart';
+import 'package:locus_planner/features/tasks/data/task_repository.dart';
 import 'package:locus_planner/core/services/sync_change_applier.dart';
 
 Future<AppDatabase> _db(String device) async {
@@ -36,7 +38,112 @@ Future<void> _apply(AppDatabase target, Map<String, dynamic> change) async {
   ]);
 }
 
+void scheduleMergeTests() {
+  Map<String, dynamic> wire(
+    int version,
+    int scheduleVersion,
+    String device,
+    String title,
+    String rule, {
+    String id = 't1',
+  }) => {
+    'entityType': 'todo',
+    'entityId': id,
+    'operation': 'upsert',
+    'deviceId': device,
+    'payload': {
+      'id': id,
+      'title': title,
+      'completed': 0,
+      'created_at': 100,
+      'updated_at': version,
+      'hlc_counter': 0,
+      'recurrence_rule': rule,
+      'recurrence_spec': null,
+      'fv': {
+        'title': [version, 0, device],
+        'recurrence_rule': [scheduleVersion, 0, 'schedule-writer'],
+        'recurrence_spec': [scheduleVersion, 0, 'schedule-writer'],
+      },
+    },
+  };
+  test('later title-only update preserves newer schedule', () async {
+    final db = await _db('receiver');
+    addTearDown(db.close);
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final apply = SyncChangeApplier(db);
+    await apply.apply([
+      wire(now - 1000, now - 1000, 'a', 'old title', 'weekly'),
+    ]);
+    await apply.apply([wire(now, now - 2000, 'b', 'new title', 'daily')]);
+    expect((await db.getTodoItem('t1'))!.recurrenceRule, 'weekly');
+  });
+  test(
+    'first sync from a fast peer allows the next local edit to win',
+    () async {
+      final db = await _db('receiver');
+      final peer = await _db('fast-peer');
+      addTearDown(db.close);
+      addTearDown(peer.close);
+      final stamp = DateTime.now()
+          .add(const Duration(minutes: 3))
+          .millisecondsSinceEpoch;
+      final original = wire(stamp, stamp, 'fast-peer', 'original', 'daily');
+      await SyncChangeApplier(peer).apply([original]);
+      final receiver = SyncChangeApplier(db);
+      final older = stamp - const Duration(minutes: 2).inMilliseconds;
+      await receiver.apply([
+        wire(older, older, 'slow-peer', 'another task', 'daily', id: 't2'),
+        original,
+      ]);
+      // Updating the other task after the newer arrival must also preserve
+      // the shared clock used to timestamp the next local edit.
+      await receiver.apply([
+        wire(older + 1, older, 'slow-peer', 'another edit', 'daily', id: 't2'),
+      ]);
+      await (db.update(db.todoItems)..where((t) => t.id.equals('t1'))).write(
+        const TodoItemsCompanion(title: Value('edited after sync')),
+      );
+      final snapshot = await SyncChangeApplier.readFullState(db);
+      await SyncChangeApplier(peer).apply(snapshot);
+      expect((await peer.getTodoItem('t1'))!.title, 'edited after sync');
+    },
+  );
+  test(
+    'older peer changing a title preserves date-only slot identity',
+    () async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      final tasks = TaskRepository(db, UndoService());
+      final id = await tasks.add(
+        title: 'new peer',
+        dueDate: DateTime(2026, 12, 4),
+      );
+      final original = (await db.getTodoItem(id))!;
+      expect(original.dueDateKey, '2026-12-04');
+      final todo = (await SyncChangeApplier.readFullState(
+        db,
+      )).singleWhere((r) => r['entityType'] == 'todo');
+      final payload = todo['payload'] as Map<String, dynamic>;
+      final later = (payload['updated_at'] as int) + 100;
+      payload['updated_at'] = later;
+      payload['title'] = 'old peer edit';
+      final fields = payload['fv'] as Map;
+      fields['title'] = [later, 0, 'old'];
+      for (final name in ['due_kind', 'due_date_key', 'undated_generation']) {
+        payload.remove(name);
+        fields.remove(name);
+      }
+      await SyncChangeApplier(db).apply([todo]);
+      final changed = (await db.getTodoItem(id))!;
+      expect(changed.title, 'old peer edit');
+      expect(changed.dueDateKey, '2026-12-04');
+    },
+  );
+}
+
 void main() {
+  scheduleMergeTests();
   test(
     'an equal-clock winner remains replayable after its reply is lost',
     () async {

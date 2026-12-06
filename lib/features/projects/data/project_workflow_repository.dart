@@ -191,20 +191,41 @@ class ProjectWorkflowRepository {
   }
 
   Future<void> deleteTaskWithUndo(Task task) async {
-    final dependencies =
-        await (_db.select(_db.taskDependencies)..where(
-              (t) =>
-                  t.predecessorTaskId.equals(task.id) |
-                  t.successorTaskId.equals(task.id),
-            ))
-            .get();
-    await (_db.delete(_db.tasks)..where((t) => t.id.equals(task.id))).go();
+    final saved = await _db.transaction(() async {
+      final current = await (_db.select(
+        _db.tasks,
+      )..where((t) => t.id.equals(task.id))).getSingle();
+      final items = await (_db.select(
+        _db.dailyPlanItems,
+      )..where((t) => t.projectTaskId.equals(task.id))).get();
+      final blocks = await (_db.select(
+        _db.taskScheduleBlocks,
+      )..where((t) => t.projectTaskId.equals(task.id))).get();
+      final dependencies =
+          await (_db.select(_db.taskDependencies)..where(
+                (t) =>
+                    t.predecessorTaskId.equals(task.id) |
+                    t.successorTaskId.equals(task.id),
+              ))
+              .get();
+      await (_db.delete(_db.tasks)..where((t) => t.id.equals(task.id))).go();
+      return (
+        task: current,
+        items: items,
+        blocks: blocks,
+        dependencies: dependencies,
+      );
+    });
     _undo.offer(
       label: 'project task',
       restore: () async {
         await _db.transaction(() async {
-          await _db.into(_db.tasks).insertOnConflictUpdate(task);
-          for (final dependency in dependencies) {
+          await _db.into(_db.tasks).insert(saved.task);
+          await _db.batch((batch) {
+            batch.insertAll(_db.dailyPlanItems, saved.items);
+            batch.insertAll(_db.taskScheduleBlocks, saved.blocks);
+          });
+          for (final dependency in saved.dependencies) {
             await _db
                 .into(_db.taskDependencies)
                 .insertOnConflictUpdate(dependency);

@@ -4,8 +4,11 @@ import 'package:locus_planner/core/db/app_database.dart';
 import 'package:locus_planner/core/domain/project_status.dart';
 import 'package:locus_planner/core/services/undo_service.dart';
 import 'package:locus_planner/core/utils/sync_ids.dart';
+import 'package:locus_planner/features/calendar/data/schedule_block_repository.dart';
+import 'package:locus_planner/features/my_day/data/my_day_repository.dart';
 import 'package:locus_planner/features/projects/data/project_repository.dart';
 import 'package:locus_planner/features/projects/data/project_workflow_repository.dart';
+import 'package:locus_planner/features/tasks/data/task_repository.dart';
 
 void main() {
   late AppDatabase db;
@@ -131,10 +134,19 @@ void main() {
     );
   });
 
-  test('deleting and restoring a task keeps its dependency edges', () async {
+  test('Undo restores project task dependencies and planning rows', () async {
     final project = await createProject('Launch');
     final first = await addTask(project.id, 'First');
     final second = await addTask(project.id, 'Second');
+    final start = DateTime(2026, 5, 20, 10);
+    final planning = MyDayRepository(db, TaskRepository(db, undo), projects);
+    await planning.addProjectTask(day: start, taskId: first.id);
+    final plan = await db.select(db.dailyPlanItems).getSingle();
+    final block = await ScheduleBlockRepository(db, undo).createBlock(
+      projectTaskId: first.id,
+      startAt: start,
+      endAt: start.add(const Duration(hours: 1)),
+    );
     await workflow.addDependency(
       predecessorTaskId: first.id,
       successorTaskId: second.id,
@@ -143,9 +155,18 @@ void main() {
     await workflow.deleteTaskWithUndo(first);
     expect(await db.select(db.tasks).get(), hasLength(1));
     expect(await db.select(db.taskDependencies).get(), isEmpty);
+    expect(await db.select(db.dailyPlanItems).get(), isEmpty);
+    expect(await db.select(db.taskScheduleBlocks).get(), isEmpty);
 
     expect(await undo.undo(), isTrue);
     expect(await db.select(db.tasks).get(), hasLength(2));
+    final restoredPlan = await db.select(db.dailyPlanItems).getSingle();
+    final restoredBlock = await db.select(db.taskScheduleBlocks).getSingle();
+    expect(restoredPlan.id, plan.id);
+    expect(restoredPlan.projectTaskId, first.id);
+    expect(restoredBlock.id, block.id);
+    expect(restoredBlock.projectTaskId, first.id);
+    expect(restoredBlock.startAt, start);
     final dependencies = await workflow.loadDependencies(project.id);
     expect(dependencies, hasLength(1));
     expect(dependencies.single.predecessorTaskId, first.id);

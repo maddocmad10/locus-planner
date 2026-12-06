@@ -20,6 +20,8 @@ class ClipboardImageService {
         return await _channel.invokeMethod<Uint8List>('readImage');
       }
       if (Platform.isWindows) return _readWindowsClipboard();
+    } on PlatformException catch (error) {
+      if (error.code == 'image_too_large') rethrow;
     } catch (_) {
       // Clipboard access is best-effort and must never break the dialog.
     }

@@ -37,6 +37,17 @@ void main() {
     AppClock.now = DateTime.now;
   });
 
+  test('Undo restores the planned task and its original plan entry', () async {
+    final undo = UndoService();
+    final taskRepository = TaskRepository(db, undo);
+    final id = await taskRepository.add(title: 'planned');
+    await repository.addTodo(day: day, todoId: id);
+    final before = await db.select(db.dailyPlanItems).getSingle();
+    await taskRepository.deleteWithUndo((await db.getTodoItem(id))!);
+    expect(await undo.undo(), isTrue);
+    expect(await db.select(db.dailyPlanItems).getSingle(), before);
+  });
+
   Future<String> addTodo(
     String title, {
     DateTime? dueDate,

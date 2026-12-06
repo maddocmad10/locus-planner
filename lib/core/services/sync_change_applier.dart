@@ -1388,7 +1388,7 @@ class SyncChangeApplier {
     for (final column in schema.columns) {
       if (column == 'id') continue;
       if (!payload.containsKey(column) &&
-          !schema.defaults.containsKey(column)) {
+          (localRow != null || !schema.defaults.containsKey(column))) {
         continue;
       }
       final raw = payload.containsKey(column)
@@ -1447,7 +1447,9 @@ class SyncChangeApplier {
     // The legacy rule and the richer spec are one logical schedule. Compare
     // the pair with the pair's field versions so a peer cannot replace one
     // half and leave an inconsistent combination.
-    if (type == 'event' || type == 'todo') {
+    if ((type == 'event' || type == 'todo') &&
+        (payload.containsKey('recurrence_rule') ||
+            payload.containsKey('recurrence_spec'))) {
       final localSpec = localRow?['recurrence_spec'];
       if (localSpec is String &&
           localSpec.isNotEmpty &&
@@ -1467,52 +1469,45 @@ class SyncChangeApplier {
           localFields['recurrence_rule'],
           localFields['recurrence_spec'],
         ].whereType<_LocalVersion>().toList();
-        var incomingWall = incomingVersion;
-        var incomingPairCounter = incomingCounter;
-        var incomingPairDevice = incomingDevice;
+        _LocalVersion? remotePair;
         for (final value in incomingPair) {
-          if (value.length >= 2 &&
-              value[0] is int &&
-              value[1] is int &&
-              (value[0] as int) >= incomingWall) {
-            incomingWall = _clampIncomingVersion(value[0] as int);
-            incomingPairCounter = value[1] as int;
-            if (value.length >= 3 && value[2] is String) {
-              incomingPairDevice = value[2] as String;
-            }
+          if (value.length < 2 || value[0] is! int || value[1] is! int) {
+            continue;
           }
+          final version = _LocalVersion(
+            _clampIncomingVersion(value[0] as int),
+            value[1] as int,
+            value.length >= 3 &&
+                    value[2] is String &&
+                    (value[2] as String).isNotEmpty
+                ? value[2] as String
+                : incomingDevice,
+          );
+          remotePair = remotePair == null
+              ? version
+              : _latestVersion(remotePair, version);
         }
-        _LocalVersion? localPairVersion;
-        for (final value in localPair) {
-          if (localPairVersion == null ||
-              value.updatedAt > localPairVersion.updatedAt ||
-              (value.updatedAt == localPairVersion.updatedAt &&
-                  value.counter > localPairVersion.counter)) {
-            localPairVersion = value;
-          }
-        }
+        final pair =
+            remotePair ??
+            _LocalVersion(incomingVersion, incomingCounter, incomingDevice);
+        final localPairVersion = localPair.isEmpty
+            ? local
+            : localPair.reduce(_latestVersion);
         final pairWins =
             localRow == null ||
             localPairVersion == null ||
             _incomingWins(
-              incomingWall,
-              incomingPairCounter,
-              incomingPairDevice,
+              pair.updatedAt,
+              pair.counter,
+              pair.deviceId,
               localPairVersion,
             );
         if (pairWins) {
-          updates['recurrence_rule'] = payload['recurrence_rule'];
-          updates['recurrence_spec'] = payload['recurrence_spec'];
-          winning['recurrence_rule'] = _LocalVersion(
-            incomingWall,
-            incomingPairCounter,
-            incomingPairDevice,
-          );
-          winning['recurrence_spec'] = _LocalVersion(
-            incomingWall,
-            incomingPairCounter,
-            incomingPairDevice,
-          );
+          for (final column in ['recurrence_rule', 'recurrence_spec']) {
+            if (!payload.containsKey(column)) continue;
+            updates[column] = payload[column];
+            winning[column] = pair;
+          }
         } else {
           updates.remove('recurrence_rule');
           updates.remove('recurrence_spec');
@@ -1764,13 +1759,8 @@ class SyncChangeApplier {
     final clampedVersion = incomingVersion == null
         ? null
         : _clampIncomingVersion(incomingVersion);
-    if (clampedVersion != null && local != null) {
-      await _advanceClock(
-        clampedVersion,
-        incomingCounter,
-        local.updatedAt,
-        local.counter,
-      );
+    if (clampedVersion != null) {
+      await _advanceClock(clampedVersion, incomingCounter, local);
     }
 
     // A retained tombstone is a versioned record. A legacy unversioned upsert
@@ -1875,26 +1865,22 @@ class SyncChangeApplier {
       return true;
     }
 
-    final localSlotValues =
-        type == 'todo' && schema.columns.contains('due_kind')
+    // Older peers can omit newer columns entirely, including when they send
+    // row versions without field versions. Preserve those fields on update.
+    final existing =
+        _fieldMergeTypes.contains(type) &&
+            schema.defaults.keys.any((column) => !payload.containsKey(column))
         ? await _db
               .customSelect(
-                'SELECT due_kind, due_date_key, undated_generation '
-                'FROM todo_items WHERE id = ?',
+                'SELECT * FROM ${schema.table} WHERE id = ?',
                 variables: [Variable.withString(id)],
               )
               .getSingleOrNull()
         : null;
-
     final values = schema.columns.map((column) {
       if (!payload.containsKey(column)) {
-        if (localSlotValues != null &&
-            (column == 'due_kind' ||
-                column == 'due_date_key' ||
-                column == 'undated_generation')) {
-          // An older peer does not represent these fields. Its unrelated edit
-          // must not erase the local portable-slot semantics.
-          return localSlotValues.data[column];
+        if (existing != null && schema.defaults.containsKey(column)) {
+          return existing.data[column];
         }
         if (schema.defaults.containsKey(column)) {
           return schema.defaults[column];
@@ -2543,9 +2529,21 @@ class SyncChangeApplier {
   Future<void> _advanceClock(
     int incomingWall,
     int incomingCounter,
-    int localWall,
-    int localCounter,
+    _LocalVersion? row,
   ) async {
+    final clock = await _db
+        .customSelect(
+          'SELECT last_wall, last_counter FROM sync_clock WHERE id = 1',
+        )
+        .getSingle();
+    final shared = _LocalVersion(
+      clock.read<int>('last_wall'),
+      clock.read<int>('last_counter'),
+      null,
+    );
+    final previous = row == null ? shared : _latestVersion(row, shared);
+    final localWall = previous.updatedAt;
+    final localCounter = previous.counter;
     final now = AppClock.now().millisecondsSinceEpoch;
     final wall = _maxInt(now, _maxInt(incomingWall, localWall));
     final int counter;

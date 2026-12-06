@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:drift/drift.dart' show Variable;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/db/app_database.dart';
@@ -337,38 +338,79 @@ class TaskRepository {
     }
   }
 
-  /// Deletes a task and its nested subtasks, returning the removed subtree so a
-  /// caller can offer undo. Rows are ordered parent-first for [restoreSubtree].
-  Future<List<TodoItem>> deleteCascade(TodoItem task) async {
-    final descendants = await _db.getTodoDescendants(task.id);
-    final subtree = <TodoItem>[task, ...descendants];
-    await delete(task.id);
-    return subtree;
+  /// Capture the whole cascade while the task and its dependent rows still
+  /// belong to the same database snapshot. Both mobile and desktop use it.
+  Future<Future<void> Function()> deleteForUndo(TodoItem task) async {
+    final snapshot = await _db.transaction(() async {
+      final root = await _db.getTodoItem(task.id);
+      if (root == null) throw StateError('This task was already deleted.');
+      final tasks = [root, ...await _db.getTodoDescendants(task.id)];
+      final ids = tasks.map((row) => row.id).toList();
+      final items = await (_db.select(
+        _db.dailyPlanItems,
+      )..where((t) => t.todoItemId.isIn(ids))).get();
+      final blocks = await (_db.select(
+        _db.taskScheduleBlocks,
+      )..where((t) => t.todoItemId.isIn(ids))).get();
+      final completions = await (_db.select(
+        _db.todoCompletions,
+      )..where((t) => t.todoId.isIn(ids))).get();
+      final attachments = await (_db.select(
+        _db.attachments,
+      )..where((t) => t.todoId.isIn(ids))).get();
+      final aliases = await _db
+          .customSelect(
+            'SELECT * FROM todo_completion_aliases WHERE todo_id IN (${List.filled(ids.length, '?').join(',')})',
+            variables: ids.map(Variable.withString).toList(),
+          )
+          .get();
+      await _db.deleteTodoItem(root.id);
+      return (
+        tasks: tasks,
+        items: items,
+        blocks: blocks,
+        completions: completions,
+        attachments: attachments,
+        aliases: aliases,
+      );
+    });
+    for (final task in snapshot.tasks) {
+      _notifications?.cancelOccurrence(ReminderKind.task, task.id);
+    }
+    return () async {
+      await _db.transaction(() async {
+        await _db.batch((batch) {
+          batch.insertAll(_db.todoItems, snapshot.tasks);
+          batch.insertAll(_db.dailyPlanItems, snapshot.items);
+          batch.insertAll(_db.taskScheduleBlocks, snapshot.blocks);
+          batch.insertAll(_db.todoCompletions, snapshot.completions);
+          batch.insertAll(_db.attachments, snapshot.attachments);
+        });
+        for (final alias in snapshot.aliases) {
+          await _db.customStatement(
+            'INSERT INTO todo_completion_aliases (alias_id, canonical_id, todo_id, created_at) VALUES (?, ?, ?, ?)',
+            [
+              alias.read<String>('alias_id'),
+              alias.read<String>('canonical_id'),
+              alias.read<String>('todo_id'),
+              alias.read<int>('created_at'),
+            ],
+          );
+        }
+      });
+      for (final task in snapshot.tasks) {
+        await _scheduleReminder(task);
+      }
+    };
   }
 
-  /// Deleting a parent cascades in SQLite; undo restores the whole subtree so
-  /// nested subtasks do not silently vanish.
   Future<void> deleteWithUndo(TodoItem task) async {
-    final subtree = await deleteCascade(task);
-    _undo.offer(label: 'task', restore: () => restoreSubtree(subtree));
+    _undo.offer(label: 'task', restore: await deleteForUndo(task));
   }
 
   Future<void> restore(TodoItem task) async {
     await _db.into(_db.todoItems).insert(task);
     await _scheduleReminder(task);
-  }
-
-  Future<void> restoreSubtree(List<TodoItem> subtree) async {
-    // The descendant query walks breadth-first, so every parent is inserted
-    // before the children that reference it.
-    await _db.transaction(() async {
-      for (final task in subtree) {
-        await _db.into(_db.todoItems).insert(task);
-      }
-    });
-    for (final task in subtree) {
-      await _scheduleReminder(task);
-    }
   }
 
   /// Rebuilds in-memory task reminders after startup, import or a sync batch.

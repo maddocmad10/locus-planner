@@ -295,7 +295,7 @@ class AutoBackupService {
           missingHashes: result.missingHashes,
         );
       }
-      await archiveService.verifyArchive(archive: temp, passphrase: passphrase);
+      // create() verifies the complete temporary archive before it returns.
       await temp.rename(target.path);
       return ArchiveBuildResult(
         file: target,

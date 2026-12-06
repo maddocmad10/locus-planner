@@ -6,6 +6,7 @@ import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 import 'package:locus_planner/core/db/app_database.dart';
+import 'package:locus_planner/core/services/data_export_service.dart';
 import 'package:locus_planner/core/services/attachments/attachment_crypto.dart';
 import 'package:locus_planner/core/services/attachments/attachment_service.dart';
 import 'package:locus_planner/core/services/attachments/attachment_store.dart';
@@ -90,13 +91,47 @@ void main() {
       await restoredRoot.delete(recursive: true);
     });
 
+    await restoredDb.addTodoItem('Only on this device', null);
+    final blockedDestination = Directory(archive.path);
+    await expectLater(
+      LocusArchiveService().restore(
+        exportService: DataExportService(
+          restoredDb,
+          backupDirectory: blockedDestination,
+        ),
+        db: restoredDb,
+        attachments: restoredService,
+        archive: archive,
+        passphrase: 'correct horse battery',
+      ),
+      throwsStateError,
+    );
+    expect(
+      (await restoredDb.select(restoredDb.todoItems).getSingle()).title,
+      'Only on this device',
+    );
+    expect(
+      await restoredService.store.hasBlob(largeAttachment.sha256),
+      isFalse,
+    );
     final report = await LocusArchiveService().restore(
+      exportService: DataExportService(restoredDb, backupDirectory: archiveDir),
       db: restoredDb,
       attachments: restoredService,
       archive: archive,
       passphrase: 'correct horse battery',
     );
 
+    final recovery = await archiveDir
+        .list()
+        .where((e) => e is File && e.path.endsWith('.json'))
+        .cast<File>()
+        .single;
+    final backup = jsonDecode(await recovery.readAsString()) as Map;
+    expect(
+      (backup['todo_items'] as List).single['title'],
+      'Only on this device',
+    );
     expect(report.blobsWritten, 3);
     expect(report.skippedRows, 0);
     final rows = await restoredDb.select(restoredDb.attachments).get();
@@ -111,6 +146,41 @@ void main() {
     );
     expect(await restoredService.store.readThumb(photo.sha256), isNotNull);
   });
+
+  test(
+    'failed overwrite preserves the archive and trailing bytes fail verification',
+    () async {
+      final taskId = await db.addTodoItem('Archive task', null);
+      await service.importBytes(
+        bytes: Uint8List.fromList(utf8.encode('original')),
+        fileName: 'note.txt',
+        todoId: taskId,
+      );
+      final archive = File('${archiveDir.path}/original.locusarchive');
+      const archives = LocusArchiveService();
+      Future<ArchiveBuildResult> write() => archives.create(
+        db: db,
+        attachments: service,
+        passphrase: 'backup passphrase',
+        target: archive,
+      );
+      await write();
+      final original = await archive.readAsBytes();
+      await db.customStatement(
+        'UPDATE attachments SET size_bytes = size_bytes + 1',
+      );
+      await expectLater(write(), throwsA(isA<LocusArchiveException>()));
+      expect(await archive.readAsBytes(), original);
+      await archive.writeAsBytes([0], mode: FileMode.append);
+      await expectLater(
+        archives.verifyArchive(
+          archive: archive,
+          passphrase: 'backup passphrase',
+        ),
+        throwsA(isA<LocusArchiveException>()),
+      );
+    },
+  );
 
   test('a wrong passphrase and a flipped byte both fail closed', () async {
     final todoId = await db.addTodoItem('Task', null);
@@ -196,6 +266,7 @@ void main() {
     });
 
     final report = await LocusArchiveService().restore(
+      exportService: DataExportService(restoredDb, backupDirectory: archiveDir),
       db: restoredDb,
       attachments: restoredService,
       archive: archive,

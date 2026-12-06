@@ -46,6 +46,12 @@ object ShareIntake {
         // Copy off the UI thread and count bytes while copying.
         val app = context.applicationContext
         executor.execute {
+            if (pendingIds(app).size >= MAX_PENDING) {
+                main.post {
+                    android.widget.Toast.makeText(app, "Share queue is full. Finish pending imports and share again.", android.widget.Toast.LENGTH_LONG).show()
+                }
+                return@execute
+            }
             val id = UUID.randomUUID().toString()
             val dir = File(app.cacheDir, "share_intake/$id")
             if (!dir.mkdirs()) return@execute
@@ -367,14 +373,16 @@ object ShareIntake {
         }
     }
 
+    @Synchronized
     private fun addPending(context: Context, id: String): Boolean {
         val ids = pendingIds(context).toMutableList()
         if (ids.contains(id)) return true
+        if (ids.size >= MAX_PENDING) return false
         ids.add(id)
-        while (ids.size > MAX_PENDING) ids.removeAt(0)
         return savePending(context, ids)
     }
 
+    @Synchronized
     private fun removePending(context: Context, id: String) {
         val ids = pendingIds(context).toMutableList()
         ids.remove(id)

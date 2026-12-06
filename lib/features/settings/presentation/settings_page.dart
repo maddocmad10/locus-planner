@@ -56,6 +56,8 @@ import '../../app_lock/presentation/app_lock_settings_card.dart';
 import '../../app_lock/providers/app_lock_controller.dart';
 import '../import_failure_message.dart';
 
+class _ArchiveImportCancelled implements Exception {}
+
 class SettingsPage extends ConsumerStatefulWidget {
   const SettingsPage({super.key});
 
@@ -416,6 +418,36 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
         () => LocusArchiveService().restore(
           db: ref.read(databaseProvider),
           attachments: attachments,
+          exportService: ref.read(dataExportServiceProvider),
+          confirmImport: (plan) async {
+            if (!mounted) throw _ArchiveImportCancelled();
+            final confirmed = await showDialog<bool>(
+              context: context,
+              builder: (ctx) => AlertDialog(
+                title: const Text('Restore attachment archive?'),
+                content: SingleChildScrollView(
+                  child: Text(
+                    [
+                      'Locus will save a recovery copy of your current planner before restoring these sections.',
+                      for (final entry in plan.counts.entries)
+                        '${entry.key.replaceAll('_', ' ')} · ${entry.value} · ${plan.mergedSections.contains(entry.key) ? "merge" : "replace"}',
+                    ].join('\n'),
+                  ),
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.pop(ctx, false),
+                    child: const Text('Cancel'),
+                  ),
+                  FilledButton(
+                    onPressed: () => Navigator.pop(ctx, true),
+                    child: const Text('Restore'),
+                  ),
+                ],
+              ),
+            );
+            if (confirmed != true) throw _ArchiveImportCancelled();
+          },
           archive: File(path),
           passphrase: passphrase,
         ),
@@ -427,6 +459,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
       _message(
         'Archive imported: ${report.blobsWritten} file(s) restored$missing.',
       );
+    } on _ArchiveImportCancelled {
+      return;
     } catch (error, stack) {
       await ErrorLogService.log(error, stack);
       if (!mounted) return;

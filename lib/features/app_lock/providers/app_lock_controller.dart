@@ -57,9 +57,7 @@ class AppLockState {
 /// Owns whether the app is locked now and mutates the secure PIN verifier.
 ///
 /// The gate starts after the async secure-storage read. If protected storage
-/// is unavailable (for example in a widget test without the plugin), the app is
-/// treated as unlocked rather than trapping the owner behind a lock that can
-/// never be verified.
+/// is unavailable, the privacy cover stays in place until a retry succeeds.
 class AppLockController extends AsyncNotifier<AppLockState> {
   AppLockService get _service => ref.read(appLockServiceProvider);
   PrivacyScreen get _privacy => ref.read(privacyScreenProvider);
@@ -77,12 +75,9 @@ class AppLockController extends AsyncNotifier<AppLockState> {
     try {
       settings = await _service.settings();
     } catch (error, stack) {
-      await ErrorLogService.log(error, stack);
-      settings = const AppLockSettings(
-        enabled: false,
-        autoLockSeconds: AppLockService.defaultAutoLockSeconds,
-        damaged: true,
-      );
+      unawaited(ErrorLogService.log(error, stack));
+      unawaited(_privacy.setSecure(true));
+      rethrow;
     }
     final state = AppLockState(
       enabled: settings.enabled,

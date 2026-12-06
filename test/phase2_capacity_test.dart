@@ -73,6 +73,24 @@ void main() {
     expect(summary.plannedMinutes, 50);
   });
 
+  test('only unavailable time within split shifts is counted once', () {
+    final summary = CapacityService.summarize(
+      CapacityInput(
+        day: day,
+        workingHours: const [ClockWindow(540, 720), ClockWindow(780, 1020)],
+        breaks: const [ClockWindow(690, 735)],
+        busyEvents: [
+          (start: DateTime(2026, 5, 20, 11), end: DateTime(2026, 5, 20, 14)),
+          (start: DateTime(2026, 5, 20, 19), end: DateTime(2026, 5, 20, 20)),
+        ],
+      ),
+    );
+    expect(summary.workingMinutes, 420);
+    expect(summary.breakMinutes, 30);
+    expect(summary.busyMinutes, 90);
+    expect(summary.availableMinutes, 300);
+  });
+
   test('overlapping blocks are each real planned work', () {
     final summary = CapacityService.summarize(
       CapacityInput(

@@ -15,16 +15,8 @@ class ClockWindow {
   /// The interval as concrete instants on [day], using local calendar fields so
   /// a DST change cannot shift the requested wall-clock time.
   ({DateTime start, DateTime end}) on(DateTime day) => (
-    start: DateTime(
-      day.year,
-      day.month,
-      day.day,
-    ).add(Duration(minutes: startMinute)),
-    end: DateTime(
-      day.year,
-      day.month,
-      day.day,
-    ).add(Duration(minutes: endMinute)),
+    start: DateTime(day.year, day.month, day.day, 0, startMinute),
+    end: DateTime(day.year, day.month, day.day, 0, endMinute),
   );
 }
 
@@ -141,7 +133,7 @@ abstract final class CapacityService {
     final dayStart = DayMath.dateOnly(input.day);
     final dayEnd = DayMath.addDays(dayStart, 1);
 
-    final working = _unionMinutes(
+    final shifts = _mergedIntervals(
       [
         for (final window in input.workingHours)
           if (window.isValid) window.on(dayStart),
@@ -149,17 +141,25 @@ abstract final class CapacityService {
       dayStart,
       dayEnd,
     );
-
-    final breakMinutes = _unionMinutes(
-      [
-        for (final window in input.breaks)
-          if (window.isValid) window.on(dayStart),
-      ],
-      dayStart,
-      dayEnd,
-    );
-
-    final busy = _unionMinutes(input.busyEvents, dayStart, dayEnd);
+    final breaks = [
+      for (final window in input.breaks)
+        if (window.isValid) window.on(dayStart),
+    ];
+    var working = 0;
+    var breakMinutes = 0;
+    var busy = 0;
+    for (final shift in shifts) {
+      working += shift.end.difference(shift.start).inMinutes;
+      final rest = _mergedIntervals(breaks, shift.start, shift.end);
+      final blocked = _mergedIntervals(
+        [...rest, ...input.busyEvents],
+        shift.start,
+        shift.end,
+      );
+      final restMinutes = _sumMinutes(rest, shift.start, shift.end);
+      breakMinutes += restMinutes;
+      busy += _sumMinutes(blocked, shift.start, shift.end) - restMinutes;
+    }
 
     // Sum of every block's clipped duration. Overlapping blocks are counted
     // separately because each one is real work the user planned, while busy
@@ -259,7 +259,7 @@ abstract final class CapacityService {
 
   /// Total minutes covered by [intervals] after merging overlaps and clipping
   /// to [start]..[end].
-  static int _unionMinutes(
+  static List<({DateTime start, DateTime end})> _mergedIntervals(
     List<({DateTime start, DateTime end})> intervals,
     DateTime start,
     DateTime end,
@@ -270,23 +270,23 @@ abstract final class CapacityService {
       final to = interval.end.isAfter(end) ? end : interval.end;
       if (to.isAfter(from)) clipped.add((start: from, end: to));
     }
-    if (clipped.isEmpty) return 0;
+    if (clipped.isEmpty) return clipped;
     clipped.sort((a, b) => a.start.compareTo(b.start));
 
-    var total = 0;
+    final merged = <({DateTime start, DateTime end})>[];
     var cursorStart = clipped.first.start;
     var cursorEnd = clipped.first.end;
     for (final interval in clipped.skip(1)) {
       if (interval.start.isAfter(cursorEnd)) {
-        total += cursorEnd.difference(cursorStart).inMinutes;
+        merged.add((start: cursorStart, end: cursorEnd));
         cursorStart = interval.start;
         cursorEnd = interval.end;
       } else if (interval.end.isAfter(cursorEnd)) {
         cursorEnd = interval.end;
       }
     }
-    total += cursorEnd.difference(cursorStart).inMinutes;
-    return total;
+    merged.add((start: cursorStart, end: cursorEnd));
+    return merged;
   }
 
   /// Sum of each interval's duration after clipping to [start]..[end], without

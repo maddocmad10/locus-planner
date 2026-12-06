@@ -177,20 +177,24 @@ class _AttachmentStripState extends ConsumerState<AttachmentStrip> {
 
   Future<void> _pasteImage(AttachmentService service) async {
     if (_busy) return;
-    final bytes = await ClipboardImageService.read();
-    if (!mounted) return;
-    if (bytes == null) {
-      _message('No image was found on the clipboard.');
-      return;
-    }
     setState(() => _busy = true);
     try {
+      final bytes = await ClipboardImageService.read();
+      if (!mounted) return;
+      if (bytes == null) {
+        _message('No image was found on the clipboard.');
+        return;
+      }
       await service.importBytes(
         bytes: bytes,
         fileName: 'pasted-image-${AppClock.now().millisecondsSinceEpoch}.png',
         todoId: widget.todoId,
         eventId: widget.eventId,
       );
+    } on PlatformException catch (error) {
+      if (mounted) {
+        _message(error.message ?? 'Could not read the clipboard image.');
+      }
     } on AttachmentImportException catch (error) {
       _message(error.message);
     } finally {

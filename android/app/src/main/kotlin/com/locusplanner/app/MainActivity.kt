@@ -38,7 +38,9 @@ class MainActivity : FlutterActivity() {
             .setMethodCallHandler { call, result -> handlePrivacyCall(call, result) }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, SHARE_CHANNEL)
             .setMethodCallHandler { call, result -> handleShareCall(call, result) }
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CLIPBOARD_CHANNEL)
+        val messenger = flutterEngine.dartExecutor.binaryMessenger
+        MethodChannel(messenger, CLIPBOARD_CHANNEL, io.flutter.plugin.common.StandardMethodCodec.INSTANCE,
+            messenger.makeBackgroundTaskQueue())
             .setMethodCallHandler { call, result -> handleClipboardCall(call, result) }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, WIDGET_CHANNEL)
             .setMethodCallHandler { call, result -> handleWidgetCall(call, result) }
@@ -92,16 +94,28 @@ class MainActivity : FlutterActivity() {
         try {
             val manager = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             val clip = manager.primaryClip
-            val description = manager.primaryClipDescription
             if (clip == null) {
                 result.success(null)
                 return
             }
             for (index in 0 until clip.itemCount) {
                 val uri = clip.getItemAt(index).uri ?: continue
-                val mime = description?.getMimeType(index) ?: ""
+                val mime = contentResolver.getType(uri) ?: continue
                 if (!mime.startsWith("image/")) continue
-                val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                val bytes = contentResolver.openInputStream(uri)?.use { input ->
+                    val output = java.io.ByteArrayOutputStream()
+                    val buffer = ByteArray(8192)
+                    while (true) {
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        if (output.size().toLong() + count > ShareIntake.MAX_FILE_BYTES) {
+                            result.error("image_too_large", "Clipboard images must be 25 MB or smaller.", null)
+                            return
+                        }
+                        output.write(buffer, 0, count)
+                    }
+                    output.toByteArray()
+                }
                 if (bytes != null) {
                     result.success(bytes)
                     return
