@@ -10,6 +10,7 @@ import '../db/database_maintenance.dart';
 import '../services/attachments/attachment_crypto.dart';
 import '../services/attachments/attachment_key_store.dart';
 import '../utils/app_clock.dart';
+import 'atomic_file.dart';
 import 'cipher_profile.dart';
 import 'database_file_inspector.dart';
 import 'database_identity.dart';
@@ -97,11 +98,10 @@ class RecoveryPackageService {
       );
     }
 
-    final stamp = AppClock.now().microsecondsSinceEpoch;
-    final work = Directory(
-      p.join(paths.dataDirectory.path, 'recovery', 'work-$stamp'),
-    );
-    await work.create(recursive: true);
+    final recovery = Directory(p.join(paths.dataDirectory.path, 'recovery'));
+    await recovery.create(recursive: true);
+    final work = await recovery.createTemp('work-');
+    Directory? output;
     try {
       final snapshot = File(p.join(work.path, 'locus_planner.db'));
       final schemaVersion = _snapshotDatabase(
@@ -183,7 +183,9 @@ class RecoveryPackageService {
 
       await target.parent.create(recursive: true);
       final encoder = ZipFileEncoder();
-      encoder.create(target.path);
+      output = await target.parent.createTemp('.locus-export-');
+      final pending = File(p.join(output.path, 'package'));
+      encoder.create(pending.path);
       try {
         await encoder.addFile(manifestFile, 'manifest.json', 9);
         await encoder.addFile(envelopeFile, 'recovery.json', 9);
@@ -204,18 +206,18 @@ class RecoveryPackageService {
       }
 
       // Never report success for a package that cannot be reopened.
-      await verify(archive: target, passphrase: passphrase);
+      await AtomicFile.flushFile(pending);
+      await verify(archive: pending, passphrase: passphrase);
+      final digest = await _fileSha256(pending);
+      final length = await pending.length();
+      await AtomicFile.replaceAtomically(pending, target);
       return RecoveryPackageCreateResult(
         file: target,
         manifest: manifest,
-        archiveSha256: await _fileSha256(target),
-        archiveBytes: await target.length(),
+        archiveSha256: digest,
+        archiveBytes: length,
       );
-    } on RecoveryPackageException {
-      await _deleteIfExists(target);
-      rethrow;
     } catch (error) {
-      await _deleteIfExists(target);
       if (error is DatabaseSecurityException ||
           error is FormatException ||
           error is FileSystemException ||
@@ -226,6 +228,7 @@ class RecoveryPackageService {
       }
       rethrow;
     } finally {
+      if (output != null) await _deleteDirectory(output);
       await _deleteDirectory(work);
     }
   }
@@ -605,14 +608,6 @@ class RecoveryPackageService {
     if (error is FileSystemException) return error.message;
     if (error is AttachmentBlobCorruptException) return error.message;
     return error.toString();
-  }
-
-  static Future<void> _deleteIfExists(File file) async {
-    try {
-      if (await file.exists()) await file.delete();
-    } on FileSystemException {
-      // Best effort: the caller still gets the original failure.
-    }
   }
 
   static Future<void> _deleteDirectory(Directory directory) async {

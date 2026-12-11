@@ -269,18 +269,38 @@ class BackupImportPlan {
     final counts = <String, int>{
       for (final key in sections) key: (effectiveData[key] as List).length,
     };
-    final hasAllProjectChildren = sections.containsAll({
-      'tasks',
-      'progress_logs',
-      'focus_sessions',
-      'project_statuses',
-      'project_milestones',
+    const taskChildren = {
       'task_dependencies',
-    });
-    final mergedSections = <String>{
-      if (sections.contains('projects') && !hasAllProjectChildren) 'projects',
-      if (sections.contains('habits') && !sections.contains('habit_logs'))
-        'habits',
+      'daily_plan_items',
+      'task_schedule_blocks',
+    };
+    const todoChildren = {
+      'todo_completions',
+      'daily_plan_items',
+      'task_schedule_blocks',
+      'attachments',
+    };
+    final parentSections = {
+      'tasks': taskChildren,
+      'todo_items': todoChildren,
+      'events': {'attachments'},
+      'daily_plans': {'daily_plan_items'},
+      'habits': {'habit_logs'},
+      'projects': {
+        'tasks',
+        ...taskChildren,
+        'progress_logs',
+        'focus_sessions',
+        'project_statuses',
+        'project_milestones',
+        'todo_items',
+        ...todoChildren,
+      },
+    };
+    final mergedSections = {
+      for (final entry in parentSections.entries)
+        if (sections.contains(entry.key) && !sections.containsAll(entry.value))
+          entry.key,
     };
     return BackupImportPlan(
       data: effectiveData,
@@ -296,11 +316,11 @@ class BackupImportPlan {
 
   Set<String> get untouchedSections => allSections.difference(sections);
 
-  bool get replacesProjects =>
-      sections.contains('projects') && !mergedSections.contains('projects');
+  bool get replacesProjects => replaces('projects');
+  bool get replacesHabits => replaces('habits');
 
-  bool get replacesHabits =>
-      sections.contains('habits') && !mergedSections.contains('habits');
+  bool replaces(String section) =>
+      sections.contains(section) && !mergedSections.contains(section);
 }
 
 class BackupSummary {
@@ -1123,12 +1143,15 @@ class DataExportService {
     // merged instead — the rows in the file are inserted or updated,
     // unmentioned parents survive, and the preserved child rows keep
     // pointing at them.
-    final replaceProjects = plan.replacesProjects;
-    final replaceHabits = plan.replacesHabits;
+    final replaceProjects = plan.replaces('projects');
+    final replaceHabits = plan.replaces('habits');
     // A plan may only be hard-replaced when its item section is also in the
     // backup; otherwise deleting the plan would cascade into items the confirm
     // dialog promised to preserve. A plans-only import is merged instead.
-    final replaceDailyPlans = hasDailyPlans && hasDailyPlanItems;
+    final replaceDailyPlans = plan.replaces('daily_plans');
+    final replaceTasks = plan.replaces('tasks');
+    final replaceTodoItems = plan.replaces('todo_items');
+    final replaceEvents = plan.replaces('events');
 
     // Child rows in the file may point at parents from the file itself or at
     // parents already in the database that a merged parent section leaves in
@@ -1144,12 +1167,13 @@ class DataExportService {
         : (await db.select(db.habits).get()).map((h) => h.id).toSet();
     final taskRows = uniqueRows('tasks');
     final fileTaskIds = taskRows.map((t) => _str(t, 'id')).toSet();
-    final existingTaskIds = hasTasks
+    final existingTaskIds = replaceTasks
         ? const <String>{}
         : (await db.select(db.tasks).get()).map((t) => t.id).toSet();
-    final existingTodoIds = hasTodoItems
-        ? const <String>{}
-        : (await db.select(db.todoItems).get()).map((t) => t.id).toSet();
+    final existingTodos = replaceTodoItems
+        ? const <TodoItem>[]
+        : await db.select(db.todoItems).get();
+    final existingTodoIds = existingTodos.map((t) => t.id).toSet();
     final existingPlans = replaceDailyPlans
         ? const <DailyPlan>[]
         : await db.select(db.dailyPlans).get();
@@ -1161,7 +1185,7 @@ class DataExportService {
     final linkableHabitIds = fileHabitIds.union(existingHabitIds);
     final linkableTaskIds = fileTaskIds.union(existingTaskIds);
     final linkableTodoIds = fileTodoIds.union(existingTodoIds);
-    final existingEventIds = hasEvents
+    final existingEventIds = replaceEvents
         ? const <String>{}
         : (await db.select(db.events).get()).map((e) => e.id).toSet();
     final linkableEventIds = fileEventIds.union(existingEventIds);
@@ -1234,20 +1258,22 @@ class DataExportService {
     // Resolve parent links before building the companions: a parent missing
     // from the file becomes a root, and a cycle is broken at the row that
     // closes it. Both are reported as adjusted values.
-    final todoParentById = <String, String?>{};
+    final todoParentById = <String, String?>{
+      for (final t in existingTodos) t.id: t.parentId,
+    };
     for (final t in todoRows) {
       final id = _str(t, 'id');
       final rawParent = _strOrNull(t, 'parentId');
       final parent =
           rawParent != null &&
               rawParent != id &&
-              fileTodoIds.contains(rawParent)
+              linkableTodoIds.contains(rawParent)
           ? rawParent
           : null;
       if (rawParent != null && parent == null) adjusted++;
       todoParentById[id] = parent;
     }
-    for (final id in todoParentById.keys.toList()) {
+    for (final id in fileTodoIds) {
       final seen = <String>{};
       var cursor = todoParentById[id];
       while (cursor != null) {
@@ -1859,14 +1885,14 @@ class DataExportService {
       if (hasWorkingBreaks) await db.delete(db.workingBreaks).go();
       if (hasWorkingHours) await db.delete(db.workingHours).go();
       if (hasPlanningPreferences) await db.delete(db.planningPreferences).go();
-      if (hasTasks) await db.delete(db.tasks).go();
+      if (replaceTasks) await db.delete(db.tasks).go();
       if (hasHabitLogs) await db.delete(db.habitLogs).go();
       if (hasFocusSessions) await db.delete(db.focusSessions).go();
       if (hasTodoCompletions) await db.delete(db.todoCompletions).go();
-      if (hasTodoItems) await db.delete(db.todoItems).go();
+      if (replaceTodoItems) await db.delete(db.todoItems).go();
       if (hasDiaryEntries) await db.delete(db.diaryEntries).go();
       if (replaceHabits) await db.delete(db.habits).go();
-      if (hasEvents) await db.delete(db.events).go();
+      if (replaceEvents) await db.delete(db.events).go();
       if (replaceProjects) await db.delete(db.projects).go();
       if (hasSettings) {
         // Transient rows (a focus session in progress, the auto-backup clock)
@@ -1887,7 +1913,7 @@ class DataExportService {
             b.insertAllOnConflictUpdate(db.projects, projects);
           }
         }
-        if (hasEvents) b.insertAll(db.events, events);
+        if (hasEvents) b.insertAllOnConflictUpdate(db.events, events);
         if (hasHabits) {
           if (replaceHabits) {
             b.insertAll(db.habits, habits);
@@ -1896,14 +1922,14 @@ class DataExportService {
           }
         }
         if (hasDiaryEntries) b.insertAll(db.diaryEntries, diaryEntries);
-        if (hasTodoItems) b.insertAll(db.todoItems, todoItems);
+        if (hasTodoItems) b.insertAllOnConflictUpdate(db.todoItems, todoItems);
         if (hasTodoCompletions) {
           b.insertAll(db.todoCompletions, todoCompletions);
         }
         if (hasFocusSessions) {
           b.insertAll(db.focusSessions, focusSessions);
         }
-        if (hasTasks) b.insertAll(db.tasks, tasks);
+        if (hasTasks) b.insertAllOnConflictUpdate(db.tasks, tasks);
         if (projectStatuses.isNotEmpty) {
           b.insertAllOnConflictUpdate(db.projectStatuses, projectStatuses);
         }

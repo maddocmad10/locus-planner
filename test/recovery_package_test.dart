@@ -5,20 +5,37 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart' as crypto;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:locus_planner/core/db/database_maintenance.dart';
+import 'package:locus_planner/core/security/atomic_file.dart';
 import 'package:locus_planner/core/security/cipher_profile.dart';
 import 'package:locus_planner/core/security/database_bootstrap.dart';
 import 'package:locus_planner/core/security/database_identity.dart';
 import 'package:locus_planner/core/security/database_key_store.dart';
 import 'package:locus_planner/core/security/database_metadata.dart';
 import 'package:locus_planner/core/security/database_paths.dart';
+import 'package:locus_planner/core/security/database_security_errors.dart';
 import 'package:locus_planner/core/security/database_security_options.dart';
 import 'package:locus_planner/core/security/recovery_envelope.dart';
 import 'package:locus_planner/core/security/recovery_package_service.dart';
 import 'package:locus_planner/core/security/recovery_restore_service.dart';
+import 'package:locus_planner/core/security/restore_journal.dart';
 import 'package:locus_planner/core/security/sqlite3mc.dart';
 import 'package:locus_planner/core/services/attachments/attachment_crypto.dart';
 import 'package:locus_planner/core/services/attachments/attachment_key_store.dart';
+import 'package:locus_planner/core/services/attachments/attachment_store.dart';
 import 'package:path/path.dart' as p;
+
+class _InterruptedAttachmentStore extends InMemoryAttachmentKeyStore {
+  bool interruptNextWrite = false;
+
+  @override
+  Future<void> write(Uint8List key) async {
+    if (interruptNextWrite) {
+      interruptNextWrite = false;
+      throw StateError('Simulated secure storage interruption');
+    }
+    await super.write(key);
+  }
+}
 
 const _passphrase = 'correct horse battery staple';
 const _iterations = 100000;
@@ -104,7 +121,7 @@ void main() {
   group('C1 raw recovery packages', () {
     late Directory directory;
     late InMemoryDatabaseKeyStore keyStore;
-    late InMemoryAttachmentKeyStore attachmentStore;
+    late _InterruptedAttachmentStore attachmentStore;
     late DatabasePaths paths;
     late DatabaseMetadata metadata;
     late DatabaseKeyRecord activeKey;
@@ -115,7 +132,7 @@ void main() {
       if (!supported) return;
       directory = await Directory.systemTemp.createTemp('locus-recovery-');
       keyStore = InMemoryDatabaseKeyStore();
-      attachmentStore = InMemoryAttachmentKeyStore();
+      attachmentStore = _InterruptedAttachmentStore();
       attachKey = Uint8List.fromList(
         List<int>.generate(32, (index) => index + 1),
       );
@@ -210,6 +227,223 @@ void main() {
         ),
         throwsA(isA<RecoveryPackageException>()),
       );
+    });
+
+    test('same-install restore returns snapshot data', () async {
+      final package = await createPackage(includeAttachments: false);
+      final live = SqliteRuntime.open(paths.databaseFile.path);
+      SqliteCipherRuntime.applyKey(
+        live,
+        CipherProfiles.active,
+        activeKey.bytes,
+      );
+      live.execute("UPDATE probe SET value='later'");
+      live.dispose();
+      const restore = RecoveryRestoreService();
+      await restore.stage(
+        paths: paths,
+        package: package.file,
+        passphrase: _passphrase,
+        keyStore: keyStore,
+        attachmentKeyStore: attachmentStore,
+      );
+      expect(
+        await restore.applyStagedLocked(
+          paths: paths,
+          keyStore: keyStore,
+          attachmentKeyStore: attachmentStore,
+        ),
+        isTrue,
+      );
+      final db = SqliteRuntime.open(paths.databaseFile.path);
+      SqliteCipherRuntime.applyKey(db, CipherProfiles.active, activeKey.bytes);
+      try {
+        expect(db.select('SELECT value FROM probe').single['value'], 'alpha');
+      } finally {
+        db.dispose();
+      }
+    });
+
+    test('failed export preserves prior recovery package', () async {
+      final package = await createPackage();
+      await attachmentStore.delete();
+      await expectLater(
+        createPackage(),
+        throwsA(isA<RecoveryPackageException>()),
+      );
+      expect(await AtomicFile.checksum(package.file), package.archiveSha256);
+    });
+
+    test('failed same-install restore preserves live database', () async {
+      final package = await createPackage();
+      const restore = RecoveryRestoreService();
+      await restore.stage(
+        paths: paths,
+        package: package.file,
+        passphrase: _passphrase,
+        keyStore: keyStore,
+        attachmentKeyStore: attachmentStore,
+      );
+      final original = await AtomicFile.checksum(paths.databaseFile);
+      await attachmentStore.clearStaged();
+      await expectLater(
+        restore.applyStagedLocked(
+          paths: paths,
+          keyStore: keyStore,
+          attachmentKeyStore: attachmentStore,
+        ),
+        throwsA(isA<DatabaseSecurityException>()),
+      );
+      expect(await AtomicFile.checksum(paths.databaseFile), original);
+      expect(await paths.restoreJournalFile.exists(), isFalse);
+    });
+
+    test('a failed final key promotion resumes with its staged keys', () async {
+      final package = await createPackage();
+      const service = RecoveryRestoreService();
+      final journal = await service.stage(
+        paths: paths,
+        package: package.file,
+        passphrase: _passphrase,
+        keyStore: keyStore,
+        attachmentKeyStore: attachmentStore,
+      );
+      final store = RestoreJournalStore(paths.restoreJournalFile);
+      Future<bool> apply() => service.applyStagedLocked(
+        paths: paths,
+        keyStore: keyStore,
+        attachmentKeyStore: attachmentStore,
+      );
+      attachmentStore.interruptNextWrite = true;
+      await expectLater(apply(), throwsA(isA<DatabaseSecurityException>()));
+      expect((await store.read())?.stage, RestoreStage.installed);
+      expect(await keyStore.readStaged(journal.keyId), isNotNull);
+      expect(await attachmentStore.readStaged(), attachKey);
+      expect(await apply(), isTrue);
+      expect(await store.exists, isFalse);
+      expect(await keyStore.readStaged(journal.keyId), isNull);
+      expect(await attachmentStore.readStaged(), isNull);
+    });
+
+    test(
+      'rollback verifies its original before changing the live file',
+      () async {
+        final package = await createPackage(includeAttachments: false);
+        const service = RecoveryRestoreService();
+        final journal = await service.stage(
+          paths: paths,
+          package: package.file,
+          passphrase: _passphrase,
+          keyStore: keyStore,
+          attachmentKeyStore: attachmentStore,
+        );
+        final digest = await AtomicFile.checksum(paths.databaseFile);
+        final quarantine = Directory(journal.quarantineDirectory);
+        await quarantine.create(recursive: true);
+        await AtomicFile.writeString(
+          File(p.join(quarantine.path, 'rollback-files.json')),
+          jsonEncode({p.basename(paths.databaseFile.path): digest}),
+        );
+        final store = RestoreJournalStore(paths.restoreJournalFile);
+        await store.write(journal.advance(RestoreStage.rollingBack));
+        await expectLater(
+          service.applyStagedLocked(
+            paths: paths,
+            keyStore: keyStore,
+            attachmentKeyStore: attachmentStore,
+          ),
+          throwsA(isA<FileSystemException>()),
+        );
+        expect(await AtomicFile.checksum(paths.databaseFile), digest);
+        expect((await store.read())?.stage, RestoreStage.rollingBack);
+      },
+    );
+
+    test('retry after an interrupted restore can finish', () async {
+      final package = await createPackage(includeAttachments: false);
+      const restore = RecoveryRestoreService();
+      final journal = await restore.stage(
+        paths: paths,
+        package: package.file,
+        passphrase: _passphrase,
+        keyStore: keyStore,
+        attachmentKeyStore: attachmentStore,
+      );
+      // Simulate process exit immediately after the active key was promoted
+      // and its staged copy removed, before the journal was marked applied.
+      final staged = (await keyStore.readStaged(journal.keyId))!;
+      await keyStore.write(staged.copyWith(active: true));
+      await keyStore.markActive(journal.keyId);
+      await keyStore.deleteStaged(journal.keyId);
+      expect(await paths.restoreJournalFile.exists(), isTrue);
+      expect(
+        await restore.applyStagedLocked(
+          paths: paths,
+          keyStore: keyStore,
+          attachmentKeyStore: attachmentStore,
+        ),
+        isTrue,
+      );
+    });
+
+    test('moving encrypted legacy data preserves committed WAL', () async {
+      final writer = SqliteRuntime.open(paths.databaseFile.path);
+      SqliteCipherRuntime.applyKey(
+        writer,
+        CipherProfiles.active,
+        activeKey.bytes,
+      );
+      try {
+        expect(
+          writer.select('PRAGMA journal_mode=WAL').single.values.first,
+          'wal',
+        );
+        writer.execute('PRAGMA wal_autocheckpoint=0');
+        writer.execute("UPDATE probe SET value='committed-to-wal'");
+        final moved = await DatabasePathsResolver.resolve(
+          options: DatabaseSecurityOptions.encrypted(
+            keyStore: keyStore,
+            dataDirectory: Directory(p.join(directory.path, 'new-location')),
+          ),
+          legacySupportDirectory: directory,
+          legacyDocumentsDirectory: Directory(p.join(directory.path, 'unused')),
+        );
+        expect(moved.databaseFile.path, isNot(paths.databaseFile.path));
+        final copy = SqliteRuntime.open(moved.databaseFile.path);
+        SqliteCipherRuntime.applyKey(
+          copy,
+          CipherProfiles.active,
+          activeKey.bytes,
+        );
+        try {
+          expect(
+            copy.select('SELECT value FROM probe').single['value'],
+            'committed-to-wal',
+          );
+        } finally {
+          copy.dispose();
+        }
+      } finally {
+        writer.dispose();
+      }
+    });
+
+    test('legacy migration preserves access to linked attachments', () async {
+      final moved = await DatabasePathsResolver.resolve(
+        options: DatabaseSecurityOptions.encrypted(
+          keyStore: keyStore,
+          dataDirectory: Directory(p.join(directory.path, 'relocated')),
+        ),
+        legacySupportDirectory: directory,
+        legacyDocumentsDirectory: Directory(p.join(directory.path, 'unused')),
+      );
+      expect(moved.databaseFile.path, isNot(paths.databaseFile.path));
+      final store = AttachmentStore(
+        root: moved.dataDirectory,
+        crypto: AttachmentCrypto(attachKey),
+      );
+      final hash = crypto.sha256.convert(attachmentPlain).toString();
+      expect(await store.readBytes(hash), attachmentPlain);
     });
 
     test('can omit attachments', () async {

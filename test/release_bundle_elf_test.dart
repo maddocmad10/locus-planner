@@ -1,6 +1,8 @@
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
 
-import '../tool/verify_release_bundle.dart';
+import '../tool/verify_release_bundle.dart' as gate;
 
 List<int> elf64(List<int> alignments) {
   final bytes = List<int>.filled(64 + alignments.length * 56, 0);
@@ -39,18 +41,45 @@ List<int> elf64(List<int> alignments) {
 }
 
 void main() {
+  group('Windows release verification', () {
+    late Directory root;
+    late int previousExitCode;
+    setUp(() async {
+      root = await Directory.systemTemp.createTemp('locus-release-gate-');
+      previousExitCode = exitCode;
+      exitCode = 0;
+    });
+    tearDown(() async {
+      exitCode = previousExitCode;
+      await root.delete(recursive: true);
+    });
+    test('returns failure for a missing bundle', () {
+      gate.main(['--platform=windows', '--path=${root.path}/missing']);
+      expect(exitCode, 1);
+    });
+    test('rejects an empty or truncated database', () async {
+      final file = File('${root.path}/test.db');
+      for (final length in [0, 15, 16, 511]) {
+        await file.writeAsBytes(List.filled(length, 0));
+        exitCode = 0;
+        gate.main(['--database=${file.path}']);
+        expect(exitCode, 1, reason: 'database length $length');
+      }
+    });
+  });
+
   test('all 16 KB PT_LOAD segments pass', () {
-    expect(verifyElfAlignmentBytes(elf64([16384, 16384])), isNull);
+    expect(gate.verifyElfAlignmentBytes(elf64([16384, 16384])), isNull);
   });
 
   test('mixed 4 KB and 16 KB segments fail on the small segment', () {
-    final error = verifyElfAlignmentBytes(elf64([4096, 16384]));
+    final error = gate.verifyElfAlignmentBytes(elf64([4096, 16384]));
     expect(error, contains('16384'));
   });
 
   test('truncated, absent and malformed objects fail closed', () {
-    expect(verifyElfAlignmentBytes(List<int>.filled(10, 0)), isNotNull);
-    expect(verifyElfAlignmentBytes(List<int>.filled(64, 0)), isNotNull);
-    expect(verifyElfAlignmentBytes(elf64(const [])), isNotNull);
+    expect(gate.verifyElfAlignmentBytes(List<int>.filled(10, 0)), isNotNull);
+    expect(gate.verifyElfAlignmentBytes(List<int>.filled(64, 0)), isNotNull);
+    expect(gate.verifyElfAlignmentBytes(elf64(const [])), isNotNull);
   });
 }

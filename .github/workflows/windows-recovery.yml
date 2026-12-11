@@ -1,0 +1,25 @@
+name: Windows recovery tests
+
+on: workflow_call
+
+jobs:
+  recovery:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.6'
+          channel: stable
+          cache: true
+      - run: flutter pub get --enforce-lockfile
+      - run: dart run build_runner build --delete-conflicting-outputs
+      - name: Require the Windows cipher runtime
+        shell: pwsh
+        run: |
+          if (!(Test-Path -PathType Leaf third_party/sqlite3mc/windows/sqlite3mc_x64.dll)) {
+            throw 'The recovery tests require the bundled Windows SQLite3MC library.'
+          }
+      - run: >-
+          flutter test --no-pub test/recovery_package_test.dart test/logical_restore_test.dart
+          test/phase3_repository_test.dart test/phase5_archive_test.dart test/release_bundle_elf_test.dart

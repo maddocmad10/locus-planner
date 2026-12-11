@@ -1,11 +1,15 @@
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
-import '../utils/app_clock.dart';
 import 'atomic_file.dart';
+import 'cipher_profile.dart';
 import 'database_file_inspector.dart';
+import 'database_lifecycle_lock.dart';
+import 'database_metadata.dart';
+import 'database_parity_verifier.dart';
 import 'database_security_options.dart';
 import 'sqlite3mc.dart';
 
@@ -69,7 +73,8 @@ abstract final class DatabasePathsResolver {
     Directory? legacySupportDirectory,
     Directory? legacyDocumentsDirectory,
   }) async {
-    final configured = (options ?? DatabaseSecurity.current).dataDirectory;
+    final security = options ?? DatabaseSecurity.current;
+    final configured = security.dataDirectory;
     final dataDirectory = configured ?? await secureDataDirectory();
     await dataDirectory.create(recursive: true);
 
@@ -94,29 +99,46 @@ abstract final class DatabasePathsResolver {
 
     var resolvedFile = databaseFile;
     if (!await databaseFile.exists() && !startFreshPending) {
-      if (await legacySupportFile.exists()) {
-        if (await _hasMigrationJournal(legacySupportFile)) {
-          // Recovery must run in place: the journal stores absolute paths.
-          resolvedFile = legacySupportFile;
-        } else {
-          try {
-            await _moveLegacyDatabase(legacySupportFile, databaseFile);
-          } catch (_) {
-            // Keep using the old location rather than creating an empty
-            // database.
-            resolvedFile = legacySupportFile;
-          }
+      for (final legacy in [legacySupportFile, legacyDocumentsFile]) {
+        if (!await legacy.exists() ||
+            p.equals(legacy.path, databaseFile.path)) {
+          continue;
         }
-      } else if (await legacyDocumentsFile.exists()) {
-        if (await _hasMigrationJournal(legacyDocumentsFile)) {
-          resolvedFile = legacyDocumentsFile;
-        } else {
-          try {
-            await _moveLegacyDatabase(legacyDocumentsFile, databaseFile);
-          } catch (_) {
-            resolvedFile = legacyDocumentsFile;
-          }
-        }
+        final lock = DatabaseLifecycleLock(
+          File('${databaseFile.path}.lifecycle.lock'),
+        );
+        resolvedFile = await lock.withLock(
+          DatabaseLockMode.exclusive,
+          () async {
+            if (await databaseFile.exists()) return databaseFile;
+            final sourceLock = DatabaseLifecycleLock(
+              File('${legacy.path}.lifecycle.lock'),
+            );
+            try {
+              return await sourceLock.withLock(
+                DatabaseLockMode.exclusive,
+                () async {
+                  for (final suffix in [
+                    '.migration.json',
+                    '.rotation.json',
+                    '.restore.json',
+                  ]) {
+                    if (await File('${legacy.path}$suffix').exists()) {
+                      return legacy;
+                    }
+                  }
+                  await _moveLegacyDatabase(legacy, databaseFile, security);
+                  return databaseFile;
+                },
+              );
+            } catch (_) {
+              // Keep the original location usable if the key, storage or
+              // a complete snapshot is unavailable.
+              return legacy;
+            }
+          },
+        );
+        break;
       }
     }
 
@@ -160,69 +182,83 @@ abstract final class DatabasePathsResolver {
     }
   }
 
-  /// Whether [database] has a migration journal that must be resolved in place.
-  static Future<bool> _hasMigrationJournal(File database) =>
-      File('${database.path}.migration.json').exists();
-
-  /// Copies the legacy database consistently, including committed WAL data.
-  ///
-  /// The original is left in place: it is still a plaintext artifact and must
-  /// be cleaned up with explicit user consent. Security metadata travels with
-  /// the database so an encrypted file never loses its identity hint.
-  static Future<void> _moveLegacyDatabase(File source, File target) async {
-    final stamp = AppClock.now().microsecondsSinceEpoch;
-    final temp = File('${target.path}.move-$stamp.tmp');
-    final companions = <({File temp, File target})>[];
-    var databaseCommitted = false;
+  /// Publish the database last so a restart can never select a partial move.
+  static Future<void> _moveLegacyDatabase(
+    File source,
+    File target,
+    DatabaseSecurityOptions security,
+  ) async {
+    final work = await target.parent.createTemp('.move-');
+    final snapshot = File(p.join(work.path, 'snapshot.db'));
     try {
-      for (final suffix in const <String>['.meta.json', '.migration.json']) {
-        final companion = File('${source.path}$suffix');
-        if (!await companion.exists()) continue;
-        final companionTemp = File('${target.path}$suffix.move-$stamp.tmp');
-        await companionTemp.parent.create(recursive: true);
-        await companion.copy(companionTemp.path);
-        companions.add((
-          temp: companionTemp,
-          target: File('${target.path}$suffix'),
-        ));
-      }
-
       final kind = await DatabaseFileInspector.classify(source);
-      if (kind == DatabaseFileKind.plaintext) {
-        final db = SqliteRuntime.open(source.path);
-        try {
-          db.execute('PRAGMA wal_checkpoint(TRUNCATE)');
-          final escaped = temp.path.replaceAll("'", "''");
-          db.execute("VACUUM INTO '$escaped'");
-        } finally {
-          db.dispose();
+      final metadata = File('${source.path}.meta.json');
+      CipherProfile? profile;
+      Uint8List? dek;
+      if (kind != DatabaseFileKind.plaintext) {
+        final identity = await DatabaseMetadataStore(metadata).read();
+        if (identity != null) {
+          profile = CipherProfiles.byId(identity.cipherProfileId);
+          dek = (await security.keyStore?.read(identity.activeKeyId))?.bytes;
         }
-      } else if (kind == DatabaseFileKind.missing) {
-        return;
-      } else {
-        // Encrypted or unknown: copy bytes plus sidecars; do not interpret.
-        await DatabaseFileInspector.copyWithSidecars(source, temp);
-      }
-      await AtomicFile.replace(temp, target);
-      databaseCommitted = true;
-      for (final companion in companions) {
-        await AtomicFile.replace(companion.temp, companion.target);
-      }
-    } catch (_) {
-      // A failed move must not lose the legacy file. Remove anything already
-      // promoted so the next start uses the intact legacy location instead of
-      // a database without its metadata.
-      await AtomicFile.deleteIfExists(temp);
-      for (final companion in companions) {
-        await AtomicFile.deleteIfExists(companion.temp);
-      }
-      if (databaseCommitted) {
-        await AtomicFile.deleteIfExists(target);
-        for (final companion in companions) {
-          await AtomicFile.deleteIfExists(companion.target);
+        if (profile == null || dek == null) {
+          throw StateError(
+            'Legacy database needs its encryption key for relocation.',
+          );
         }
       }
-      rethrow;
+      final db = SqliteRuntime.open(source.path);
+      try {
+        if (profile != null) SqliteCipherRuntime.applyKey(db, profile, dek!);
+        final escaped = snapshot.path.replaceAll("'", "''");
+        db.execute("VACUUM INTO '$escaped'");
+      } finally {
+        db.dispose();
+      }
+      final copy = SqliteRuntime.open(snapshot.path);
+      try {
+        if (profile != null) SqliteCipherRuntime.applyKey(copy, profile, dek!);
+        DatabaseParityVerifier.requireIntegrity(copy);
+      } finally {
+        copy.dispose();
+      }
+      for (final name in ['ab', 'thumbs']) {
+        final blobs = Directory(
+          p.join(source.parent.path, 'attachments', name),
+        );
+        if (!await blobs.exists()) continue;
+        await for (final entry in blobs.list(followLinks: false)) {
+          if (entry is! File) {
+            throw FileSystemException(
+              'Unexpected attachment entry',
+              entry.path,
+            );
+          }
+          final dest = File(
+            p.join(
+              target.parent.path,
+              'attachments',
+              name,
+              p.basename(entry.path),
+            ),
+          );
+          await AtomicFile.copyAndVerify(entry, dest);
+        }
+      }
+      if (await metadata.exists()) {
+        await AtomicFile.copyAndVerify(
+          metadata,
+          File('${target.path}.meta.json'),
+        );
+      }
+      await AtomicFile.flushFile(snapshot);
+      await AtomicFile.replaceAtomically(snapshot, target);
+    } finally {
+      try {
+        await work.delete(recursive: true);
+      } on FileSystemException {
+        // Cleanup must not switch a successfully published database back to the old path.
+      }
     }
   }
 }

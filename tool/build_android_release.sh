@@ -19,7 +19,7 @@ if [[ "$PRIVACY_URL" != https://* || "$PRIVACY_URL" == *"example.invalid"* ]]; t
   exit 1
 fi
 
-flutter pub get
+flutter pub get --enforce-lockfile
 dart run build_runner build --delete-conflicting-outputs
 flutter analyze --fatal-infos
 flutter test

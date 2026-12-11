@@ -84,9 +84,12 @@ void _verifyDatabaseHeader(String path) {
   } finally {
     handle.closeSync();
   }
-  final isPlainSqlite =
-      bytes.length >= 16 &&
-      String.fromCharCodes(bytes) == 'SQLite format 3\u0000';
+  if (bytes.length < 16 || file.lengthSync() < 512) {
+    _fail('Database header is empty or truncated.');
+    exitCode = 1;
+    return;
+  }
+  final isPlainSqlite = String.fromCharCodes(bytes) == 'SQLite format 3\u0000';
   if (isPlainSqlite) {
     _fail(
       'Database header is plain SQLite. A release build with encryption '
@@ -102,6 +105,7 @@ void _verifyWindows(String path) {
   final directory = Directory(path);
   if (!directory.existsSync()) {
     _fail('Windows bundle directory does not exist: $path');
+    exitCode = 1;
     return;
   }
   final required = <String>[

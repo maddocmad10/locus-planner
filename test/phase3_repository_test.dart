@@ -1,7 +1,10 @@
+import 'dart:convert';
+
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:locus_planner/core/db/app_database.dart';
 import 'package:locus_planner/core/domain/project_status.dart';
+import 'package:locus_planner/core/services/data_export_service.dart';
 import 'package:locus_planner/core/services/undo_service.dart';
 import 'package:locus_planner/core/utils/sync_ids.dart';
 import 'package:locus_planner/features/calendar/data/schedule_block_repository.dart';
@@ -94,6 +97,63 @@ void main() {
     task = await db.select(db.tasks).getSingle();
     expect(task.statusKey, 'todo');
     expect(task.completed, isFalse);
+  });
+
+  test('whole-project undo restores planned work', () async {
+    final project = await createProject('Review fixture');
+    final task = await addTask(project.id, 'Review task');
+    final start = DateTime(2026, 12, 11, 9);
+    await MyDayRepository(
+      db,
+      TaskRepository(db, undo),
+      projects,
+    ).addProjectTask(day: start, taskId: task.id);
+    await ScheduleBlockRepository(db, undo).createBlock(
+      projectTaskId: task.id,
+      startAt: start,
+      endAt: start.add(const Duration(hours: 1)),
+    );
+    await projects.deleteWithUndo(project.id);
+    expect(await undo.undo(), isTrue);
+    expect(
+      [
+        await db.select(db.dailyPlanItems).get().then((r) => r.length),
+        await db.select(db.taskScheduleBlocks).get().then((r) => r.length),
+      ],
+      [1, 1],
+    );
+  });
+
+  test('a tasks-only import leaves omitted sections untouched', () async {
+    final project = await createProject('Planning');
+    final task = await addTask(project.id, 'Task');
+    final start = DateTime(2026, 12, 11, 9);
+    await MyDayRepository(
+      db,
+      TaskRepository(db, undo),
+      projects,
+    ).addProjectTask(day: start, taskId: task.id);
+    await ScheduleBlockRepository(db, undo).createBlock(
+      projectTaskId: task.id,
+      startAt: start,
+      endAt: start.add(const Duration(hours: 1)),
+    );
+    final service = DataExportService(db);
+    final full = jsonDecode(await service.buildBackupJson()) as Map;
+    final partial = jsonEncode({'tasks': full['tasks']});
+    final plan = BackupImportPlan.parse(partial);
+    expect(
+      plan.untouchedSections,
+      containsAll(['daily_plan_items', 'task_schedule_blocks']),
+    );
+    await service.restoreFromJson(partial);
+    expect(
+      [
+        await db.select(db.dailyPlanItems).get().then((r) => r.length),
+        await db.select(db.taskScheduleBlocks).get().then((r) => r.length),
+      ],
+      [1, 1],
+    );
   });
 
   test('task edit validation rejects invalid ranges', () async {

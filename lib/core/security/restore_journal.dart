@@ -8,6 +8,10 @@ import 'database_security_errors.dart';
 /// Durable state of a raw database restore that is waiting for a restart.
 enum RestoreStage {
   staged,
+  prepared,
+  rollingBack,
+  cancelled,
+  installed,
   applied;
 
   static RestoreStage? fromName(String? name) {
@@ -75,7 +79,8 @@ class RestoreJournal {
   final RestoreStage stage;
   final String? lastErrorCode;
 
-  bool get isComplete => stage == RestoreStage.applied;
+  bool get isComplete =>
+      stage == RestoreStage.applied || stage == RestoreStage.cancelled;
 
   RestoreJournal advance(RestoreStage next, {DateTime? at}) =>
       _copy(stage: next, updatedAt: at ?? AppClock.now().toUtc());
@@ -181,10 +186,18 @@ class RestoreJournal {
       attachmentsIncluded: decoded['attachmentsIncluded'] == true,
       attachmentCount: _int(decoded, 'attachmentCount'),
       replaceAttachmentStore: decoded['replaceAttachmentStore'] == true,
-      previousDatabaseId: _string(decoded, 'previousDatabaseId'),
-      previousKeyId: _string(decoded, 'previousKeyId'),
+      previousDatabaseId: _string(
+        decoded,
+        'previousDatabaseId',
+        allowEmpty: true,
+      ),
+      previousKeyId: _string(decoded, 'previousKeyId', allowEmpty: true),
       previousKeyGeneration: _int(decoded, 'previousKeyGeneration'),
-      previousCipherProfileId: _string(decoded, 'previousCipherProfileId'),
+      previousCipherProfileId: _string(
+        decoded,
+        'previousCipherProfileId',
+        allowEmpty: true,
+      ),
       previousDatabaseFile: _string(decoded, 'previousDatabaseFile'),
       startedAt: _date(decoded, 'startedAt'),
       updatedAt: _date(decoded, 'updatedAt'),
@@ -195,9 +208,13 @@ class RestoreJournal {
     );
   }
 
-  static String _string(Map<String, dynamic> json, String key) {
+  static String _string(
+    Map<String, dynamic> json,
+    String key, {
+    bool allowEmpty = false,
+  }) {
     final value = json[key];
-    if (value is! String || value.isEmpty) {
+    if (value is! String || (!allowEmpty && value.isEmpty)) {
       throw DatabaseSecurityException(
         DatabaseSecurityErrorCode.metadataCorrupt,
         'The restore journal is missing "$key".',

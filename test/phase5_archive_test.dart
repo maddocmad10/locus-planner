@@ -6,11 +6,14 @@ import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 import 'package:locus_planner/core/db/app_database.dart';
-import 'package:locus_planner/core/services/data_export_service.dart';
 import 'package:locus_planner/core/services/attachments/attachment_crypto.dart';
 import 'package:locus_planner/core/services/attachments/attachment_service.dart';
 import 'package:locus_planner/core/services/attachments/attachment_store.dart';
 import 'package:locus_planner/core/services/attachments/locus_archive.dart';
+import 'package:locus_planner/core/services/data_export_service.dart';
+import 'package:locus_planner/core/services/notification_service.dart';
+import 'package:locus_planner/core/services/undo_service.dart';
+import 'package:locus_planner/features/events/data/event_repository.dart';
 
 void main() {
   late AppDatabase db;
@@ -38,6 +41,35 @@ void main() {
     await db.close();
     await root.delete(recursive: true);
     await archiveDir.delete(recursive: true);
+  });
+
+  test('event Undo restores the attached file link', () async {
+    final undo = UndoService();
+    addTearDown(undo.dispose);
+    final repo = EventRepository(db, NotificationService(db: db), undo);
+    final id = await repo.create(
+      title: 'Fixture',
+      startTime: DateTime(2027, 1, 1),
+    );
+    final attached = await service.importBytes(
+      bytes: Uint8List.fromList([1, 2, 3]),
+      fileName: 'test.bin',
+      eventId: id,
+    );
+    expect(
+      await db.select(db.attachments).getSingle().then((a) => a.id),
+      attached.id,
+    );
+    await repo.deleteWithUndo(id);
+    expect(await undo.undo(), isTrue);
+    expect(await db.select(db.events).getSingle().then((e) => e.id), id);
+    expect(
+      await db
+          .select(db.attachments)
+          .get()
+          .then((r) => r.map((a) => a.id).toList()),
+      [attached.id],
+    );
   });
 
   test('archive round-trips metadata and blob bytes', () async {

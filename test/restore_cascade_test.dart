@@ -203,7 +203,10 @@ void main() {
     });
 
     // The parent is not in the file, but it exists in the database.
-    expect((await db.select(db.tasks).get()).map((t) => t.id), ['t9']);
+    expect(
+      (await db.select(db.tasks).get()).map((t) => t.id),
+      unorderedEquals(['t1', 't9']),
+    );
     expect((await db.select(db.projects).get()).map((p) => p.id), ['p1']);
     expect((await db.select(db.progressLogs).get()).map((p) => p.id), ['pl1']);
     expect(report.isClean, isTrue);
@@ -220,7 +223,7 @@ void main() {
         ],
       });
 
-      expect(await db.select(db.tasks).get(), isEmpty);
+      expect((await db.select(db.tasks).getSingle()).id, 't1');
       expect(report.skippedRows, 1);
     },
   );
@@ -261,6 +264,11 @@ void main() {
       'project_statuses': <Object>[],
       'project_milestones': <Object>[],
       'task_dependencies': <Object>[],
+      'daily_plan_items': <Object>[],
+      'task_schedule_blocks': <Object>[],
+      'todo_items': <Object>[],
+      'todo_completions': <Object>[],
+      'attachments': <Object>[],
     });
 
     // Every child section is present, so the projects replace may delete

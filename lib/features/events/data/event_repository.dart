@@ -346,17 +346,29 @@ class EventRepository {
   }
 
   Future<void> deleteWithUndo(String id) async {
-    final event = await (_db.select(
-      _db.events,
-    )..where((t) => t.id.equals(id))).getSingleOrNull();
-    if (event == null) return;
-
-    await delete(id);
+    final snapshot = await _db.transaction(() async {
+      final event = await (_db.select(
+        _db.events,
+      )..where((row) => row.id.equals(id))).getSingleOrNull();
+      if (event == null) return null;
+      final files = await (_db.select(
+        _db.attachments,
+      )..where((row) => row.eventId.equals(id))).get();
+      await (_db.delete(_db.events)..where((row) => row.id.equals(id))).go();
+      return (event: event, files: files);
+    });
+    if (snapshot == null) return;
+    _cancelReminderFor(snapshot.event);
     _undo.offer(
       label: 'event',
       restore: () async {
-        await _db.into(_db.events).insert(event);
-        await _scheduleReminder(event);
+        await _db.transaction(() async {
+          await _db.into(_db.events).insert(snapshot.event);
+          await _db.batch(
+            (batch) => batch.insertAll(_db.attachments, snapshot.files),
+          );
+        });
+        await _scheduleReminder(snapshot.event);
       },
     );
   }
