@@ -85,16 +85,20 @@ class RestoreJournal {
   RestoreJournal advance(RestoreStage next, {DateTime? at}) =>
       _copy(stage: next, updatedAt: at ?? AppClock.now().toUtc());
 
+  RestoreJournal withStagedDirectory(String path) =>
+      _copy(stagedDirectory: path, updatedAt: AppClock.now().toUtc());
+
   RestoreJournal fail(String code) =>
       _copy(lastErrorCode: code, updatedAt: AppClock.now().toUtc());
 
   RestoreJournal _copy({
+    String? stagedDirectory,
     RestoreStage? stage,
     String? lastErrorCode,
     DateTime? updatedAt,
   }) => RestoreJournal(
     packageSha256: packageSha256,
-    stagedDirectory: stagedDirectory,
+    stagedDirectory: stagedDirectory ?? this.stagedDirectory,
     quarantineDirectory: quarantineDirectory,
     databaseId: databaseId,
     keyId: keyId,

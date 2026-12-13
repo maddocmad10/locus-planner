@@ -8,6 +8,7 @@ import 'package:uuid/uuid.dart';
 
 import '../db/database_maintenance.dart';
 import '../services/attachments/attachment_key_store.dart';
+import '../services/backup_encryption_service.dart';
 import '../utils/app_clock.dart';
 import 'atomic_file.dart';
 import 'cipher_profile.dart';
@@ -123,6 +124,10 @@ abstract final class DatabaseBootstrap {
   static Future<void> importRecoveryKey({
     required RecoveryBundle bundle,
     required Uint8List dek,
+    Uint8List? attachmentKey,
+    String? backupPassphrase,
+    AttachmentKeyStore? attachmentKeyStore,
+    BackupEncryptionService? backupEncryption,
   }) async {
     final options = DatabaseSecurity.current;
     final keyStore = options.keyStore;
@@ -148,24 +153,53 @@ abstract final class DatabaseBootstrap {
       createdAt: AppClock.now().toUtc(),
       active: true,
     );
-    await keyStore.write(record);
-    await keyStore.markActive(record.keyId);
-    await DatabaseMetadataStore(paths.metadataFile).write(
-      DatabaseMetadata(
+    final profile = CipherProfiles.byId(bundle.cipherProfileId);
+    if (profile == null) {
+      throw const DatabaseSecurityException(
+        DatabaseSecurityErrorCode.unsupportedEncryption,
+        'This build does not support the recovery key cipher profile.',
+      );
+    }
+    Sqlite3mcLoader.ensureConfigured();
+    await Sqlite3mcLoader.requireVerified(profile: profile);
+    final lock = DatabaseLifecycleLock(paths.lifecycleLockFile);
+    await lock.withLock(DatabaseLockMode.exclusive, () async {
+      final metadata = DatabaseMetadata(
         databaseId: bundle.databaseId,
         activeKeyId: record.keyId,
         keyGeneration: record.generation,
         cipherProfileId: bundle.cipherProfileId,
         encryptionEnabled: true,
         databaseFile: p.basename(paths.databaseFile.path),
-        createdAt: AppClock.now().toUtc(),
-        lastOpenedAt: AppClock.now().toUtc(),
-      ),
-    );
-    // A failed startup may have closed the Drift handle without clearing the
-    // process snapshot. Rotation requires a fully closed lifecycle.
-    DatabaseRuntimeContext.current = null;
-    await rotateKey();
+        createdAt: record.createdAt,
+        lastOpenedAt: record.createdAt,
+      );
+      final anchor = _verifyIdentityAnchor(
+        paths.databaseFile,
+        profile,
+        DatabaseKey.fromRecord(record),
+        metadata,
+      );
+      // Persist all credentials before rotating. A store failure can then be
+      // retried with the same envelope and the same database identity.
+      if (attachmentKey != null) {
+        await (attachmentKeyStore ?? SecureAttachmentKeyStore()).write(
+          attachmentKey,
+        );
+      }
+      if (backupPassphrase != null) {
+        await (backupEncryption ?? BackupEncryptionService()).setPassphrase(
+          backupPassphrase,
+        );
+      }
+      await keyStore.write(record);
+      await keyStore.markActive(record.keyId);
+      await DatabaseMetadataStore(
+        paths.metadataFile,
+      ).write(metadata.copyWith(createdAt: anchor.createdAt));
+      DatabaseRuntimeContext.current = null;
+      await _rotateKeyLocked(paths, keyStore);
+    });
   }
 
   /// Rotates the DEK of the live encrypted database.
@@ -193,59 +227,67 @@ abstract final class DatabaseBootstrap {
 
     final paths = await DatabasePathsResolver.resolve(options: options);
     final lock = DatabaseLifecycleLock(paths.lifecycleLockFile);
-    return lock.withLock(DatabaseLockMode.exclusive, () async {
-      final metadataStore = DatabaseMetadataStore(paths.metadataFile);
-      final migrationStore = MigrationJournalStore(paths.migrationJournalFile);
-      final rotationStore = RotationJournalStore(paths.rotationJournalFile);
-      final keyService = DatabaseKeyService(keyStore);
+    return lock.withLock(
+      DatabaseLockMode.exclusive,
+      () => _rotateKeyLocked(paths, keyStore),
+    );
+  }
 
-      final classification = await DatabaseClassifier.classify(
-        paths: paths,
-        metadataStore: metadataStore,
-        journalStore: migrationStore,
-        keyStore: keyStore,
-        maximumPlaintextSchemaVersion: currentDatabaseSchemaVersion,
-      );
-      if (classification.state != DatabaseStartupState.encryptedDatabase) {
-        throw classification.toException();
-      }
-      final metadata = classification.metadata!;
-      final profile = CipherProfiles.byId(metadata.cipherProfileId);
-      if (profile == null) {
-        throw DatabaseSecurityException(
-          DatabaseSecurityErrorCode.unsupportedEncryption,
-          'This build does not support cipher profile '
-          '"${metadata.cipherProfileId}".',
-        );
-      }
-      await keyService.requireSingleActiveKey();
-      final oldKey = await keyService.requireValid(
-        keyId: metadata.activeKeyId,
-        databaseId: metadata.databaseId,
-        generation: metadata.keyGeneration,
-        cipherProfileId: metadata.cipherProfileId,
-      );
+  static Future<DatabaseMetadata> _rotateKeyLocked(
+    DatabasePaths paths,
+    DatabaseKeyStore keyStore,
+  ) async {
+    final metadataStore = DatabaseMetadataStore(paths.metadataFile);
+    final migrationStore = MigrationJournalStore(paths.migrationJournalFile);
+    final rotationStore = RotationJournalStore(paths.rotationJournalFile);
+    final keyService = DatabaseKeyService(keyStore);
 
-      return DatabaseRotationService.rotate(
-        paths: paths,
-        metadata: metadata,
-        oldKey: oldKey,
-        keyService: keyService,
-        metadataStore: metadataStore,
-        journalStore: rotationStore,
-        profile: profile,
-      ).then((rotated) async {
-        // The old envelope still describes the pre-rotation identity. Keep it
-        // for rollback, but never present it as current material.
-        try {
-          await RecoveryEnvelopeStore(
-            paths.recoveryEnvelopesDirectory,
-          ).retireAll();
-        } catch (_) {
-          // Recovery-key housekeeping must not fail a successful rotation.
-        }
-        return rotated;
-      });
+    final classification = await DatabaseClassifier.classify(
+      paths: paths,
+      metadataStore: metadataStore,
+      journalStore: migrationStore,
+      keyStore: keyStore,
+      maximumPlaintextSchemaVersion: currentDatabaseSchemaVersion,
+    );
+    if (classification.state != DatabaseStartupState.encryptedDatabase) {
+      throw classification.toException();
+    }
+    final metadata = classification.metadata!;
+    final profile = CipherProfiles.byId(metadata.cipherProfileId);
+    if (profile == null) {
+      throw DatabaseSecurityException(
+        DatabaseSecurityErrorCode.unsupportedEncryption,
+        'This build does not support cipher profile '
+        '"${metadata.cipherProfileId}".',
+      );
+    }
+    await keyService.requireSingleActiveKey();
+    final oldKey = await keyService.requireValid(
+      keyId: metadata.activeKeyId,
+      databaseId: metadata.databaseId,
+      generation: metadata.keyGeneration,
+      cipherProfileId: metadata.cipherProfileId,
+    );
+
+    return DatabaseRotationService.rotate(
+      paths: paths,
+      metadata: metadata,
+      oldKey: oldKey,
+      keyService: keyService,
+      metadataStore: metadataStore,
+      journalStore: rotationStore,
+      profile: profile,
+    ).then((rotated) async {
+      // The old envelope still describes the pre-rotation identity. Keep it
+      // for rollback, but never present it as current material.
+      try {
+        await RecoveryEnvelopeStore(
+          paths.recoveryEnvelopesDirectory,
+        ).retireAll();
+      } catch (_) {
+        // Recovery-key housekeeping must not fail a successful rotation.
+      }
+      return rotated;
     });
   }
 
@@ -787,13 +829,13 @@ abstract final class DatabaseBootstrap {
     }
   }
 
-  static void _verifyIdentityAnchor(
+  static DatabaseIdentity _verifyIdentityAnchor(
     File file,
     CipherProfile profile,
     DatabaseKey key,
     DatabaseMetadata metadata,
   ) {
-    final db = SqliteRuntime.open(file.path);
+    final db = SqliteRuntime.open(file.path, mode: sqlite3.OpenMode.readOnly);
     try {
       _applyKey(db, profile, key);
       DatabaseParityVerifier.requireIntegrity(db);
@@ -805,6 +847,7 @@ abstract final class DatabaseBootstrap {
         );
       }
       derived.requireMatches(metadata);
+      return derived;
     } finally {
       db.dispose();
     }

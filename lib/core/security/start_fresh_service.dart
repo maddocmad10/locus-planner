@@ -5,7 +5,6 @@ import 'package:path/path.dart' as p;
 
 import '../utils/app_clock.dart';
 import 'atomic_file.dart';
-import 'database_file_inspector.dart';
 import 'database_lifecycle_lock.dart';
 import 'database_metadata.dart';
 import 'database_paths.dart';
@@ -202,6 +201,12 @@ class StartFreshService {
     final store = StartFreshRequestStore(paths.startFreshRequestFile);
     final request = await store.read();
     if (request == null) return false;
+    // Old builds allowed a restore to be staged after a reset. Honor the
+    // later request and keep any originals already moved into quarantine.
+    if (await paths.restoreJournalFile.exists()) {
+      await store.clear();
+      return false;
+    }
     if (request.isApplied) {
       // A previous attempt created the new database but did not clear the
       // request. Treat the new identity as success.
@@ -211,26 +216,27 @@ class StartFreshService {
         await store.clear();
         return false;
       }
+      // The old files were already quarantined. Leave any files from the
+      // partial new installation in place for bootstrap.
+      return true;
     }
 
     final quarantine = Directory(request.quarantineDirectory);
     await quarantine.create(recursive: true);
-    final quarantinedDatabase = File(
-      p.join(quarantine.path, p.basename(paths.databaseFile.path)),
-    );
-    if (await paths.databaseFile.exists() &&
-        !await quarantinedDatabase.exists()) {
-      await DatabaseFileInspector.quarantine(paths.databaseFile, quarantine);
-    }
     for (final file in <File>[
+      ...paths.databaseAndSidecars,
       paths.metadataFile,
       paths.migrationJournalFile,
       paths.rotationJournalFile,
-      paths.restoreJournalFile,
     ]) {
       if (!await file.exists()) continue;
       final target = File(p.join(quarantine.path, p.basename(file.path)));
-      if (await target.exists()) await AtomicFile.deleteIfExists(target);
+      if (await target.exists()) {
+        throw const DatabaseSecurityException(
+          DatabaseSecurityErrorCode.recoveryRequired,
+          'The live and quarantined copies both exist. Preserve both copies before continuing.',
+        );
+      }
       await file.rename(target.path);
     }
     final attachments = Directory(

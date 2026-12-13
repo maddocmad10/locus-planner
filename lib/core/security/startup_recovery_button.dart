@@ -60,12 +60,11 @@ class StartupRecoveryButton extends StatelessWidget {
     try {
       final bundle = RecoveryBundle.decode(await File(path).readAsString());
       final opened = await RecoveryEnvelopeService.open(bundle, passphrase);
-      if (opened.attachmentKey != null) {
-        await SecureAttachmentKeyStore().write(opened.attachmentKey!);
-      }
       await DatabaseBootstrap.importRecoveryKey(
         bundle: bundle,
         dek: opened.dek,
+        attachmentKey: opened.attachmentKey,
+        backupPassphrase: opened.backupPassphrase,
       );
       if (!context.mounted) return;
       await showDialog<void>(
@@ -146,8 +145,10 @@ class StartupRawRecoveryButton extends StatelessWidget {
 
   Future<void> _restore(BuildContext context) async {
     final picked = await FilePicker.platform.pickFiles(
-      type: FileType.custom,
-      allowedExtensions: [RecoveryPackageService.extension],
+      type: Platform.isAndroid ? FileType.any : FileType.custom,
+      allowedExtensions: Platform.isAndroid
+          ? null
+          : [RecoveryPackageService.extension],
       dialogTitle: 'Select a Locus recovery package',
     );
     final path = picked?.files.single.path;

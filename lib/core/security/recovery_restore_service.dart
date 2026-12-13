@@ -43,18 +43,29 @@ class RecoveryRestoreService {
     final lock = DatabaseLifecycleLock(paths.lifecycleLockFile);
     return lock.withLock(DatabaseLockMode.exclusive, () async {
       final journalStore = RestoreJournalStore(paths.restoreJournalFile);
-      if (await journalStore.exists) {
+      if (await paths.startFreshRequestFile.exists()) {
         throw const DatabaseSecurityException(
           DatabaseSecurityErrorCode.recoveryRequired,
-          'A database restore is already staged. Restart Locus to finish it, '
-          'or remove the staged restore before starting another.',
+          'Start fresh is pending. Restart Locus before staging a restore.',
+        );
+      }
+      final existing = await journalStore.read();
+      // A restore interrupted after installation may need to unwrap its keys
+      // again. Only the original package may resume that journal.
+      final packageHash = await AtomicFile.checksum(package);
+      if (existing != null &&
+          (existing.stage != RestoreStage.installed ||
+              existing.packageSha256 != packageHash)) {
+        throw const DatabaseSecurityException(
+          DatabaseSecurityErrorCode.recoveryRequired,
+          'A restore is pending. Restart Locus to finish it. To recover an '
+          'interrupted installation, select the original package.',
         );
       }
       final stamp = AppClock.now().microsecondsSinceEpoch;
-      final staging = Directory(
-        p.join(paths.dataDirectory.path, 'recovery', 'staged-$stamp'),
-      );
-      await staging.create(recursive: true);
+      final recovery = Directory(p.join(paths.dataDirectory.path, 'recovery'));
+      await recovery.create(recursive: true);
+      final staging = await recovery.createTemp('staged-$stamp-');
       final service = const RecoveryPackageService();
       RecoveryPackageManifest? manifest;
       OpenedRecoveryBundle? opened;
@@ -96,8 +107,14 @@ class RecoveryRestoreService {
           await attachmentKeyStore.clearStaged();
         }
 
+        if (existing != null) {
+          final resumed = existing.withStagedDirectory(staging.path);
+          await journalStore.write(resumed);
+          await _deleteDirectory(Directory(existing.stagedDirectory));
+          return resumed;
+        }
         final journal = RestoreJournal(
-          packageSha256: await AtomicFile.checksum(package),
+          packageSha256: packageHash,
           stagedDirectory: staging.path,
           quarantineDirectory: p.join(
             paths.quarantineDirectory.path,
@@ -125,8 +142,10 @@ class RecoveryRestoreService {
         await journalStore.write(journal);
         return journal;
       } catch (error) {
-        await keyStore.deleteStaged(manifest?.keyId ?? '');
-        await attachmentKeyStore.clearStaged();
+        if (existing == null) {
+          await keyStore.deleteStaged(manifest?.keyId ?? '');
+          await attachmentKeyStore.clearStaged();
+        }
         await _deleteDirectory(staging);
         if (error is DatabaseSecurityException) rethrow;
         if (error is RecoveryPackageException) {
@@ -275,8 +294,10 @@ class RecoveryRestoreService {
       var entries = const <RecoveryPackageAttachment>[];
       if (journal.attachmentsIncluded) {
         attachmentKey = await attachmentKeyStore.readStaged();
-        // In older journals both staged keys could already be cleared.
-        if (attachmentKey == null && pendingKey == null) {
+        // After installation the keys may be promoted independently. The
+        // authenticated attachment checks below also apply to the live key.
+        if (attachmentKey == null &&
+            (journal.stage == RestoreStage.installed || pendingKey == null)) {
           attachmentKey = await attachmentKeyStore.read();
         }
         if (attachmentKey == null) {

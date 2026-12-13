@@ -5,6 +5,8 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../../core/app_links.dart';
@@ -1334,7 +1336,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
           const SizedBox(height: 8),
           const AppLockSettingsCard(),
           const SizedBox(height: 8),
-          const _DatabaseProtectionCard(),
+          const DatabaseProtectionCard(),
           const SizedBox(height: 8),
           const _AttachmentsCard(),
 
@@ -2334,12 +2336,53 @@ class _AttachmentsCardState extends ConsumerState<_AttachmentsCard> {
 /// encryption is active. Enabling it is deliberately not offered here: live
 /// encryption and automatic conversion are deployment switches, not user
 /// actions.
-class _DatabaseProtectionCard extends StatelessWidget {
-  const _DatabaseProtectionCard();
+class DatabaseProtectionCard extends StatelessWidget {
+  const DatabaseProtectionCard({super.key}) : recoveryPackagesOnly = false;
+  const DatabaseProtectionCard.recoveryPackages({super.key})
+    : recoveryPackagesOnly = true;
+
+  final bool recoveryPackagesOnly;
+
+  List<Widget> _packageActions(BuildContext context) => [
+    ListTile(
+      leading: const Icon(Icons.inventory_2_outlined),
+      title: const Text('Create recovery package'),
+      subtitle: const Text(
+        'Save the encrypted database, its identity, the recovery '
+        'envelope and optional attachment files in one verified '
+        '.locusrecovery file.',
+      ),
+      onTap: () => _createRecoveryPackage(context),
+    ),
+    const Divider(height: 1),
+    ListTile(
+      leading: const Icon(Icons.fact_check_outlined),
+      title: const Text('Verify recovery package'),
+      subtitle: const Text(
+        'Check the envelope, database identity, checksums and '
+        'attachment contents without changing anything.',
+      ),
+      onTap: () => _verifyRecoveryPackage(context),
+    ),
+    const Divider(height: 1),
+    ListTile(
+      leading: const Icon(Icons.restore_outlined),
+      title: const Text('Restore raw database package'),
+      subtitle: const Text(
+        'Stage a .locusrecovery package and replace the database at '
+        'the next restart. The current files are quarantined first.',
+      ),
+      onTap: () => _restoreRecoveryPackage(context),
+    ),
+  ];
 
   @override
   Widget build(BuildContext context) {
     final encrypted = DatabaseSecurity.actualEncryptionEnabled;
+    if (recoveryPackagesOnly) {
+      if (!encrypted) return const SizedBox.shrink();
+      return Card(child: Column(children: _packageActions(context)));
+    }
     return Card(
       child: Column(
         children: [
@@ -2390,36 +2433,7 @@ class _DatabaseProtectionCard extends StatelessWidget {
               onTap: () => _createRecoveryKey(context),
             ),
             const Divider(height: 1),
-            ListTile(
-              leading: const Icon(Icons.inventory_2_outlined),
-              title: const Text('Create recovery package'),
-              subtitle: const Text(
-                'Save the encrypted database, its identity, the recovery '
-                'envelope and optional attachment files in one verified '
-                '.locusrecovery file.',
-              ),
-              onTap: () => _createRecoveryPackage(context),
-            ),
-            const Divider(height: 1),
-            ListTile(
-              leading: const Icon(Icons.fact_check_outlined),
-              title: const Text('Verify recovery package'),
-              subtitle: const Text(
-                'Check the envelope, database identity, checksums and '
-                'attachment contents without changing anything.',
-              ),
-              onTap: () => _verifyRecoveryPackage(context),
-            ),
-            const Divider(height: 1),
-            ListTile(
-              leading: const Icon(Icons.restore_outlined),
-              title: const Text('Restore raw database package'),
-              subtitle: const Text(
-                'Stage a .locusrecovery package and replace the database at '
-                'the next restart. The current files are quarantined first.',
-              ),
-              onTap: () => _restoreRecoveryPackage(context),
-            ),
+            ..._packageActions(context),
             const Divider(height: 1),
             ListTile(
               leading: const Icon(Icons.settings_backup_restore),
@@ -2642,17 +2656,26 @@ class _DatabaseProtectionCard extends StatelessWidget {
     if (data == null || !context.mounted) return;
     final passphrase = await _askNewPassphrase(context);
     if (passphrase == null || !context.mounted) return;
-    final path = await FilePicker.platform.saveFile(
-      dialogTitle: 'Save Locus recovery package',
-      fileName:
-          'locus_recovery_'
-          '${DateFormat('yyyy-MM-dd').format(AppClock.now())}'
-          '.${RecoveryPackageService.extension}',
-      type: FileType.custom,
-      allowedExtensions: [RecoveryPackageService.extension],
-    );
-    if (path == null || !context.mounted) return;
+    final name =
+        'locus_recovery_${DateFormat('yyyy-MM-dd').format(AppClock.now())}.${RecoveryPackageService.extension}';
+    Directory? temporary;
     try {
+      final String? path;
+      if (Platform.isAndroid) {
+        temporary = await (await getTemporaryDirectory()).createTemp(
+          'locus-recovery-export-',
+        );
+        path = p.join(temporary.path, name);
+      } else {
+        path = await FilePicker.platform.saveFile(
+          dialogTitle: 'Save Locus recovery package',
+          fileName: name,
+          type: FileType.custom,
+          allowedExtensions: [RecoveryPackageService.extension],
+        );
+      }
+      if (path == null || !context.mounted) return;
+      final target = File(path);
       final result = await runWithProgress(
         context,
         'Creating and verifying the recovery package...',
@@ -2661,11 +2684,17 @@ class _DatabaseProtectionCard extends StatelessWidget {
           metadata: data.metadata,
           dek: data.active.bytes,
           passphrase: passphrase,
-          target: File(path),
+          target: target,
           attachmentKeyStore: SecureAttachmentKeyStore(),
         ),
       );
       if (!context.mounted) return;
+      if (Platform.isAndroid) {
+        final saved = await const MethodChannel(
+          'locus_planner/recovery_export',
+        ).invokeMethod<bool>('savePackage', {'path': path});
+        if (saved != true || !context.mounted) return;
+      }
       final skipped = result.manifest.skippedAttachmentCount;
       _message(
         context,
@@ -2679,13 +2708,17 @@ class _DatabaseProtectionCard extends StatelessWidget {
       if (context.mounted) {
         _message(context, 'Could not create the recovery package: $error');
       }
+    } finally {
+      if (temporary != null) await temporary.delete(recursive: true);
     }
   }
 
   Future<void> _verifyRecoveryPackage(BuildContext context) async {
     final picked = await FilePicker.platform.pickFiles(
-      type: FileType.custom,
-      allowedExtensions: [RecoveryPackageService.extension],
+      type: Platform.isAndroid ? FileType.any : FileType.custom,
+      allowedExtensions: Platform.isAndroid
+          ? null
+          : [RecoveryPackageService.extension],
       dialogTitle: 'Select a Locus recovery package',
     );
     final path = picked?.files.single.path;
@@ -2735,8 +2768,10 @@ class _DatabaseProtectionCard extends StatelessWidget {
 
   Future<void> _restoreRecoveryPackage(BuildContext context) async {
     final picked = await FilePicker.platform.pickFiles(
-      type: FileType.custom,
-      allowedExtensions: [RecoveryPackageService.extension],
+      type: Platform.isAndroid ? FileType.any : FileType.custom,
+      allowedExtensions: Platform.isAndroid
+          ? null
+          : [RecoveryPackageService.extension],
       dialogTitle: 'Select a Locus recovery package',
     );
     final path = picked?.files.single.path;

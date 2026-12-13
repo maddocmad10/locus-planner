@@ -5,6 +5,10 @@
     <exclude domain="sharedpref" path="FlutterSecureStorage.xml" />
     <!-- Pending reminder alarms belong to this install; alarms are not restored. -->
     <exclude domain="sharedpref" path="locus_reminders.xml" />
+    <exclude domain="sharedpref" path="HomeWidgetPreferences.xml" />
+    <exclude domain="root" path="app_flutter/" />
+    <exclude domain="file" path="recovery/" />
+    <exclude domain="file" path="start-fresh.json" />
 
     <!-- The live database and its sidecars are bound to a device-local key.
          Restoring the bytes without that key would produce an unopenable file,

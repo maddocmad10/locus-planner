@@ -5,6 +5,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:locus_planner/core/db/app_database.dart';
 import 'package:locus_planner/core/security/cipher_profile.dart';
 import 'package:locus_planner/core/security/database_bootstrap.dart';
+import 'package:locus_planner/core/security/database_security_errors.dart';
+import 'package:locus_planner/core/security/start_fresh_service.dart';
 import 'package:locus_planner/core/security/database_key_store.dart';
 import 'package:locus_planner/core/security/database_metadata.dart';
 import 'package:locus_planner/core/security/database_paths.dart';
@@ -227,6 +229,21 @@ void main() {
       expect(result.journal.replaceAttachmentStore, isFalse);
     });
 
+    test('rejects a logical restore while a reset is pending', () async {
+      final backup = await writeBackup(await _sourceBackup());
+      await const StartFreshService().request(paths: paths);
+      await expectLater(
+        const LogicalRestoreService().stage(
+          paths: paths,
+          backup: backup,
+          passphrase: null,
+          keyStore: keyStore,
+          attachmentKeyStore: attachmentKeyStore,
+        ),
+        throwsA(isA<DatabaseSecurityException>()),
+      );
+      expect(await paths.restoreJournalFile.exists(), isFalse);
+    });
     test('refuses a second staged restore', () async {
       if (!supported) return;
       final json = await _sourceBackup();

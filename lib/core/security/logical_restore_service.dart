@@ -100,6 +100,12 @@ class LogicalRestoreService {
     final lock = DatabaseLifecycleLock(paths.lifecycleLockFile);
     return lock.withLock(DatabaseLockMode.exclusive, () async {
       final journalStore = RestoreJournalStore(paths.restoreJournalFile);
+      if (await paths.startFreshRequestFile.exists()) {
+        throw const DatabaseSecurityException(
+          DatabaseSecurityErrorCode.recoveryRequired,
+          'Start fresh is pending. Restart Locus before staging a restore.',
+        );
+      }
       if (await journalStore.exists) {
         throw const DatabaseSecurityException(
           DatabaseSecurityErrorCode.recoveryRequired,

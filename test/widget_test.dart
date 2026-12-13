@@ -12,6 +12,7 @@ import 'package:locus_planner/core/providers/database_provider.dart';
 import 'package:locus_planner/core/providers/service_providers.dart';
 import 'package:locus_planner/core/services/notification_service.dart';
 import 'package:locus_planner/core/utils/app_clock.dart';
+import 'package:locus_planner/features/diary/data/diary_repository.dart';
 import 'package:locus_planner/core/widgets/quick_add_preview.dart';
 import 'package:locus_planner/features/mobile/data/mobile_reminder_service.dart';
 import 'package:locus_planner/features/mobile/data/mobile_sync_client.dart';
@@ -753,6 +754,33 @@ void main() {
       }
     });
 
+    testWidgets('diary keeps the draft date over midnight', (tester) async {
+      final first = DateTime(2026, 10, 28);
+      final second = DateTime(2026, 10, 29);
+      AppClock.now = () => DateTime(2026, 10, 28, 23, 59, 59);
+      try {
+        await DiaryRepository(
+          db,
+        ).save(date: second, mood: 3, content: 'already synced to Thursday');
+        await pumpApp(tester);
+        await tester.tap(find.text('Diary'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 200));
+        await tester.enterText(find.byType(TextField), 'Wednesday draft');
+        AppClock.now = () => DateTime(2026, 10, 29, 0, 0);
+        await tester.pump(const Duration(seconds: 1));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        final wednesday = await db.entryForDate(first);
+        final thursday = await db.entryForDate(second);
+        expect(
+          [wednesday?.content, thursday?.content],
+          ['Wednesday draft', 'already synced to Thursday'],
+        );
+      } finally {
+        await closeApp(tester);
+      }
+    });
     testWidgets('a diary entry is saved without tapping Save', (tester) async {
       AppClock.now = () => DateTime(2026, 10, 28, 8);
       try {

@@ -14,7 +14,7 @@ class _DiaryScreenState extends ConsumerState<_DiaryScreen>
   final _controller = TextEditingController();
   int _mood = 3;
   String? _loadedId;
-  String? _loadedDay;
+  DateTime? _loadedDay;
   bool _saving = false;
   bool _dirty = false;
   bool _suppressListener = false;
@@ -54,11 +54,6 @@ class _DiaryScreenState extends ConsumerState<_DiaryScreen>
     _dirty = true;
     _saveTimer?.cancel();
     _saveTimer = Timer(_autosaveDelay, () => unawaited(_save()));
-  }
-
-  DateTime _today() {
-    final now = AppClock.now();
-    return DateTime(now.year, now.month, now.day);
   }
 
   String get _statusText {
@@ -101,7 +96,7 @@ class _DiaryScreenState extends ConsumerState<_DiaryScreen>
       return;
     }
 
-    final date = _today();
+    final date = _loadedDay!;
     final mood = _mood;
     _dirty = false;
     setState(() => _saving = true);
@@ -133,7 +128,9 @@ class _DiaryScreenState extends ConsumerState<_DiaryScreen>
   @override
   Widget build(BuildContext context) {
     final now = AppClock.now();
-    final today = DateTime(now.year, now.month, now.day);
+    final today = (_dirty || _saving) && _loadedDay != null
+        ? _loadedDay!
+        : DateTime(now.year, now.month, now.day);
     final entries = ref.watch(_mobileDiaryProvider);
     return entries.when(
       loading: () => const Center(child: CircularProgressIndicator()),
@@ -149,8 +146,8 @@ class _DiaryScreenState extends ConsumerState<_DiaryScreen>
             .toList();
         final entry = matchingEntries.isEmpty ? null : matchingEntries.first;
         final dayKey = today.toIso8601String();
-        if (_loadedDay != dayKey) {
-          _loadedDay = dayKey;
+        if (_loadedDay != today) {
+          _loadedDay = today;
           _savedAt = null;
         }
         final identity = entry?.id ?? 'new-$dayKey';
@@ -177,7 +174,7 @@ class _DiaryScreenState extends ConsumerState<_DiaryScreen>
           children: [
             Text('Daily diary', style: Theme.of(context).textTheme.titleLarge),
             const SizedBox(height: 4),
-            Text(DateFormat('EEEE, d MMMM yyyy').format(now)),
+            Text(DateFormat('EEEE, d MMMM yyyy').format(today)),
             const SizedBox(height: 18),
             const Text('How are you feeling?'),
             const SizedBox(height: 8),

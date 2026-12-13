@@ -25,6 +25,8 @@ import '../../core/widgets/quick_add_preview.dart';
 import '../../core/widgets/user_action_error.dart';
 import '../app_lock/presentation/app_lock_gate.dart';
 import '../app_lock/presentation/app_lock_settings_card.dart';
+import '../settings/presentation/settings_page.dart'
+    show DatabaseProtectionCard;
 import '../app_lock/providers/app_lock_controller.dart';
 import '../diary/data/diary_repository.dart';
 import '../events/data/event_repository.dart';

@@ -3,8 +3,12 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart' as crypto;
+import 'package:drift/native.dart';
+import 'package:locus_planner/core/db/app_database.dart';
+import 'package:locus_planner/core/services/backup_encryption_service.dart';
+import 'package:locus_planner/core/services/data_export_service.dart';
+import 'package:locus_planner/core/security/start_fresh_service.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:locus_planner/core/db/database_maintenance.dart';
 import 'package:locus_planner/core/security/atomic_file.dart';
 import 'package:locus_planner/core/security/cipher_profile.dart';
 import 'package:locus_planner/core/security/database_bootstrap.dart';
@@ -23,6 +27,16 @@ import 'package:locus_planner/core/services/attachments/attachment_crypto.dart';
 import 'package:locus_planner/core/services/attachments/attachment_key_store.dart';
 import 'package:locus_planner/core/services/attachments/attachment_store.dart';
 import 'package:path/path.dart' as p;
+
+class _BackupStore implements BackupPassphraseStore {
+  String? value;
+  @override
+  Future<String?> read() async => value;
+  @override
+  Future<void> write(String passphrase) async => value = passphrase;
+  @override
+  Future<void> delete() async => value = null;
+}
 
 class _InterruptedAttachmentStore extends InMemoryAttachmentKeyStore {
   bool interruptNextWrite = false;
@@ -228,6 +242,251 @@ void main() {
         throwsA(isA<RecoveryPackageException>()),
       );
     });
+
+    test('foreign recovery key is harmless', () async {
+      final other = await RecoveryEnvelopeService.seal(
+        dek: Uint8List.fromList(List.filled(32, 17)),
+        databaseId: 'foreign-install',
+        attachmentKey: Uint8List(32),
+        backupPassphrase: 'foreign backup password',
+        keyId: activeKey.keyId,
+        keyGeneration: activeKey.generation,
+        cipherProfileId: activeKey.cipherProfileId,
+        passphrase: _passphrase,
+        iterations: _iterations,
+      );
+      final opened = await RecoveryEnvelopeService.open(other, _passphrase);
+      final backup = BackupEncryptionService(store: _BackupStore());
+      await backup.setPassphrase('original backup password');
+      await expectLater(
+        DatabaseBootstrap.importRecoveryKey(
+          bundle: other,
+          dek: opened.dek,
+          attachmentKey: opened.attachmentKey,
+          backupPassphrase: opened.backupPassphrase,
+          backupEncryption: backup,
+          attachmentKeyStore: attachmentStore,
+        ),
+        throwsA(isA<DatabaseSecurityException>()),
+      );
+      expect(await backup.read(), 'original backup password');
+      expect(await attachmentStore.read(), attachKey);
+      bool canRead(DatabaseKeyRecord key) {
+        final db = SqliteRuntime.open(paths.databaseFile.path);
+        try {
+          SqliteCipherRuntime.applyKey(db, CipherProfiles.active, key.bytes);
+          return db.select("SELECT value FROM probe").single['value'] ==
+              'alpha';
+        } catch (_) {
+          return false;
+        } finally {
+          db.dispose();
+        }
+      }
+
+      expect(canRead(activeKey), isTrue);
+      final remaining = (await keyStore.read(activeKey.keyId))!;
+      final after = (await DatabaseMetadataStore(paths.metadataFile).read())!;
+      expect(
+        [
+          remaining.databaseId == activeKey.databaseId,
+          after.databaseId == metadata.databaseId,
+          canRead(remaining),
+        ],
+        [true, true, true],
+      );
+    });
+    test('rejects a raw restore while a reset is pending', () async {
+      final package = await createPackage(includeAttachments: false);
+      await const StartFreshService().request(paths: paths);
+      await expectLater(
+        const RecoveryRestoreService().stage(
+          paths: paths,
+          package: package.file,
+          passphrase: _passphrase,
+          keyStore: keyStore,
+          attachmentKeyStore: attachmentStore,
+        ),
+        throwsA(isA<DatabaseSecurityException>()),
+      );
+      expect(await paths.restoreJournalFile.exists(), isFalse);
+      expect(await paths.startFreshRequestFile.exists(), isTrue);
+    });
+
+    test('honors a restore accepted after a reset by an older build', () async {
+      final package = await createPackage(includeAttachments: false);
+      final request = await const StartFreshService().request(paths: paths);
+      final store = StartFreshRequestStore(paths.startFreshRequestFile);
+      await store.clear();
+      await const RecoveryRestoreService().stage(
+        paths: paths,
+        package: package.file,
+        passphrase: _passphrase,
+        keyStore: keyStore,
+        attachmentKeyStore: attachmentStore,
+      );
+      await store.write(request);
+      DatabaseBootstrap.attachmentKeyStoreOverrideForTesting = attachmentStore;
+      addTearDown(
+        () => DatabaseBootstrap.attachmentKeyStoreOverrideForTesting = null,
+      );
+      final database = await DatabaseBootstrap.open();
+      await database.close();
+      expect(
+        (await DatabaseMetadataStore(paths.metadataFile).read())!.databaseId,
+        metadata.databaseId,
+      );
+      expect(await store.exists, isFalse);
+    });
+
+    test(
+      'restores wrapped credentials before rotation and the next automatic backup',
+      () async {
+        final backup = BackupEncryptionService(store: _BackupStore());
+        final envelope = await RecoveryEnvelopeService.seal(
+          dek: activeKey.bytes,
+          databaseId: activeKey.databaseId,
+          keyId: activeKey.keyId,
+          keyGeneration: activeKey.generation,
+          cipherProfileId: activeKey.cipherProfileId,
+          passphrase: _passphrase,
+          backupPassphrase: 'prior backup password',
+          attachmentKey: attachKey,
+          iterations: _iterations,
+        );
+        final opened = await RecoveryEnvelopeService.open(
+          envelope,
+          _passphrase,
+        );
+        await keyStore.delete(activeKey.keyId);
+        attachmentStore.value = null;
+        await DatabaseBootstrap.importRecoveryKey(
+          bundle: envelope,
+          dek: opened.dek,
+          backupPassphrase: opened.backupPassphrase,
+          attachmentKey: opened.attachmentKey,
+          backupEncryption: backup,
+          attachmentKeyStore: attachmentStore,
+        );
+        expect(
+          (await DatabaseMetadataStore(
+            paths.metadataFile,
+          ).read())!.keyGeneration,
+          activeKey.generation + 1,
+        );
+        expect(await attachmentStore.read(), attachKey);
+        expect(await backup.read(), 'prior backup password');
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        try {
+          final automatic = await DataExportService(
+            db,
+            backupEncryption: backup,
+          ).buildAutomaticBackup();
+          expect(automatic.extension, '.locusbackup');
+        } finally {
+          await db.close();
+        }
+      },
+    );
+    test('interrupted quarantine preserves committed WAL', () async {
+      final db = SqliteRuntime.open(paths.databaseFile.path);
+      SqliteCipherRuntime.applyKey(db, CipherProfiles.active, activeKey.bytes);
+      late List<int> mainPages, walPages;
+      try {
+        expect(db.select('PRAGMA journal_mode=WAL').single.values.first, 'wal');
+        db.execute('PRAGMA wal_autocheckpoint=0');
+        db.execute("UPDATE probe SET value='latest'");
+        mainPages = await paths.databaseFile.readAsBytes();
+        walPages = await File('${paths.databaseFile.path}-wal').readAsBytes();
+      } finally {
+        db.dispose();
+      }
+      await paths.databaseFile.writeAsBytes(mainPages, flush: true);
+      await File(
+        '${paths.databaseFile.path}-wal',
+      ).writeAsBytes(walPages, flush: true);
+      final request = await const StartFreshService().request(paths: paths);
+      final q = Directory(request.quarantineDirectory);
+      await q.create(recursive: true);
+      final archived = File(
+        p.join(q.path, p.basename(paths.databaseFile.path)),
+      );
+      await paths.databaseFile.rename(archived.path);
+      await const StartFreshService().applyIfRequestedLocked(paths: paths);
+      final reopened = SqliteRuntime.open(archived.path);
+      SqliteCipherRuntime.applyKey(
+        reopened,
+        CipherProfiles.active,
+        activeKey.bytes,
+      );
+      try {
+        expect(
+          reopened.select('SELECT value FROM probe').single['value'],
+          'latest',
+        );
+      } finally {
+        reopened.dispose();
+      }
+    });
+    test('installed restore resumes with live attachment key', () async {
+      final package = await createPackage();
+      const service = RecoveryRestoreService();
+      await service.stage(
+        paths: paths,
+        package: package.file,
+        passphrase: _passphrase,
+        keyStore: keyStore,
+        attachmentKeyStore: attachmentStore,
+      );
+      Future<bool> apply() => service.applyStagedLocked(
+        paths: paths,
+        keyStore: keyStore,
+        attachmentKeyStore: attachmentStore,
+      );
+      attachmentStore.interruptNextWrite = true;
+      await expectLater(apply(), throwsA(isA<DatabaseSecurityException>()));
+      expect(
+        (await RestoreJournalStore(paths.restoreJournalFile).read())!.stage,
+        RestoreStage.installed,
+      );
+      await attachmentStore.clearStaged();
+      expect(await attachmentStore.read(), attachKey);
+      expect(await apply(), isTrue);
+    });
+    test(
+      'restaging the original package repairs lost installed-restore keys',
+      () async {
+        final package = await createPackage();
+        const restore = RecoveryRestoreService();
+        Future<RestoreJournal> stage(String password) => restore.stage(
+          paths: paths,
+          package: package.file,
+          passphrase: password,
+          keyStore: keyStore,
+          attachmentKeyStore: attachmentStore,
+        );
+        Future<bool> apply() => restore.applyStagedLocked(
+          paths: paths,
+          keyStore: keyStore,
+          attachmentKeyStore: attachmentStore,
+        );
+        final original = await stage(_passphrase);
+        attachmentStore.interruptNextWrite = true;
+        await expectLater(apply(), throwsA(isA<DatabaseSecurityException>()));
+        await attachmentStore.clearStaged();
+        attachmentStore.value = null;
+        await expectLater(apply(), throwsA(isA<DatabaseSecurityException>()));
+        await expectLater(
+          stage('incorrect passphrase'),
+          throwsA(isA<DatabaseSecurityException>()),
+        );
+        final resumed = await stage(_passphrase);
+        expect(resumed.stage, RestoreStage.installed);
+        expect(resumed.quarantineDirectory, original.quarantineDirectory);
+        expect(await apply(), isTrue);
+        expect(await attachmentStore.read(), attachKey);
+      },
+    );
 
     test('same-install restore returns snapshot data', () async {
       final package = await createPackage(includeAttachments: false);

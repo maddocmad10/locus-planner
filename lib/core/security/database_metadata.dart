@@ -36,6 +36,7 @@ class DatabaseMetadata {
   DatabaseMetadata copyWith({
     String? activeKeyId,
     int? keyGeneration,
+    DateTime? createdAt,
     DateTime? lastOpenedAt,
   }) => DatabaseMetadata(
     databaseId: databaseId,
@@ -44,7 +45,7 @@ class DatabaseMetadata {
     cipherProfileId: cipherProfileId,
     encryptionEnabled: encryptionEnabled,
     databaseFile: databaseFile,
-    createdAt: createdAt,
+    createdAt: createdAt ?? this.createdAt,
     lastOpenedAt: lastOpenedAt ?? this.lastOpenedAt,
   );
 

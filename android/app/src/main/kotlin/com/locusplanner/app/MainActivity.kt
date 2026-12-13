@@ -22,6 +22,7 @@ import java.io.File
 import java.util.UUID
 
 class MainActivity : FlutterActivity() {
+    private var pendingRecoveryExport: Pair<File, MethodChannel.Result>? = null
     private var pendingPermissionResult: MethodChannel.Result? = null
     private var reminderChannel: MethodChannel? = null
     private var shareIntakeChannel: MethodChannel? = null
@@ -44,6 +45,10 @@ class MainActivity : FlutterActivity() {
             .setMethodCallHandler { call, result -> handleClipboardCall(call, result) }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, WIDGET_CHANNEL)
             .setMethodCallHandler { call, result -> handleWidgetCall(call, result) }
+        MethodChannel(messenger, "locus_planner/recovery_export").setMethodCallHandler { call, result ->
+            if (call.method == "savePackage") selectRecoveryDestination(call, result)
+            else result.notImplemented()
+        }
         shareIntakeChannel = MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             SHARE_INTAKE_CHANNEL,
@@ -125,6 +130,53 @@ class MainActivity : FlutterActivity() {
         } catch (e: Exception) {
             result.error("clipboard_failed", e.message, null)
         }
+    }
+
+    private fun selectRecoveryDestination(call: MethodCall, result: MethodChannel.Result) {
+        if (pendingRecoveryExport != null) {
+            result.error("busy", "A recovery export is already open.", null)
+            return
+        }
+        try {
+            val file = File(requireNotNull(call.argument<String>("path"))).canonicalFile
+            require(file.isFile && file.extension == "locusrecovery" &&
+                file.parentFile?.parentFile == cacheDir.canonicalFile &&
+                file.parentFile?.name?.startsWith("locus-recovery-export-") == true)
+            pendingRecoveryExport = file to result
+            startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "application/octet-stream"
+                putExtra(Intent.EXTRA_TITLE, file.name)
+            }, REQUEST_RECOVERY_EXPORT)
+        } catch (error: Exception) {
+            pendingRecoveryExport = null
+            result.error("export_failed", error.message, null)
+        }
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode != REQUEST_RECOVERY_EXPORT) {
+            super.onActivityResult(requestCode, resultCode, data)
+            return
+        }
+        val (file, result) = pendingRecoveryExport ?: return
+        pendingRecoveryExport = null
+        val uri = data?.data
+        if (resultCode != RESULT_OK || uri == null) {
+            result.success(false)
+            return
+        }
+        Thread {
+            try {
+                val output = requireNotNull(contentResolver.openOutputStream(uri, "wt"))
+                output.use { destination ->
+                    file.inputStream().use { source -> source.copyTo(destination) }
+                }
+                runOnUiThread { result.success(true) }
+            } catch (error: Exception) {
+                runOnUiThread { result.error("export_failed", error.message, null) }
+            }
+        }.start()
     }
 
     /// Opens a decrypted attachment copy through the system picker. The
@@ -439,6 +491,7 @@ class MainActivity : FlutterActivity() {
         const val CLIPBOARD_CHANNEL = "locus_planner/clipboard"
         const val WIDGET_CHANNEL = "locus_planner/widget_snapshot"
         const val SHARE_INTAKE_CHANNEL = "locus_planner/share_intake"
+        const val REQUEST_RECOVERY_EXPORT = 4712
         const val REQUEST_NOTIFICATIONS = 4711
     }
 }

@@ -40,7 +40,8 @@ val isReleaseTask = gradle.startParameter.taskNames.any {
 val allowDebugSigned =
     (project.findProperty("locus.allowDebugSigned") as String?)?.toBoolean()
         ?: (System.getenv("LOCUS_ALLOW_DEBUG_SIGNING") == "true")
-if (isReleaseTask && !hasReleaseSigning && !allowDebugSigned) {
+val requireReleaseSigning = providers.gradleProperty("locus_requireReleaseSigning").orNull == "true"
+if (isReleaseTask && !hasReleaseSigning && (requireReleaseSigning || !allowDebugSigned)) {
     throw GradleException(
         "Release signing is not configured. Add android/key.properties or the " +
             "LOCUS_KEYSTORE_FILE/LOCUS_KEYSTORE_PASSWORD/LOCUS_KEY_ALIAS/" +

@@ -417,6 +417,7 @@ class _SyncScreenState extends ConsumerState<_SyncScreen> {
         const _RemindersCard(),
         const SizedBox(height: 12),
         const AppLockSettingsCard(),
+        const DatabaseProtectionCard.recoveryPackages(),
         const SizedBox(height: 12),
         const _EmptyCard(
           message:

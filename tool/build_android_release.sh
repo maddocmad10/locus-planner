@@ -3,8 +3,12 @@
 # call this script so signing, encryption, obfuscation and symbols cannot drift.
 set -euo pipefail
 
-if [[ -z "${LOCUS_KEYSTORE_BASE64:-}" || -z "${LOCUS_KEYSTORE_PASSWORD:-}" || -z "${LOCUS_KEY_ALIAS:-}" || -z "${LOCUS_KEY_PASSWORD:-}" ]]; then
-  echo "Release signing secrets are required for a public Android build." >&2
+# Gradle resolves android/key.properties and LOCUS_KEYSTORE_FILE (including
+# the file materialized by CI). Always require production signing here.
+export ORG_GRADLE_PROJECT_locus_requireReleaseSigning=true
+if [[ ! -f android/key.properties ]] &&
+   [[ -z "${LOCUS_KEYSTORE_FILE:-}" || -z "${LOCUS_KEYSTORE_PASSWORD:-}" || -z "${LOCUS_KEY_ALIAS:-}" || -z "${LOCUS_KEY_PASSWORD:-}" ]]; then
+  echo "Configure android/key.properties or all four file-based signing variables for a public release." >&2
   exit 1
 fi
 
