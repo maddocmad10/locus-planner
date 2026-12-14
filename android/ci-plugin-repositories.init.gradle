@@ -1,0 +1,11 @@
+// Flutter's Gradle plugin is an included build with its own plugin repositories.
+// Resolve its Kotlin dependencies from Maven Central even if the Gradle
+// Plugin Portal cannot serve Maven Central artifacts.
+gradle.beforeSettings { settings ->
+    if (settings.settingsDir.toPath().endsWith('packages/flutter_tools/gradle')) {
+        settings.pluginManagement.repositories {
+            mavenCentral()
+            gradlePluginPortal()
+        }
+    }
+}

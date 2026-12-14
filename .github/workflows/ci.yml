@@ -69,6 +69,9 @@ jobs:
           cache: true
       - run: flutter pub get --enforce-lockfile
       - run: dart run build_runner build --delete-conflicting-outputs
+      - name: Configure Flutter Gradle plugin repositories
+        run: |
+          install -D android/ci-plugin-repositories.init.gradle "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d/locus-plugin-repositories.init.gradle"
       - name: Build debug-signed release APK (build check only)
         env:
           LOCUS_ALLOW_DEBUG_SIGNING: 'true'
