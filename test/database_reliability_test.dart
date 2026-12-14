@@ -276,11 +276,16 @@ void main() {
         bytes[0] = 0x00;
         await paths.databaseFile.writeAsBytes(bytes);
 
+        // Linux CI uses standard SQLite. On Windows and Android, exercise the
+        // same fail-closed classification with the production cipher loaded.
+        final supportsLiveEncryption = Platform.isWindows || Platform.isAndroid;
         DatabaseSecurity.configure(
-          DatabaseSecurityOptions.encrypted(
-            dataDirectory: directory,
-            keyStore: InMemoryDatabaseKeyStore(),
-          ),
+          supportsLiveEncryption
+              ? DatabaseSecurityOptions.encrypted(
+                  dataDirectory: directory,
+                  keyStore: InMemoryDatabaseKeyStore(),
+                )
+              : DatabaseSecurityOptions.plaintext(dataDirectory: directory),
         );
         addTearDown(DatabaseSecurity.reset);
 

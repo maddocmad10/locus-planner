@@ -23,3 +23,4 @@ jobs:
       - run: >-
           flutter test --no-pub test/recovery_package_test.dart test/logical_restore_test.dart
           test/phase3_repository_test.dart test/phase5_archive_test.dart test/release_bundle_elf_test.dart
+          test/database_reliability_test.dart
