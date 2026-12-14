@@ -120,7 +120,7 @@ class MethodChannelReminderPlatform implements ReminderPlatform {
     DateTime? refreshBy,
   }) => _channel.invokeMethod<void>('replaceAll', {
     'reminders': [for (final reminder in reminders) reminder.toMap()],
-        if (refreshBy != null) 'refreshBy': refreshBy.millisecondsSinceEpoch,
+    if (refreshBy != null) 'refreshBy': refreshBy.millisecondsSinceEpoch,
   });
 
   @override
