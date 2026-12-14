@@ -218,6 +218,7 @@ class OpenedRecoveryBundle {
     required this.cipherProfileId,
     this.backupPassphrase,
     this.attachmentKey,
+    this.manifestDigest,
   });
 
   final Uint8List dek;
@@ -227,6 +228,7 @@ class OpenedRecoveryBundle {
   final String cipherProfileId;
   final String? backupPassphrase;
   final Uint8List? attachmentKey;
+  final Uint8List? manifestDigest;
 }
 
 /// Versioned recovery bundle with per-purpose AES-256-GCM entries.
@@ -238,6 +240,7 @@ class OpenedRecoveryBundle {
 abstract final class RecoveryEnvelopeService {
   static const format = 'locus.db.recovery';
   static const formatVersion = 2;
+  static const purposePackage = 'package-dek-manifest-v2';
   static const purposeDek = 'database-dek';
   static const purposeBackupCredential = 'backup-credential';
   static const purposeAttachmentKey = 'attachment-key';
@@ -279,6 +282,7 @@ abstract final class RecoveryEnvelopeService {
     required String passphrase,
     String? backupPassphrase,
     Uint8List? attachmentKey,
+    Uint8List? manifestDigest,
     int? backupFormatVersion,
     int iterations = defaultIterations,
     DeriveKey derive = KeyDerivation.derive,
@@ -293,13 +297,21 @@ abstract final class RecoveryEnvelopeService {
     if (passphrase.isEmpty) {
       throw const FormatException('Enter a recovery passphrase.');
     }
+    if (manifestDigest != null && manifestDigest.length != 32) {
+      throw const FormatException('Invalid recovery manifest digest.');
+    }
+    // A distinct authenticated purpose prevents stripping the inventory
+    // commitment and treating a new package as a legacy standalone key.
+    final keyPurpose = manifestDigest == null ? purposeDek : purposePackage;
     final entries = <RecoveryEntry>[
       await _sealEntry(
-        purpose: purposeDek,
-        plaintext: dek,
+        purpose: keyPurpose,
+        plaintext: manifestDigest == null
+            ? dek
+            : Uint8List.fromList([...dek, ...manifestDigest]),
         passphrase: passphrase,
         aad: aad(
-          purpose: purposeDek,
+          purpose: keyPurpose,
           databaseId: databaseId,
           keyId: keyId,
           keyGeneration: keyGeneration,
@@ -367,18 +379,19 @@ abstract final class RecoveryEnvelopeService {
     int? backupFormatVersion,
     DeriveKey derive = KeyDerivation.derive,
   }) async {
-    final dekEntry = bundle.entryFor(purposeDek);
+    final packageEntry = bundle.entryFor(purposePackage);
+    final dekEntry = packageEntry ?? bundle.entryFor(purposeDek);
     if (dekEntry == null) {
       throw const DatabaseSecurityException(
         DatabaseSecurityErrorCode.unlockFailed,
         'The recovery bundle does not contain a database key.',
       );
     }
-    final dek = await _openEntry(
+    final material = await _openEntry(
       dekEntry,
       passphrase,
       aad(
-        purpose: purposeDek,
+        purpose: dekEntry.purpose,
         databaseId: bundle.databaseId,
         keyId: bundle.keyId,
         keyGeneration: bundle.keyGeneration,
@@ -386,7 +399,7 @@ abstract final class RecoveryEnvelopeService {
       ),
       derive,
     );
-    if (dek.length != 32) {
+    if (material.length != (packageEntry == null ? 32 : 64)) {
       throw const DatabaseSecurityException(
         DatabaseSecurityErrorCode.unlockFailed,
         'The recovered database key has the wrong length.',
@@ -444,7 +457,10 @@ abstract final class RecoveryEnvelopeService {
     }
 
     return OpenedRecoveryBundle(
-      dek: dek,
+      dek: Uint8List.sublistView(material, 0, 32),
+      manifestDigest: packageEntry == null
+          ? null
+          : Uint8List.sublistView(material, 32),
       databaseId: bundle.databaseId,
       keyId: bundle.keyId,
       keyGeneration: bundle.keyGeneration,

@@ -270,22 +270,23 @@ void main() {
       );
     });
 
-    test('falls back to the database when the key store is broken', () async {
-      final first = await SyncTlsIdentity.loadOrCreate(
-        db,
-        keyStore: BrokenSecretStore(),
-      );
-      expect(
-        await db.getSetting(AppDatabase.syncTlsPrivateKeySettingKey),
-        first.privateKeyPem,
-      );
-
-      final second = await SyncTlsIdentity.loadOrCreate(
-        db,
-        keyStore: BrokenSecretStore(),
-      );
-      expect(second.fingerprint, first.fingerprint);
-    }, timeout: const Timeout(Duration(minutes: 2)));
+    test(
+      'unavailable protected storage blocks hosting without storing keys in SQLite',
+      () async {
+        await expectLater(
+          SyncTlsIdentity.loadOrCreate(db, keyStore: BrokenSecretStore()),
+          throwsStateError,
+        );
+        expect(
+          await db.getSetting(AppDatabase.syncTlsPrivateKeySettingKey),
+          isNull,
+        );
+        expect(
+          await db.getSetting(AppDatabase.syncTlsCertificateSettingKey),
+          isNull,
+        );
+      },
+    );
 
     test('replaces a damaged stored identity', () async {
       await db.setSetting(AppDatabase.syncTlsCertificateSettingKey, 'garbage');

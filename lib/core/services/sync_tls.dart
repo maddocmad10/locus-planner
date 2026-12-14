@@ -94,11 +94,7 @@ class SyncTlsIdentity {
   /// The certificate is public and lives in the database settings. The private
   /// key lives in [keyStore]. A key that an earlier version left in the
   /// database is moved to [keyStore] the first time it is loaded, so existing
-  /// phones stay paired. If [keyStore] cannot be used (for example the
-  /// system's credential vault is unavailable), the key stays in the database
-  /// so sync keeps working, and a note is written to stderr. The settings are
-  /// transient, so they are never written to backups and a restore cannot
-  /// bring an old identity back.
+  /// phones stay paired. If protected storage is unavailable, defer hosting.
   static Future<SyncTlsIdentity> loadOrCreate(
     AppDatabase db, {
     SyncSecretStore keyStore = const SecureSyncSecretStore(),
@@ -121,11 +117,11 @@ class SyncTlsIdentity {
       }
     }
     final created = await generate();
+    await _storePrivateKey(db, keyStore, created.privateKeyPem);
     await db.setSetting(
       AppDatabase.syncTlsCertificateSettingKey,
       created.certificatePem,
     );
-    await _storePrivateKey(db, keyStore, created.privateKeyPem);
     return created;
   }
 
@@ -136,12 +132,7 @@ class SyncTlsIdentity {
     AppDatabase db,
     SyncSecretStore keyStore,
   ) async {
-    String? stored;
-    try {
-      stored = await keyStore.read();
-    } catch (error) {
-      stderr.writeln('LAN sync: secure key storage unavailable: $error');
-    }
+    final stored = await keyStore.read();
     final legacy = await db.getSetting(AppDatabase.syncTlsPrivateKeySettingKey);
     if (stored != null && stored.isNotEmpty) {
       // The protected copy is authoritative; make sure no plaintext copy stays.
@@ -155,25 +146,17 @@ class SyncTlsIdentity {
     return legacy;
   }
 
-  /// Saves [pem] in [keyStore] and removes any copy from the database. If the
-  /// store fails, the key is kept in the database instead so the server can
-  /// still start.
+  /// Remove a legacy key only after a successful protected write and readback.
   static Future<void> _storePrivateKey(
     AppDatabase db,
     SyncSecretStore keyStore,
     String pem,
   ) async {
-    try {
-      await keyStore.write(pem);
-      // Read it back: some vaults accept a write and lose it.
-      if (await keyStore.read() == pem) {
-        await db.deleteSetting(AppDatabase.syncTlsPrivateKeySettingKey);
-        return;
-      }
-    } catch (error) {
-      stderr.writeln('LAN sync: could not use secure key storage: $error');
+    await keyStore.write(pem);
+    if (await keyStore.read() != pem) {
+      throw StateError('Could not verify the LAN sync key in secure storage.');
     }
-    await db.setSetting(AppDatabase.syncTlsPrivateKeySettingKey, pem);
+    await db.deleteSetting(AppDatabase.syncTlsPrivateKeySettingKey);
   }
 }
 

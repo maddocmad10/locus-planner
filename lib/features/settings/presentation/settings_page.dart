@@ -2743,8 +2743,13 @@ class DatabaseProtectionCard extends StatelessWidget {
       await showDialog<void>(
         context: context,
         builder: (dialogContext) => AlertDialog(
-          title: const Text('Recovery package verified'),
+          title: Text(
+            manifest.legacy
+                ? 'Legacy recovery package'
+                : 'Recovery package verified',
+          ),
           content: Text(
+            '${manifest.verificationWarning}'
             'Database: ${manifest.databaseId}\n'
             'Created: ${DateFormat.yMMMd().add_Hm().format(manifest.createdAt.toLocal())}\n'
             'Schema: ${manifest.schemaVersion}\n'
@@ -2800,12 +2805,13 @@ class DatabaseProtectionCard extends StatelessWidget {
         builder: (dialogContext) => AlertDialog(
           title: const Text('Replace this database?'),
           content: Text(
+            '${manifest.verificationWarning}'
             'The package contains the database '
             '${manifest.databaseId}, created '
             '${DateFormat.yMMMd().add_Hm().format(manifest.createdAt.toLocal())}'
             ', with ${manifest.attachmentFileCount} attachment files.\n\n'
             'The current database and key material will be moved to '
-            'quarantine. Locus must restart to finish the restore.',
+            'quarantine. Restart Locus and pair your devices again.',
           ),
           actions: [
             TextButton(
@@ -2833,6 +2839,7 @@ class DatabaseProtectionCard extends StatelessWidget {
         context,
         'Staging the database restore...',
         () => const RecoveryRestoreService().stage(
+          allowLegacy: manifest.legacy,
           paths: paths,
           package: File(path),
           passphrase: passphrase,

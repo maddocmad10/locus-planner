@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:archive/archive.dart';
 import 'package:crypto/crypto.dart' as crypto;
 import 'package:drift/native.dart';
 import 'package:locus_planner/core/db/app_database.dart';
@@ -19,6 +20,8 @@ import 'package:locus_planner/core/security/database_paths.dart';
 import 'package:locus_planner/core/security/database_security_errors.dart';
 import 'package:locus_planner/core/security/database_security_options.dart';
 import 'package:locus_planner/core/security/recovery_envelope.dart';
+import 'package:locus_planner/core/security/recovery_envelope_store.dart';
+import 'helpers/memory_app_lock_store.dart';
 import 'package:locus_planner/core/security/recovery_package_service.dart';
 import 'package:locus_planner/core/security/recovery_restore_service.dart';
 import 'package:locus_planner/core/security/restore_journal.dart';
@@ -95,6 +98,14 @@ Future<void> _seedDatabase(
     SqliteCipherRuntime.applyKey(db, CipherProfiles.active, key.bytes);
     db.execute('CREATE TABLE probe (id TEXT PRIMARY KEY, value TEXT NOT NULL)');
     db.execute("INSERT INTO probe VALUES ('p1', 'alpha')");
+    db.execute(
+      'CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)',
+    );
+    db.execute(
+      "INSERT INTO app_settings VALUES ('sync.server.enabled','1'), ('sync.server.paired_clients','[1]'), ('sync.epoch','old')",
+    );
+    db.execute("CREATE TABLE sync_outbox(id INTEGER PRIMARY KEY)");
+    db.execute("INSERT INTO sync_outbox VALUES (1)");
     db.execute('CREATE TABLE attachments (sha256 TEXT NOT NULL)');
     db.execute(
       'CREATE TABLE attachment_blobs ('
@@ -213,6 +224,117 @@ void main() {
         expect(verified.databaseSha256, result.manifest.databaseSha256);
       },
     );
+
+    test(
+      'a damaged PIN can only be reset with the current managed credential',
+      () async {
+        final store = MemoryAppLockStore('damaged');
+        final lock = testAppLockService(store);
+        DatabaseRuntimeContext.current = DatabaseRuntimeContext(
+          paths: paths,
+          encryptionEnabled: true,
+          metadata: metadata,
+        );
+        final bundle = await RecoveryEnvelopeService.seal(
+          dek: activeKey.bytes,
+          databaseId: metadata.databaseId,
+          keyId: metadata.activeKeyId,
+          keyGeneration: metadata.keyGeneration,
+          cipherProfileId: metadata.cipherProfileId,
+          passphrase: _passphrase,
+          iterations: _iterations,
+        );
+        await RecoveryEnvelopeStore(
+          paths.recoveryEnvelopesDirectory,
+        ).write(bundle);
+        await expectLater(
+          lock.recoverDamagedPin('wrong', '1245'),
+          throwsA(isA<DatabaseSecurityException>()),
+        );
+        expect(store.value, 'damaged');
+        await lock.recoverDamagedPin(_passphrase, '1245');
+        expect((await lock.settings()).damaged, isFalse);
+        expect(await lock.isEnabled(), isTrue);
+      },
+    );
+
+    test(
+      'new package hides content hashes and requires the sealed inventory',
+      () async {
+        final result = await createPackage();
+        final archive = ZipDecoder().decodeBytes(
+          await result.file.readAsBytes(),
+        );
+        expect(archive.findFile('manifest.json'), isNull);
+        final sealed = archive.findFile('manifest.enc')!.readBytes()!;
+        expect(
+          utf8.decode(sealed, allowMalformed: true),
+          isNot(contains(crypto.sha256.convert(attachmentPlain).toString())),
+        );
+        final changed = Archive();
+        for (final file in archive.files) {
+          final data = file.readBytes()!;
+          if (file.name == 'manifest.enc') data[0] ^= 1;
+          changed.addFile(ArchiveFile(file.name, data.length, data));
+        }
+        await result.file.writeAsBytes(ZipEncoder().encode(changed));
+        await expectLater(
+          const RecoveryPackageService().verify(
+            archive: result.file,
+            passphrase: _passphrase,
+          ),
+          throwsA(
+            isA<RecoveryPackageException>().having(
+              (e) => e.message,
+              'message',
+              contains('authentication'),
+            ),
+          ),
+        );
+      },
+    );
+
+    test('legacy restore requires explicit inventory confirmation', () async {
+      final result = await createPackage();
+      final bundle = await RecoveryEnvelopeService.seal(
+        dek: activeKey.bytes,
+        databaseId: metadata.databaseId,
+        keyId: metadata.activeKeyId,
+        keyGeneration: metadata.keyGeneration,
+        cipherProfileId: metadata.cipherProfileId,
+        passphrase: _passphrase,
+        attachmentKey: attachKey,
+        iterations: _iterations,
+      );
+      final archive = ZipDecoder().decodeBytes(await result.file.readAsBytes());
+      final legacy = Archive();
+      for (final file in archive.files) {
+        if (file.name == 'manifest.enc' || file.name == 'recovery.json') {
+          continue;
+        }
+        final data = file.readBytes()!;
+        legacy.addFile(ArchiveFile(file.name, data.length, data));
+      }
+      legacy.addFile(
+        ArchiveFile.string('manifest.json', result.manifest.encode()),
+      );
+      legacy.addFile(ArchiveFile.string('recovery.json', bundle.encode()));
+      await result.file.writeAsBytes(ZipEncoder().encode(legacy));
+      Future<RestoreJournal> stage(bool consent) =>
+          const RecoveryRestoreService().stage(
+            paths: paths,
+            package: result.file,
+            passphrase: _passphrase,
+            keyStore: keyStore,
+            attachmentKeyStore: attachmentStore,
+            allowLegacy: consent,
+          );
+      await expectLater(
+        stage(false),
+        throwsA(isA<DatabaseSecurityException>()),
+      );
+      expect((await stage(true)).attachmentCount, 2);
+    });
 
     test('rejects a wrong passphrase without writing anything', () async {
       if (!supported) return;
@@ -518,6 +640,15 @@ void main() {
       SqliteCipherRuntime.applyKey(db, CipherProfiles.active, activeKey.bytes);
       try {
         expect(db.select('SELECT value FROM probe').single['value'], 'alpha');
+        final settings = {
+          for (final row in db.select('SELECT key, value FROM app_settings'))
+            row['key']: row['value'],
+        };
+        expect(settings['sync.server.enabled'], '0');
+        expect(settings['sync.rebase_required'], '1');
+        expect(settings['sync.server.paired_clients'], '[]');
+        expect(settings['sync.epoch'], isNot('old'));
+        expect(db.select('SELECT * FROM sync_outbox'), isEmpty);
       } finally {
         db.dispose();
       }
@@ -532,6 +663,35 @@ void main() {
       );
       expect(await AtomicFile.checksum(package.file), package.archiveSha256);
     });
+
+    test(
+      'restart rejects a missing sealed inventory even with legacy metadata present',
+      () async {
+        final package = await createPackage();
+        const service = RecoveryRestoreService();
+        final journal = await service.stage(
+          paths: paths,
+          package: package.file,
+          passphrase: _passphrase,
+          keyStore: keyStore,
+          attachmentKeyStore: attachmentStore,
+        );
+        expect(journal.manifestSha256, isNotNull);
+        await File(p.join(journal.stagedDirectory, 'manifest.enc')).delete();
+        await File(
+          p.join(journal.stagedDirectory, 'manifest.json'),
+        ).writeAsString(package.manifest.encode());
+        await expectLater(
+          service.applyStagedLocked(
+            paths: paths,
+            keyStore: keyStore,
+            attachmentKeyStore: attachmentStore,
+          ),
+          throwsA(isA<DatabaseSecurityException>()),
+        );
+        expect(await paths.databaseFile.exists(), isTrue);
+      },
+    );
 
     test('failed same-install restore preserves live database', () async {
       final package = await createPackage();

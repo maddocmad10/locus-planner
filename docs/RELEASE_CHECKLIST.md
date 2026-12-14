@@ -19,7 +19,7 @@
 - [ ] `dart tool/verify_release_bundle.dart --platform=android --path=build/app/outputs/flutter-apk/app-release.apk`
 - [ ] `dart tool/verify_release_bundle.dart --platform=android --path=build/app/outputs/bundle/release/app-release.aab`
 - [ ] `dart tool/verify_release_bundle.dart --database=<fresh-profile-locus_planner.db>`
-- [ ] Archive `build/symbols/windows` and `build/symbols/android` privately with the release.
+- [ ] Confirm the release owner can decrypt the symbol archives produced with `LOCUS_SYMBOLS_PUBLIC_KEY`. Archive `build/symbols/windows` and `build/symbols/android` privately with the release.
 - [ ] Fresh install creates an encrypted database; an existing plaintext database still opens unchanged.
 - [ ] Import a recovery-key JSON from the startup error screen, confirm the key rotates and the app opens after restart.
 - [ ] On the minified Android release APK, test reminders, boot re-arm, the widget, QR scan, sync and attachments.
@@ -69,7 +69,7 @@
 - [ ] First run on an empty profile: local-first card appears; sample data populates My Day, tasks and one event; Start blank hides the card; ICS import opens the existing Settings flow.
 - [ ] Release encryption configuration (when enabled): build with `--dart-define=LOCUS_DB_ENCRYPTION=true`; verify the Windows bundle contains `sqlite3mc_x64.dll` and the APK contains `lib/<abi>/libsqliteX.so`; confirm a plaintext database is not converted unless `--dart-define=LOCUS_DB_MIGRATION=true` is also set.
 - [ ] Recovery package: create a `.locusrecovery` package with attachments, confirm it is reported as verified, and verify it again from the card. Try a wrong passphrase and a truncated copy: both must fail without changing the live database.
-- [ ] Raw recovery: stage a package on a clean profile, restart, and confirm the restored database opens with its original database ID/key ID and the attachment files decrypt. Confirm the previous files are in quarantine.
+- [ ] Raw recovery: stage a package on a clean profile, restart, and confirm the restored database opens with its original database ID/key ID and the attachment files decrypt. Confirm the previous files are in quarantine and both devices require fresh pairing. Verify a previously revoked phone stays revoked.
 - [ ] Logical restore: import a JSON and an encrypted `.locusbackup` into a fresh database; confirm a new database ID/key/epoch, cleared outbox and paired clients, stored provenance, and `sync.rebase_required`. Re-pair the phone and confirm the flag clears.
 - [ ] Start fresh: request it, restart, confirm the old database/metadata/journals/attachments are quarantined, the old key record still exists, and the new database has a new ID and generation. Review old artifacts and delete only after confirmation.
 - [ ] Plaintext cleanup: open **Review plaintext artifacts** after an encrypted install; confirm the legacy Documents copy and any `.plaintext.bak` files are listed with size/date. Delete one after confirming, and confirm the live database cannot be selected.
@@ -96,7 +96,7 @@
   - [ ] Type a diary entry, minimize/restore (and lock/unlock): the text is still there.
   - [ ] Hide to tray with a dialog open, restore: the PIN screen is above the dialog.
   - [ ] Android 12+: the recents card is blank and screenshots are blocked while the lock is on.
-  - [ ] Open a file picker and the QR scanner, return: no PIN prompt appears.
+  - [ ] Return from a picker or QR scanner within the grace period, then repeat after the timeout and verify the PIN is required.
   - [ ] Five wrong PINs, wait, kill and relaunch: the wait persists. Move the clock backwards: the wait does not shorten.
   - [ ] Tick the same habit on both devices offline, sync twice: both keep one row.
   - [ ] Upgrade the desktop with a previously paired phone: existing habits appear after one sync.

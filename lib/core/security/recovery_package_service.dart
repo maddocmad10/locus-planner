@@ -9,6 +9,7 @@ import 'package:path/path.dart' as p;
 import '../db/database_maintenance.dart';
 import '../services/attachments/attachment_crypto.dart';
 import '../services/attachments/attachment_key_store.dart';
+import '../services/crypto/key_derivation.dart';
 import '../utils/app_clock.dart';
 import 'atomic_file.dart';
 import 'cipher_profile.dart';
@@ -51,7 +52,7 @@ class RecoveryPackageCreateResult {
 /// A package is a ZIP file with a fixed layout:
 ///
 /// ```text
-/// manifest.json                 non-secret identity + checksums
+/// manifest.enc                  sealed identity, inventory and checksums
 /// recovery.json                 RecoveryBundle (DEK + attachment key)
 /// database/locus_planner.db     encrypted VACUUM INTO snapshot
 /// attachments/ab/<file-id>      sealed attachment blobs (optional)
@@ -59,8 +60,8 @@ class RecoveryPackageCreateResult {
 /// ```
 ///
 /// The database snapshot is produced with `VACUUM INTO`, so it is a consistent
-/// encrypted copy even while the planner is running. Nothing in the package is
-/// plaintext: the manifest contains hashes and identifiers only.
+/// encrypted copy even while the planner is running. Older packages use
+/// a plaintext manifest.json and are marked as legacy during verification.
 class RecoveryPackageService {
   const RecoveryPackageService();
 
@@ -140,18 +141,6 @@ class RecoveryPackageService {
               missing: 0,
             );
 
-      final bundle = await RecoveryEnvelopeService.seal(
-        dek: dek,
-        databaseId: metadata.databaseId,
-        keyId: metadata.activeKeyId,
-        keyGeneration: metadata.keyGeneration,
-        cipherProfileId: metadata.cipherProfileId,
-        passphrase: passphrase,
-        attachmentKey: attachmentPlan.key,
-        iterations: iterations,
-        createdAt: createdAt,
-      );
-
       final manifest = RecoveryPackageManifest(
         createdAt: createdAt ?? AppClock.now().toUtc(),
         databaseId: metadata.databaseId,
@@ -176,9 +165,25 @@ class RecoveryPackageService {
         skippedAttachmentCount: attachmentPlan.missing,
       );
 
-      final manifestFile = File(p.join(work.path, 'manifest.json'));
+      final sealed = _manifestCipher(
+        dek,
+      ).sealBytes(utf8.encode(manifest.encode()));
+      final bundle = await RecoveryEnvelopeService.seal(
+        dek: dek,
+        databaseId: metadata.databaseId,
+        keyId: metadata.activeKeyId,
+        keyGeneration: metadata.keyGeneration,
+        cipherProfileId: metadata.cipherProfileId,
+        passphrase: passphrase,
+        attachmentKey: attachmentPlan.key,
+        iterations: iterations,
+        createdAt: manifest.createdAt,
+        manifestDigest: Uint8List.fromList(crypto.sha256.convert(sealed).bytes),
+      );
+
+      final manifestFile = File(p.join(work.path, 'manifest.enc'));
       final envelopeFile = File(p.join(work.path, 'recovery.json'));
-      await manifestFile.writeAsString(manifest.encode(), flush: true);
+      await manifestFile.writeAsBytes(sealed, flush: true);
       await envelopeFile.writeAsString(bundle.encode(), flush: true);
 
       await target.parent.create(recursive: true);
@@ -187,7 +192,7 @@ class RecoveryPackageService {
       final pending = File(p.join(output.path, 'package'));
       encoder.create(pending.path);
       try {
-        await encoder.addFile(manifestFile, 'manifest.json', 9);
+        await encoder.addFile(manifestFile, 'manifest.enc', 9);
         await encoder.addFile(envelopeFile, 'recovery.json', 9);
         await encoder.addFile(
           snapshot,
@@ -287,7 +292,7 @@ class RecoveryPackageService {
         entries[name] = entry;
       }
 
-      final manifestEntry = entries['manifest.json'];
+      final manifestEntry = entries['manifest.enc'] ?? entries['manifest.json'];
       final envelopeEntry = entries['recovery.json'];
       final databaseEntry = entries[RecoveryPackageManifest.databaseEntry];
       if (manifestEntry == null ||
@@ -298,22 +303,62 @@ class RecoveryPackageService {
         );
       }
 
-      final RecoveryPackageManifest manifest;
-      final RecoveryBundle bundle;
+      final bundle = RecoveryBundle.decode(
+        utf8.decode(envelopeEntry.readBytes() ?? const <int>[]),
+      );
+      final OpenedRecoveryBundle opened;
       try {
-        manifest = RecoveryPackageManifest.decode(
-          utf8.decode(manifestEntry.readBytes() ?? const <int>[]),
+        opened = await RecoveryEnvelopeService.open(bundle, passphrase);
+      } on DatabaseSecurityException catch (error) {
+        throw RecoveryPackageException(
+          'The recovery passphrase is wrong, or the envelope is damaged '
+          '(${error.codeName}).',
         );
-        bundle = RecoveryBundle.decode(
-          utf8.decode(envelopeEntry.readBytes() ?? const <int>[]),
-        );
-      } on FormatException catch (error) {
-        throw RecoveryPackageException(error.message);
       }
+      final digest = opened.manifestDigest;
+      if (manifestEntry.name !=
+          (digest == null ? 'manifest.json' : 'manifest.enc')) {
+        throw const RecoveryPackageException(
+          'The recovery manifest format does not match the envelope.',
+        );
+      }
+      final bytes = manifestEntry.readBytes() ?? Uint8List(0);
+      if (digest != null &&
+          !KeyDerivation.constantTimeEquals(
+            Uint8List.fromList(crypto.sha256.convert(bytes).bytes),
+            digest,
+          )) {
+        throw const RecoveryPackageException(
+          'The recovery manifest failed authentication.',
+        );
+      }
+      final manifest = decodeManifest(
+        bytes,
+        opened.dek,
+        legacy: digest == null,
+      );
       _requireMatchingIdentity(manifest, bundle);
+      if (digest != null &&
+          !manifest.createdAt.isAtSameMomentAs(bundle.createdAt)) {
+        throw const RecoveryPackageException(
+          'The package date does not match the envelope.',
+        );
+      }
+      final expected = {
+        manifestEntry.name,
+        'recovery.json',
+        RecoveryPackageManifest.databaseEntry,
+        for (final file in manifest.attachments) file.archivePath,
+      };
+      if (entries.length != expected.length ||
+          !expected.containsAll(entries.keys)) {
+        throw const RecoveryPackageException(
+          'The package file inventory does not match the manifest.',
+        );
+      }
 
       await destination.create(recursive: true);
-      final manifestFile = File(p.join(destination.path, 'manifest.json'));
+      final manifestFile = File(p.join(destination.path, manifestEntry.name));
       final envelopeFile = File(p.join(destination.path, 'recovery.json'));
       await _extract(manifestEntry, manifestFile);
       await _extract(envelopeEntry, envelopeFile);
@@ -327,16 +372,6 @@ class RecoveryPackageService {
       if (await _fileSha256(databaseFile) != manifest.databaseSha256) {
         throw const RecoveryPackageException(
           'The database snapshot failed its checksum.',
-        );
-      }
-
-      final OpenedRecoveryBundle opened;
-      try {
-        opened = await RecoveryEnvelopeService.open(bundle, passphrase);
-      } on DatabaseSecurityException catch (error) {
-        throw RecoveryPackageException(
-          'The recovery passphrase is wrong, or the envelope is damaged '
-          '(${error.codeName}).',
         );
       }
 
@@ -398,6 +433,25 @@ class RecoveryPackageService {
     } finally {
       await input.close();
     }
+  }
+
+  // Domain separation keeps the inventory key independent of database and
+  // attachment encryption, and permits verification after a staged restart.
+  static AttachmentCrypto _manifestCipher(Uint8List dek) {
+    final key = crypto.Hmac(
+      crypto.sha256,
+      dek,
+    ).convert(utf8.encode('locus.recovery.manifest.v2'));
+    return AttachmentCrypto(Uint8List.fromList(key.bytes));
+  }
+
+  static RecoveryPackageManifest decodeManifest(
+    Uint8List bytes,
+    Uint8List dek, {
+    required bool legacy,
+  }) {
+    final plain = legacy ? bytes : _manifestCipher(dek).openBytes(bytes);
+    return RecoveryPackageManifest.decode(utf8.decode(plain), legacy: legacy);
   }
 
   int _snapshotDatabase(
@@ -581,7 +635,8 @@ class RecoveryPackageService {
     if (segments.any((part) => part.isEmpty || part == '.' || part == '..')) {
       return false;
     }
-    return name == 'manifest.json' ||
+    return name == 'manifest.enc' ||
+        name == 'manifest.json' ||
         name == 'recovery.json' ||
         name == RecoveryPackageManifest.databaseEntry ||
         _attachmentEntryPattern.hasMatch(name);

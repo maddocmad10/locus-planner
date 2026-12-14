@@ -220,7 +220,13 @@ class MainActivity : FlutterActivity() {
     private fun handlePrivacyCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
             "setSecure" -> {
-                val secure = call.argument<Boolean>("secure") ?: false
+                val secure = call.argument<Boolean>("secure") ?: true
+                // Clear cached titles immediately, even when a refresh fails.
+                val widget = getSharedPreferences("HomeWidgetPreferences", Context.MODE_PRIVATE)
+                val update = widget.edit().putBoolean("hide_titles", secure)
+                if (secure) update.remove("today_body")
+                update.apply()
+                TodayWidgetProvider.refreshAll(applicationContext)
                 if (secure) {
                     window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
                 } else {
@@ -400,7 +406,7 @@ class MainActivity : FlutterActivity() {
             .putLong("snapshot_generated_at_ms", generatedAt)
             .putLong("snapshot_generation", generation)
             .putString("today_title", title)
-            .putString("today_body", body)
+            .putString("today_body", if (prefs.getBoolean("hide_titles", true)) null else body)
             .putInt("today_event_count", eventCount)
             .putInt("today_task_count", taskCount)
             .putInt("today_habit_count", habitCount)

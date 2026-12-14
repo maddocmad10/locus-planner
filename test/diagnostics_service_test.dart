@@ -7,6 +7,7 @@ import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:locus_planner/core/db/app_database.dart';
 import 'package:locus_planner/core/services/diagnostics_service.dart';
+import 'package:locus_planner/core/services/error_log_service.dart';
 import 'package:locus_planner/core/services/reminder_diagnostics.dart';
 
 void main() {
@@ -97,7 +98,19 @@ void main() {
     );
     final json = await service().buildJson();
     expect(json, isNot(contains('alice')));
-    expect(json, contains('<home>'));
+    expect(json, isNot(contains('private.txt')));
+    final entry = ErrorLogService.safeEntry(
+      const FileSystemException('private.txt'),
+      StackTrace.current,
+    );
+    expect(entry, isNot(contains('private.txt')));
+    await File('${logDir.path}/locus_error.log.1').writeAsString('$entry\n');
+    final archive = ZipDecoder().decodeBytes(await service().buildZip());
+    for (final name in ['diagnostics.json', 'error-log.txt']) {
+      final text = utf8.decode(archive.findFile(name)!.readBytes()!);
+      expect(text, contains(entry));
+      expect(text, isNot(contains('private.txt')));
+    }
   });
 
   test('the ZIP contains the report and the scrubbed log', () async {

@@ -12,6 +12,7 @@ import '../db/app_database.dart';
 import '../security/database_bootstrap.dart';
 import '../security/database_security_options.dart';
 import '../utils/app_clock.dart';
+import 'error_log_service.dart';
 import 'reminder_diagnostics.dart';
 
 /// Produces a ZIP that a user can inspect before sending to support.
@@ -72,8 +73,9 @@ class DiagnosticsService {
   }
 
   Future<Uint8List> buildZip({int logLines = 500}) async {
-    final json = await buildJson(logLines: logLines);
-    final log = await _readLogTail(logLines);
+    final report = await collect(logLines: logLines);
+    final json = const JsonEncoder.withIndent('  ').convert(report);
+    final log = report['error_log_lines'] as String;
     final archive = Archive();
     _addText(archive, 'diagnostics.json', json);
     _addText(archive, 'error-log.txt', log);
@@ -247,27 +249,7 @@ class DiagnosticsService {
     final tail = lines.length <= maxLines
         ? lines
         : lines.sublist(lines.length - maxLines);
-    return _scrub(tail.join('\n'));
-  }
-
-  String _scrub(String text) {
-    var scrubbed = text;
-    // User profile directories on Windows and Unix.
-    scrubbed = scrubbed.replaceAll(
-      RegExp(r'[A-Za-z]:\\Users\\[^\\\r\n]+'),
-      '<home>',
-    );
-    scrubbed = scrubbed.replaceAll(
-      RegExp(r'/(?:home|Users)/[^/\s]+'),
-      '<home>',
-    );
-    // Android app-private paths carry the package name, not the user's name,
-    // but they still identify the install.
-    scrubbed = scrubbed.replaceAll(
-      RegExp(r'/data/user/0/[^/\s]+'),
-      '<app-data>',
-    );
-    return scrubbed;
+    return tail.where(ErrorLogService.safeLine.hasMatch).join('\n');
   }
 
   static String? _fingerprint(String? value) {

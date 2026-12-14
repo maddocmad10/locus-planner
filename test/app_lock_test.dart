@@ -98,16 +98,13 @@ void main() {
       expect(await service.verify('5678'), isA<PinAccepted>());
     });
 
-    test(
-      'a damaged verifier fails open instead of locking the owner out',
-      () async {
-        final store = MemoryAppLockStore('not json');
-        final service = _service(store);
+    test('a damaged verifier leaves the lock enabled', () async {
+      final store = MemoryAppLockStore('not json');
+      final service = _service(store);
 
-        expect(await service.isEnabled(), isFalse);
-        expect(await service.verify('1234'), isA<PinWrong>());
-      },
-    );
+      expect(await service.isEnabled(), isTrue);
+      expect(await service.verify('1234'), isA<PinWrong>());
+    });
   });
 
   group('AppLockController', () {
@@ -427,10 +424,10 @@ void main() {
       expect(calls, 2);
     });
 
-    test('a damaged record fails open and is reported', () async {
+    test('a damaged record fails closed and is reported', () async {
       final service = testAppLockService(MemoryAppLockStore('not json'));
       final settings = await service.settings();
-      expect(settings.enabled, isFalse);
+      expect(settings.enabled, isTrue);
       expect(settings.damaged, isTrue);
     });
   });
@@ -511,7 +508,7 @@ void main() {
       );
     });
 
-    test('an external activity does not lock the app', () async {
+    test('a short external activity respects the grace period', () async {
       await ready();
       await controller().enable('1234', autoLockSeconds: 60);
       await controller().runExternal(() async {
@@ -521,6 +518,23 @@ void main() {
       expect(
         container.read(appLockControllerProvider).requireValue.locked,
         isFalse,
+      );
+    });
+
+    test('backgrounding during a long external activity still locks', () async {
+      final original = AppClock.now;
+      AppClock.now = () => now;
+      addTearDown(() => AppClock.now = original);
+      await ready();
+      await controller().enable('1234', autoLockSeconds: 60);
+      await controller().runExternal(() async {
+        controller().noteLeftApp();
+        now = now.add(const Duration(minutes: 2));
+        controller().noteReturned();
+      });
+      expect(
+        container.read(appLockControllerProvider).requireValue.locked,
+        isTrue,
       );
     });
 
@@ -571,6 +585,20 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 20));
     }
+
+    testWidgets('a malformed PIN requires owner recovery and supports retry', (
+      tester,
+    ) async {
+      await service.enable('1234');
+      final original = store.value;
+      store.value = '';
+      await pumpGateWith(tester, const Scaffold(body: Text('Planner')));
+      expect(find.text('Reset PIN'), findsOneWidget);
+      store.value = original;
+      await tester.tap(find.text('Retry'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('app-lock-pin')), findsOneWidget);
+    });
 
     testWidgets('credential read failure keeps cover until retry and PIN', (
       tester,

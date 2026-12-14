@@ -63,7 +63,6 @@ class AppLockController extends AsyncNotifier<AppLockState> {
   PrivacyScreen get _privacy => ref.read(privacyScreenProvider);
 
   DateTime? _leftAt;
-  int _externalActivityDepth = 0;
 
   /// Exposed for the settings card so validation happens before a second
   /// confirmation dialog is opened.
@@ -122,10 +121,9 @@ class AppLockController extends AsyncNotifier<AppLockState> {
     state = AsyncData(current.copyWith(unlocked: false));
   }
 
-  /// Records that the app left. Calls made while an external activity is in
-  /// progress are ignored so a file picker or camera does not lock the app.
+  /// Track actual background time even when a picker is still open.
   void noteLeftApp() {
-    if (_externalActivityDepth == 0) _leftAt ??= AppClock.now();
+    _leftAt ??= AppClock.now();
   }
 
   /// Applies the grace period when the app returns.
@@ -143,16 +141,9 @@ class AppLockController extends AsyncNotifier<AppLockState> {
     }
   }
 
-  /// Runs an action that leaves the app (file picker, camera, permission
-  /// prompt) without treating its lifecycle pauses as leaving the app.
-  Future<T> runExternal<T>(Future<T> Function() action) async {
-    _externalActivityDepth++;
-    try {
-      return await action();
-    } finally {
-      _externalActivityDepth--;
-    }
-  }
+  /// Inactive-only system dialogs are ignored by AppLockGate. Hidden and
+  /// paused transitions always follow the user's selected timeout.
+  Future<T> runExternal<T>(Future<T> Function() action) => action();
 
   /// Enables the lock. The current session stays unlocked so the user sees the
   /// setting change immediately. Returns an error message for the UI.

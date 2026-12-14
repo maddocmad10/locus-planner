@@ -53,11 +53,8 @@ class RecoveryPackageAttachment {
   }
 }
 
-/// Non-secret manifest carried by a `.locusrecovery` package.
-///
-/// The manifest is not a security boundary: every field is re-derived and
-/// compared with the encrypted database identity and the recovery envelope
-/// before a restore is allowed.
+/// The inventory is encrypted and authenticated in new packages. Legacy
+/// manifests lack an authenticated commitment, even after file verification.
 class RecoveryPackageManifest {
   const RecoveryPackageManifest({
     required this.createdAt,
@@ -72,6 +69,7 @@ class RecoveryPackageManifest {
     required this.attachmentsIncluded,
     this.attachments = const [],
     this.skippedAttachmentCount = 0,
+    this.legacy = false,
   });
 
   static const format = 'locus.raw.recovery';
@@ -90,6 +88,11 @@ class RecoveryPackageManifest {
   final bool attachmentsIncluded;
   final List<RecoveryPackageAttachment> attachments;
   final int skippedAttachmentCount;
+  final bool legacy;
+
+  String get verificationWarning => legacy
+      ? 'Older package. Its creation date and attachment inventory cannot be authenticated. Only restore a trusted copy.\n\n'
+      : '';
 
   int get attachmentFileCount => attachments.length;
 
@@ -112,7 +115,7 @@ class RecoveryPackageManifest {
 
   String encode() => const JsonEncoder.withIndent('  ').convert(toJson());
 
-  static RecoveryPackageManifest decode(String source) {
+  static RecoveryPackageManifest decode(String source, {bool legacy = false}) {
     Object? decoded;
     try {
       decoded = jsonDecode(source);
@@ -192,6 +195,7 @@ class RecoveryPackageManifest {
     }
     final skipped = decoded['skippedAttachmentCount'];
     return RecoveryPackageManifest(
+      legacy: legacy,
       createdAt: createdAt,
       databaseId: databaseId,
       keyId: keyId,

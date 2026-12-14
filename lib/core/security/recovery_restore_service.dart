@@ -2,7 +2,11 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart' show Digest;
 import 'package:path/path.dart' as p;
+import 'package:uuid/uuid.dart';
+
+import '../db/app_database.dart';
 
 import '../services/attachments/attachment_crypto.dart';
 import '../services/attachments/attachment_key_store.dart';
@@ -39,6 +43,7 @@ class RecoveryRestoreService {
     required String passphrase,
     required DatabaseKeyStore keyStore,
     required AttachmentKeyStore attachmentKeyStore,
+    bool allowLegacy = false,
   }) async {
     final lock = DatabaseLifecycleLock(paths.lifecycleLockFile);
     return lock.withLock(DatabaseLockMode.exclusive, () async {
@@ -75,6 +80,11 @@ class RecoveryRestoreService {
           passphrase: passphrase,
           destination: staging,
         );
+        if (manifest.legacy && !allowLegacy && existing == null) {
+          throw const RecoveryPackageException(
+            'Confirm the older recovery package before staging it.',
+          );
+        }
         final storedEnvelope = File(p.join(staging.path, 'recovery.json'));
         final bundle = RecoveryBundle.decode(
           await storedEnvelope.readAsString(),
@@ -115,6 +125,9 @@ class RecoveryRestoreService {
         }
         final journal = RestoreJournal(
           packageSha256: packageHash,
+          manifestSha256: opened.manifestDigest == null
+              ? null
+              : Digest(opened.manifestDigest!).toString(),
           stagedDirectory: staging.path,
           quarantineDirectory: p.join(
             paths.quarantineDirectory.path,
@@ -306,9 +319,24 @@ class RecoveryRestoreService {
             'The staged attachment key is missing. Stage the package again.',
           );
         }
-        final manifest = RecoveryPackageManifest.decode(
-          await File(p.join(staging.path, 'manifest.json')).readAsString(),
+        final sealed = File(p.join(staging.path, 'manifest.enc'));
+        final digest = journal.manifestSha256;
+        if (digest != null) await AtomicFile.verifyFile(sealed, digest);
+        final legacy = digest == null && !await sealed.exists();
+        final inventoryFile = legacy
+            ? File(p.join(staging.path, 'manifest.json'))
+            : sealed;
+        final manifest = RecoveryPackageService.decodeManifest(
+          await inventoryFile.readAsBytes(),
+          key.bytes,
+          legacy: legacy,
         );
+        if (manifest.databaseSha256 != journal.databaseSha256) {
+          throw const DatabaseSecurityException(
+            DatabaseSecurityErrorCode.recoveryRequired,
+            'The attachment inventory belongs to another snapshot.',
+          );
+        }
         entries = manifest.attachments;
         if (entries.isEmpty || entries.length != journal.attachmentCount) {
           throw const DatabaseSecurityException(
@@ -396,6 +424,9 @@ class RecoveryRestoreService {
         journal = installed;
       }
 
+      // Also runs on an installed journal resumed after an interrupted upgrade.
+      _resetSync(paths.databaseFile, profile, key.bytes, journal);
+
       // File installation is durable. Key promotion can now be replayed
       // without writing over the quarantined originals or losing staged keys.
       final existing = await keyStore.read(journal.keyId);
@@ -446,6 +477,65 @@ class RecoveryRestoreService {
     }
     await cleanUp(journal);
     return true;
+  }
+
+  /// Keep the recovered data identity, but never resurrect a peer grant or
+  /// resume another device's pending sync session. This runs before startup.
+  void _resetSync(
+    File file,
+    CipherProfile profile,
+    Uint8List dek,
+    RestoreJournal journal,
+  ) {
+    final db = SqliteRuntime.open(file.path);
+    try {
+      SqliteCipherRuntime.applyKey(db, profile, dek);
+      db.execute('BEGIN IMMEDIATE');
+      final identity = DatabaseIdentityStore.read(db);
+      if (identity?.databaseId != journal.databaseId ||
+          identity?.keyId != journal.keyId) {
+        throw const DatabaseSecurityException(
+          DatabaseSecurityErrorCode.identityMismatch,
+          'The installed database does not match the restore journal.',
+        );
+      }
+      final tables = db
+          .select("SELECT name FROM sqlite_master WHERE type='table'")
+          .map((row) => row['name'])
+          .toSet();
+      for (final table in const [
+        'snapshot_item',
+        'snapshot_session',
+        'snapshot_recovery_map',
+        'sync_peer_progress',
+        'sync_peer_exchange',
+        'sync_change_receipts',
+        'sync_outbox',
+      ]) {
+        if (tables.contains(table)) db.execute('DELETE FROM $table');
+      }
+      db.execute('DELETE FROM app_settings WHERE key IN (?, ?, ?)', [
+        AppDatabase.syncTlsPrivateKeySettingKey,
+        AppDatabase.syncTlsCertificateSettingKey,
+        AppDatabase.syncOutboxPrunedThroughSettingKey,
+      ]);
+      final settings = {
+        AppDatabase.syncServerPairedClientsSettingKey: '[]',
+        AppDatabase.syncServerEnabledSettingKey: '0',
+        AppDatabase.syncRebaseRequiredSettingKey: '1',
+        AppDatabase.syncEpochSettingKey: const Uuid().v4(),
+        AppDatabase.syncDeviceIdSettingKey: const Uuid().v4(),
+      };
+      for (final setting in settings.entries) {
+        db.execute(
+          'INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)',
+          [setting.key, setting.value],
+        );
+      }
+      db.execute('COMMIT');
+    } finally {
+      db.dispose();
+    }
   }
 
   DatabaseIdentity _readVerifiedIdentity(

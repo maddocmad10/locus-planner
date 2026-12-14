@@ -220,6 +220,9 @@ class MobileSyncClient {
   final DesktopLocator _locator;
 
   Future<MobileSyncStatus> status() async {
+    if (await _db.getSetting(AppDatabase.syncRebaseRequiredSettingKey) == '1') {
+      return const MobileSyncStatus(paired: false, needsRepair: true);
+    }
     final prefs = await SharedPreferences.getInstance();
     final token = await _tokenStore.read();
     final host = prefs.getString(_hostKey);
@@ -271,6 +274,9 @@ class MobileSyncClient {
       throw const FormatException(
         'The desktop fingerprint is not valid. Scan the QR code again.',
       );
+    }
+    if (await _db.getSetting(AppDatabase.syncRebaseRequiredSettingKey) == '1') {
+      await unpair();
     }
     final deviceId = await _db.ensureDeviceIdentity();
     final result = await _request(
@@ -365,6 +371,9 @@ class MobileSyncClient {
     await prefs.remove(_epochKey);
     await prefs.remove(_peerIdKey);
     await prefs.remove(_lastSyncKey);
+    await prefs.remove(_priorEpochKey);
+    await prefs.remove(_tokenExpiryKey);
+    await prefs.remove(_bootstrapReasonKey);
   }
 
   /// Clears this phone's outbox while it has no desktop to send changes to.
@@ -377,6 +386,12 @@ class MobileSyncClient {
   /// left alone until it pairs again (pairing resets its cursors and takes a
   /// snapshot).
   Future<void> pruneOutboxIfUnpaired() async {
+    // Called before mounting Android's UI. Remove the old installation's
+    // credentials before any automatic refresh can use them.
+    if (await _db.getSetting(AppDatabase.syncRebaseRequiredSettingKey) == '1') {
+      await unpair();
+      return;
+    }
     final current = await status();
     if (current.paired || current.needsRepair) return;
     await SyncOutboxPruner(_db).clearAll();
@@ -1997,6 +2012,9 @@ class MobileSyncClient {
     required String kind,
   }) async {
     final prefs = await SharedPreferences.getInstance();
+    if (await _db.getSetting(AppDatabase.syncRebaseRequiredSettingKey) == '1') {
+      return false;
+    }
     final hostText = prefs.getString(_hostKey);
     if (hostText == null || prefs.getString(_pinKey) == null) return false;
     final store = await _storeOrNull();

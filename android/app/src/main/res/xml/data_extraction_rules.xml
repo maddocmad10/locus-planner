@@ -11,6 +11,10 @@
         <exclude domain="sharedpref" path="HomeWidgetPreferences.xml" />
         <exclude domain="root" path="app_flutter/" />
         <exclude domain="file" path="recovery/" />
+        <exclude domain="file" path="locus_error.log" />
+        <exclude domain="file" path="locus_error.log.1" />
+        <exclude domain="file" path="locus_error.log.2" />
+        <exclude domain="file" path="locus_error.log.3" />
         <exclude domain="file" path="start-fresh.json" />
 
         <!-- Database bytes without the device-local key are unusable and would
@@ -40,6 +44,10 @@
         <exclude domain="sharedpref" path="HomeWidgetPreferences.xml" />
         <exclude domain="root" path="app_flutter/" />
         <exclude domain="file" path="recovery/" />
+        <exclude domain="file" path="locus_error.log" />
+        <exclude domain="file" path="locus_error.log.1" />
+        <exclude domain="file" path="locus_error.log.2" />
+        <exclude domain="file" path="locus_error.log.3" />
         <exclude domain="file" path="start-fresh.json" />
 
         <!-- Same rule for direct device-to-device transfer: the DEK does not

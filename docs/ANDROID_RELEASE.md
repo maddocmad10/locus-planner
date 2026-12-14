@@ -39,7 +39,9 @@ flutter build apk --release
 
 ## CI
 
-The `build-android` job in `.github/workflows/ci.yml` builds a release APK after the tests pass and uploads it as the `locus-android-apk` artifact. With no signing secrets it sets `ORG_GRADLE_PROJECT_locus.allowDebugSigned=true` so the job can still verify that the project builds; the job summary says the APK is debug-signed. To have CI sign it with your release key, add these repository secrets:
+Routine CI builds debug-signed APK and AAB smoke artifacts. Tagged releases
+build an unsigned AAB, then sign and verify it in a separate JDK step. Only
+that step receives the following repository secrets.
 
 - `LOCUS_KEYSTORE_BASE64`: the keystore, encoded with `base64 -w0 locus-upload.jks`
 - `LOCUS_KEYSTORE_PASSWORD`
@@ -66,8 +68,10 @@ flutter build appbundle --release \
   --obfuscate --split-debug-info=build/symbols/android
 ```
 
-The APK is still built by CI as a build/smoke artifact. Release symbols are
-uploaded separately and must never be attached to public artifacts. The release
+Set the repository variable `LOCUS_SYMBOLS_PUBLIC_KEY` to an ASCII-armored
+OpenPGP encryption public key. Keep the matching private key offline.
+Tagged Windows and Android jobs upload encrypted symbol archives only. If
+the variable is absent, both jobs warn and skip symbol uploads. The release
 gate verifies `libsqliteX.so` in both the APK and AAB for every shipped ABI.
 New installs create an encrypted database; existing plaintext databases stay
 plaintext in 1.5.0.

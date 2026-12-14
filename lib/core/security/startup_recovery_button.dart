@@ -169,7 +169,33 @@ class StartupRawRecoveryButton extends StatelessWidget {
     }
     try {
       final paths = await DatabasePathsResolver.resolve();
+      final manifest = await const RecoveryPackageService().verify(
+        archive: File(path),
+        passphrase: passphrase,
+      );
+      if (!context.mounted) return;
+      if (manifest.legacy) {
+        final confirmed = await showDialog<bool>(
+          context: context,
+          builder: (dialog) => AlertDialog(
+            title: const Text('Restore older package?'),
+            content: Text(manifest.verificationWarning.trim()),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialog, false),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(dialog, true),
+                child: const Text('Restore'),
+              ),
+            ],
+          ),
+        );
+        if (confirmed != true || !context.mounted) return;
+      }
       await const RecoveryRestoreService().stage(
+        allowLegacy: manifest.legacy,
         paths: paths,
         package: File(path),
         passphrase: passphrase,
@@ -185,7 +211,7 @@ class StartupRawRecoveryButton extends StatelessWidget {
           content: const Text(
             'The package was verified and staged. Close Locus and start it '
             'again to apply the recovered database. The previous files remain '
-            'in quarantine.',
+            'in quarantine. Pair your devices again after restarting.',
           ),
           actions: [
             FilledButton(

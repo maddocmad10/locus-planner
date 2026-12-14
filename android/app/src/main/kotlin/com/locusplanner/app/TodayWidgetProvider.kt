@@ -53,7 +53,9 @@ class TodayWidgetProvider : HomeWidgetProvider() {
             appWidgetIds: IntArray,
             widgetData: SharedPreferences,
         ) {
-            val bodyText = widgetData.getString(
+            val bodyText = if (widgetData.getBoolean("hide_titles", true)) {
+                "Open Locus to see your schedule."
+            } else widgetData.getString(
                 "today_body",
                 "Open Locus to plan your day.",
             ) ?: "Open Locus to plan your day."

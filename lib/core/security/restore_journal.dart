@@ -30,6 +30,7 @@ enum RestoreStage {
 class RestoreJournal {
   const RestoreJournal({
     required this.packageSha256,
+    this.manifestSha256,
     required this.stagedDirectory,
     required this.quarantineDirectory,
     required this.databaseId,
@@ -57,6 +58,8 @@ class RestoreJournal {
   static const formatVersion = 1;
 
   final String packageSha256;
+  // Absent for pre-upgrade journals, legacy packages and logical restores.
+  final String? manifestSha256;
   final String stagedDirectory;
   final String quarantineDirectory;
   final String databaseId;
@@ -98,6 +101,7 @@ class RestoreJournal {
     DateTime? updatedAt,
   }) => RestoreJournal(
     packageSha256: packageSha256,
+    manifestSha256: manifestSha256,
     stagedDirectory: stagedDirectory ?? this.stagedDirectory,
     quarantineDirectory: quarantineDirectory,
     databaseId: databaseId,
@@ -125,6 +129,7 @@ class RestoreJournal {
     'format': format,
     'formatVersion': formatVersion,
     'packageSha256': packageSha256,
+    if (manifestSha256 != null) 'manifestSha256': manifestSha256,
     'stagedDirectory': stagedDirectory,
     'quarantineDirectory': quarantineDirectory,
     'databaseId': databaseId,
@@ -178,6 +183,9 @@ class RestoreJournal {
     }
     return RestoreJournal(
       packageSha256: _string(decoded, 'packageSha256'),
+      manifestSha256: decoded.containsKey('manifestSha256')
+          ? _string(decoded, 'manifestSha256')
+          : null,
       stagedDirectory: _string(decoded, 'stagedDirectory'),
       quarantineDirectory: _string(decoded, 'quarantineDirectory'),
       databaseId: _string(decoded, 'databaseId'),

@@ -3,13 +3,18 @@
 # call this script so signing, encryption, obfuscation and symbols cannot drift.
 set -euo pipefail
 
-# Gradle resolves android/key.properties and LOCUS_KEYSTORE_FILE (including
-# the file materialized by CI). Always require production signing here.
-export ORG_GRADLE_PROJECT_locus_requireReleaseSigning=true
-if [[ ! -f android/key.properties ]] &&
-   [[ -z "${LOCUS_KEYSTORE_FILE:-}" || -z "${LOCUS_KEYSTORE_PASSWORD:-}" || -z "${LOCUS_KEY_ALIAS:-}" || -z "${LOCUS_KEY_PASSWORD:-}" ]]; then
-  echo "Configure android/key.properties or all four file-based signing variables for a public release." >&2
-  exit 1
+# Local builds require Gradle signing. On GitHub, the unsigned intermediate
+# goes directly to the signing step, keeping credentials out of Flutter.
+if [[ "${1:-}" == "--unsigned-for-ci" && "${GITHUB_ACTIONS:-}" == true ]]; then
+  export LOCUS_CI_UNSIGNED_BUNDLE=true
+else
+  unset LOCUS_CI_UNSIGNED_BUNDLE
+  export LOCUS_REQUIRE_RELEASE_SIGNING=true
+  if [[ ! -f android/key.properties ]] &&
+     [[ -z "${LOCUS_KEYSTORE_FILE:-}" || -z "${LOCUS_KEYSTORE_PASSWORD:-}" || -z "${LOCUS_KEY_ALIAS:-}" || -z "${LOCUS_KEY_PASSWORD:-}" ]]; then
+    echo "Configure android/key.properties or all four file-based signing variables for a public release." >&2
+    exit 1
+  fi
 fi
 
 SUPPORT_EMAIL="${LOCUS_SUPPORT_EMAIL:-}"
@@ -28,7 +33,7 @@ dart run build_runner build --delete-conflicting-outputs
 flutter analyze --fatal-infos
 flutter test
 
-flutter build appbundle --release \
+flutter build appbundle --release --no-pub \
   --dart-define=LOCUS_DB_ENCRYPTION=true \
   --dart-define=LOCUS_SUPPORT_EMAIL="$SUPPORT_EMAIL" \
   --dart-define=LOCUS_PRIVACY_URL="$PRIVACY_URL" \
@@ -40,4 +45,8 @@ dart tool/verify_release_bundle.dart \
   --support-email="$SUPPORT_EMAIL" \
   --privacy-url="$PRIVACY_URL"
 
-echo "Android AAB: build/app/outputs/bundle/release/app-release.aab"
+if [[ "${LOCUS_CI_UNSIGNED_BUNDLE:-}" == true ]]; then
+  echo "Unsigned CI bundle ready for signing."
+else
+  echo "Android AAB: build/app/outputs/bundle/release/app-release.aab"
+fi

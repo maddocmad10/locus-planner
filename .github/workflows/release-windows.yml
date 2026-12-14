@@ -5,7 +5,7 @@ on:
     tags: [ 'v*.*.*' ]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   windows-recovery:
@@ -14,8 +14,8 @@ jobs:
   validate:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: subosito/flutter-action@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
           flutter-version: '3.47.6'
           channel: stable
@@ -33,29 +33,25 @@ jobs:
       - run: flutter test --coverage
 
   release:
+    permissions:
+      contents: write
     runs-on: windows-latest
     needs: [validate, windows-recovery]
     env:
-      WINDOWS_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
-      WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
-      WINDOWS_CERTIFICATE_SUBJECT: ${{ secrets.WINDOWS_CERTIFICATE_SUBJECT }}
       LOCUS_SUPPORT_EMAIL: ${{ secrets.LOCUS_SUPPORT_EMAIL }}
       LOCUS_PRIVACY_URL: ${{ secrets.LOCUS_PRIVACY_URL }}
     steps:
-      - uses: actions/checkout@v4
-      - name: Require Windows signing identity
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Validate release contact details
         shell: pwsh
         run: |
-          if (-not $env:WINDOWS_CERTIFICATE_BASE64 -or -not $env:WINDOWS_CERTIFICATE_PASSWORD -or -not $env:WINDOWS_CERTIFICATE_SUBJECT) {
-            throw 'A public Windows release requires WINDOWS_CERTIFICATE_BASE64, WINDOWS_CERTIFICATE_PASSWORD and WINDOWS_CERTIFICATE_SUBJECT.'
-          }
           if (-not $env:LOCUS_SUPPORT_EMAIL -or $env:LOCUS_SUPPORT_EMAIL -match 'example\.invalid') {
             throw 'LOCUS_SUPPORT_EMAIL must be a real, monitored support address.'
           }
           if (-not $env:LOCUS_PRIVACY_URL -or $env:LOCUS_PRIVACY_URL -notmatch '^https://' -or $env:LOCUS_PRIVACY_URL -match 'example\.invalid') {
             throw 'LOCUS_PRIVACY_URL must be a published HTTPS policy URL.'
           }
-      - uses: subosito/flutter-action@v2
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
           flutter-version: '3.47.6'
           channel: stable
@@ -65,7 +61,7 @@ jobs:
         run: |
           $raw = (Select-String -Path pubspec.yaml -Pattern '^version:\s*(\S+)' ).Matches.Groups[1].Value
           $appVersion = $raw.Split('+')[0]
-          if ("v$appVersion" -ne "${{ github.ref_name }}") { throw "Tag ${{ github.ref_name }} does not match pubspec version $appVersion" }
+          if ("v$appVersion" -ne "$env:GITHUB_REF_NAME") { throw "Tag $env:GITHUB_REF_NAME does not match pubspec version $appVersion" }
           "LOCUS_VERSION=$appVersion" | Out-File -FilePath $env:GITHUB_ENV -Append
           $lines = Get-Content CHANGELOG.md
           $heading = "## [$appVersion]"
@@ -87,15 +83,15 @@ jobs:
       - run: >-
           flutter build windows --release
           --dart-define=LOCUS_DB_ENCRYPTION=true
-          --dart-define=LOCUS_SUPPORT_EMAIL=${{ secrets.LOCUS_SUPPORT_EMAIL }}
-          --dart-define=LOCUS_PRIVACY_URL=${{ secrets.LOCUS_PRIVACY_URL }}
+          --dart-define=LOCUS_SUPPORT_EMAIL=$env:LOCUS_SUPPORT_EMAIL
+          --dart-define=LOCUS_PRIVACY_URL=$env:LOCUS_PRIVACY_URL
           --obfuscate --split-debug-info=build/symbols/windows
       - name: Verify the Windows SQLite3MultipleCiphers bundle
         run: >-
           dart tool/verify_release_bundle.dart --platform=windows
           --path=build/windows/x64/runner/Release
-          --support-email="${{ secrets.LOCUS_SUPPORT_EMAIL }}"
-          --privacy-url="${{ secrets.LOCUS_PRIVACY_URL }}"
+          --support-email="$env:LOCUS_SUPPORT_EMAIL"
+          --privacy-url="$env:LOCUS_PRIVACY_URL"
       - name: Smoke test release executable
         shell: pwsh
         run: |
@@ -124,29 +120,45 @@ jobs:
           $db = Get-ChildItem $temp -Recurse -Filter locus_planner.db -ErrorAction SilentlyContinue | Select-Object -First 1
           if (-not $db) { throw 'Smoke test did not create locus_planner.db' }
           dart tool/verify_release_bundle.dart "--database=$($db.FullName)"
-      - uses: actions/upload-artifact@v4
+      - name: Encrypt private debug symbols
+        shell: bash
+        env:
+          LOCUS_SYMBOLS_PUBLIC_KEY: ${{ vars.LOCUS_SYMBOLS_PUBLIC_KEY }}
+        run: bash tool/seal_release_symbols.sh windows
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: vars.LOCUS_SYMBOLS_PUBLIC_KEY != ''
         with:
-          name: locus-windows-symbols
-          path: build/symbols/windows
+          name: locus-windows-symbols-encrypted
+          path: build/windows-symbols.tar.gz.gpg
           if-no-files-found: error
       - name: Sign application executable
+        env:
+          WINDOWS_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          WINDOWS_CERTIFICATE_SUBJECT: ${{ secrets.WINDOWS_CERTIFICATE_SUBJECT }}
         shell: pwsh
         run: |
-          $cert = Join-Path $env:RUNNER_TEMP 'locus-signing.pfx'
-          [IO.File]::WriteAllBytes($cert, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE_BASE64))
-          $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Filter signtool.exe -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match '\\x64\\signtool.exe$' } | Sort-Object FullName -Descending | Select-Object -First 1
-          if (-not $signtool) { throw 'Could not locate Windows SDK x64 signtool.exe' }
-          & $signtool.FullName sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f $cert /p $env:WINDOWS_CERTIFICATE_PASSWORD 'build/windows/x64/runner/Release/locus_planner.exe'
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $signtool.FullName verify /pa /v 'build/windows/x64/runner/Release/locus_planner.exe'
-          if ($LASTEXITCODE -ne 0) { throw 'Executable signature verification failed' }
-          $sig = Get-AuthenticodeSignature 'build/windows/x64/runner/Release/locus_planner.exe'
-          if ($sig.Status -ne 'Valid') { throw "Executable signature status is $($sig.Status)" }
-          if ($sig.SignerCertificate.Subject -notlike "*$env:WINDOWS_CERTIFICATE_SUBJECT*") {
-            throw "Unexpected publisher: $($sig.SignerCertificate.Subject)"
+          if (-not $env:WINDOWS_CERTIFICATE_BASE64 -or -not $env:WINDOWS_CERTIFICATE_PASSWORD -or -not $env:WINDOWS_CERTIFICATE_SUBJECT) {
+            throw 'A public Windows release requires WINDOWS_CERTIFICATE_BASE64, WINDOWS_CERTIFICATE_PASSWORD and WINDOWS_CERTIFICATE_SUBJECT.'
           }
-          "LOCUS_WINDOWS_SIGNED=true" | Out-File -FilePath $env:GITHUB_ENV -Append
-          Remove-Item $cert -Force
+          $cert = Join-Path $env:RUNNER_TEMP 'locus-signing.pfx'
+          try {
+            [IO.File]::WriteAllBytes($cert, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE_BASE64))
+            $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Filter signtool.exe -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match '\\x64\\signtool.exe$' } | Sort-Object FullName -Descending | Select-Object -First 1
+            if (-not $signtool) { throw 'Could not locate Windows SDK x64 signtool.exe' }
+            & $signtool.FullName sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f $cert /p $env:WINDOWS_CERTIFICATE_PASSWORD 'build/windows/x64/runner/Release/locus_planner.exe'
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $signtool.FullName verify /pa /v 'build/windows/x64/runner/Release/locus_planner.exe'
+            if ($LASTEXITCODE -ne 0) { throw 'Executable signature verification failed' }
+            $sig = Get-AuthenticodeSignature 'build/windows/x64/runner/Release/locus_planner.exe'
+            if ($sig.Status -ne 'Valid') { throw "Executable signature status is $($sig.Status)" }
+            if ($sig.SignerCertificate.Subject -notlike "*$env:WINDOWS_CERTIFICATE_SUBJECT*") {
+              throw "Unexpected publisher: $($sig.SignerCertificate.Subject)"
+            }
+            "LOCUS_WINDOWS_SIGNED=true" | Out-File -FilePath $env:GITHUB_ENV -Append
+          } finally {
+            if (Test-Path -LiteralPath $cert) { Remove-Item -LiteralPath $cert -Force }
+          }
       - name: Stage release files
         shell: pwsh
         run: |
@@ -160,24 +172,31 @@ jobs:
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "installer\LocusPlanner.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Sign installer
+        env:
+          WINDOWS_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          WINDOWS_CERTIFICATE_SUBJECT: ${{ secrets.WINDOWS_CERTIFICATE_SUBJECT }}
         shell: pwsh
         run: |
           $cert = Join-Path $env:RUNNER_TEMP 'locus-signing.pfx'
-          [IO.File]::WriteAllBytes($cert, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE_BASE64))
-          $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Filter signtool.exe -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match '\\x64\\signtool.exe$' } | Sort-Object FullName -Descending | Select-Object -First 1
-          if (-not $signtool) { throw 'Could not locate Windows SDK x64 signtool.exe' }
-          Get-ChildItem dist -Filter '*.exe' | ForEach-Object {
-            & $signtool.FullName sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f $cert /p $env:WINDOWS_CERTIFICATE_PASSWORD $_.FullName
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            & $signtool.FullName verify /pa /v $_.FullName
-            if ($LASTEXITCODE -ne 0) { throw "Signature verification failed: $($_.Name)" }
-            $sig = Get-AuthenticodeSignature $_.FullName
-            if ($sig.Status -ne 'Valid') { throw "$($_.Name) signature status is $($sig.Status)" }
-            if ($sig.SignerCertificate.Subject -notlike "*$env:WINDOWS_CERTIFICATE_SUBJECT*") {
-              throw "Unexpected publisher for $($_.Name): $($sig.SignerCertificate.Subject)"
+          try {
+            [IO.File]::WriteAllBytes($cert, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE_BASE64))
+            $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Filter signtool.exe -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match '\\x64\\signtool.exe$' } | Sort-Object FullName -Descending | Select-Object -First 1
+            if (-not $signtool) { throw 'Could not locate Windows SDK x64 signtool.exe' }
+            Get-ChildItem dist -Filter '*.exe' | ForEach-Object {
+              & $signtool.FullName sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f $cert /p $env:WINDOWS_CERTIFICATE_PASSWORD $_.FullName
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              & $signtool.FullName verify /pa /v $_.FullName
+              if ($LASTEXITCODE -ne 0) { throw "Signature verification failed: $($_.Name)" }
+              $sig = Get-AuthenticodeSignature $_.FullName
+              if ($sig.Status -ne 'Valid') { throw "$($_.Name) signature status is $($sig.Status)" }
+              if ($sig.SignerCertificate.Subject -notlike "*$env:WINDOWS_CERTIFICATE_SUBJECT*") {
+                throw "Unexpected publisher for $($_.Name): $($sig.SignerCertificate.Subject)"
+              }
             }
+          } finally {
+            if (Test-Path -LiteralPath $cert) { Remove-Item -LiteralPath $cert -Force }
           }
-          Remove-Item $cert -Force
       - name: Report Windows signing mode
         shell: pwsh
         run: |
@@ -215,7 +234,7 @@ jobs:
           $uninstall = Start-Process -FilePath $uninstaller -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -Wait -PassThru
           if ($uninstall.ExitCode -ne 0) { throw "Uninstaller failed with exit code $($uninstall.ExitCode)" }
           if (Test-Path $installedExe) { throw 'Installed files remain after uninstall' }
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           generate_release_notes: false
           body_path: release-notes.md

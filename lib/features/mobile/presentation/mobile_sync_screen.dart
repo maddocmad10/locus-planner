@@ -71,33 +71,33 @@ class _SyncScreenState extends ConsumerState<_SyncScreen> {
   /// the one-time code and the certificate fingerprint, so nothing is typed
   /// and nothing can be swapped.
   Future<bool> _pairFromQr() async {
-    return ref.read(appLockControllerProvider.notifier).runExternal(() async {
-      final result = await Navigator.of(context).push<PairScanResult>(
-        MaterialPageRoute(builder: (_) => const PairScannerPage()),
-      );
-      if (result is PairScanManualEntry) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text(
-                'Enter the desktop address and pairing code below.',
-              ),
-            ),
-          );
-        }
-        return false;
+    final result = await Navigator.of(context).push<PairScanResult>(
+      MaterialPageRoute(builder: (_) => const PairScannerPage()),
+    );
+    if (result is PairScanManualEntry) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Enter the desktop address and pairing code below.'),
+          ),
+        );
       }
-      if (result is! PairScanSuccess) return false;
-      final payload = result.payload;
-      await ref
-          .read(mobileSyncClientProvider)
-          .pair(
-            host: '${payload.host}:${payload.port}',
-            code: payload.code,
-            fingerprint: payload.fingerprint,
-          );
-      return true;
-    });
+      return false;
+    }
+    if (!mounted ||
+        result is! PairScanSuccess ||
+        ref.read(appLockControllerProvider).valueOrNull?.locked != false) {
+      return false;
+    }
+    final payload = result.payload;
+    await ref
+        .read(mobileSyncClientProvider)
+        .pair(
+          host: '${payload.host}:${payload.port}',
+          code: payload.code,
+          fingerprint: payload.fingerprint,
+        );
+    return true;
   }
 
   /// Manual pairing: read the certificate fingerprint from the desktop, have
@@ -320,8 +320,7 @@ class _SyncScreenState extends ConsumerState<_SyncScreen> {
                   Padding(
                     padding: const EdgeInsets.only(bottom: 12),
                     child: Text(
-                      'Sync now uses a verified, encrypted connection. Pair '
-                      'this phone with the desktop again.',
+                      'Pair this phone with the desktop again to resume sync.',
                       style: TextStyle(
                         color: Theme.of(context).colorScheme.error,
                       ),

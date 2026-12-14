@@ -20,8 +20,12 @@ what stays in plain form.
 - Key derivation runs on a worker isolate; the UI thread is not blocked.
 - If reading the credential store fails, Locus covers the planner and offers
   Retry. Once the store is available, the configured PIN is required.
-- If the store returns a malformed verifier, Locus logs the damage, disables
-  the unusable lock, and asks the owner to set a new PIN in Settings.
+- A malformed verifier keeps the planner covered. Retry after restoring the
+  credential store. With a current managed recovery key, its passphrase can
+  authorize a new PIN. The replacement PIN must be entered before access.
+- The background timeout also applies while a picker or QR scanner is open.
+- Android hides widget event titles while the lock is enabled, including
+  previously cached previews.
 - On Android, `FLAG_SECURE` is set while the lock is enabled, so the recent-apps
   thumbnail and screenshots do not show planner content. The lock overlay is
   installed above the Navigator, so dialogs and pushed routes are covered too.
@@ -116,6 +120,14 @@ it and ask for a restart. The recovery passphrase is never stored. Losing both
 the operating-system key store and the recovery file makes an encrypted
 database unrecoverable.
 
+## Recovery and sync
+
+New recovery packages authenticate the sealed attachment inventory and keep
+plaintext content hashes encrypted. Older packages require explicit consent.
+Restoring a database clears prior sync grants and pending transfers. Pair
+again to resume sync. The desktop requires verified OS storage for its TLS
+private key before it starts hosting.
+
 ## What is stored in plain form
 
 An existing plaintext database from an earlier version, or a build without the
@@ -147,7 +159,8 @@ network connection and contains:
 - encryption on/off and the cipher-profile id;
 - row counts, sync state and attachment counts;
 - reminder settings and a content-free 200-entry delivery buffer;
-- the last 500 error-log lines with user profile paths replaced.
+- up to 500 structured error records containing UTC timestamps, broad error
+  categories and stack depths. Legacy free-form messages are excluded.
 
 It never reads titles, notes, diary text, tags, attachment display names or
 file names from the database. The user sees a summary and can inspect

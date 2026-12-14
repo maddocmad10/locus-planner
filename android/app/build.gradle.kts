@@ -6,10 +6,8 @@ plugins {
     id("dev.flutter.flutter-gradle-plugin")
 }
 
-// Release signing comes from android/key.properties (never committed) or, in
-// CI, from LOCUS_* environment variables. Without either, release builds are
-// signed with the debug key so `flutter build apk --release` still works for
-// local testing; an APK built that way must not be distributed.
+// Local signing uses android/key.properties or LOCUS_* variables. Tagged CI
+// builds a separate unsigned bundle for a dedicated JDK signing step.
 val keystoreProperties = Properties().apply {
     val file = rootProject.file("key.properties")
     if (file.exists()) file.inputStream().use { load(it) }
@@ -40,8 +38,13 @@ val isReleaseTask = gradle.startParameter.taskNames.any {
 val allowDebugSigned =
     (project.findProperty("locus.allowDebugSigned") as String?)?.toBoolean()
         ?: (System.getenv("LOCUS_ALLOW_DEBUG_SIGNING") == "true")
-val requireReleaseSigning = providers.gradleProperty("locus_requireReleaseSigning").orNull == "true"
-if (isReleaseTask && !hasReleaseSigning && (requireReleaseSigning || !allowDebugSigned)) {
+val requireReleaseSigning = providers.gradleProperty("locus_requireReleaseSigning").orNull == "true" ||
+    System.getenv("LOCUS_REQUIRE_RELEASE_SIGNING") == "true"
+val unsignedBundle = System.getenv("LOCUS_CI_UNSIGNED_BUNDLE") == "true" &&
+    !requireReleaseSigning && gradle.startParameter.taskNames.all {
+        it.substringAfterLast(':').equals("bundleRelease", ignoreCase = true)
+    }
+if (isReleaseTask && !unsignedBundle && !hasReleaseSigning && (requireReleaseSigning || !allowDebugSigned)) {
     throw GradleException(
         "Release signing is not configured. Add android/key.properties or the " +
             "LOCUS_KEYSTORE_FILE/LOCUS_KEYSTORE_PASSWORD/LOCUS_KEY_ALIAS/" +
@@ -100,7 +103,9 @@ android {
 
     buildTypes {
         release {
-            signingConfig = if (hasReleaseSigning) {
+            signingConfig = if (unsignedBundle) {
+                null
+            } else if (hasReleaseSigning) {
                 signingConfigs.getByName("release")
             } else {
                 signingConfigs.getByName("debug")

@@ -186,19 +186,21 @@ void main() {
     addTearDown(a.close);
     addTearDown(b.close);
 
-    for (final db in [a, b]) {
-      await db
-          .into(db.todoItems)
-          .insert(
-            TodoItemsCompanion.insert(
-              id: 't1',
-              title: 'Original',
-              createdAt: DateTime.utc(2026, 11, 19),
-              dueDate: Value(DateTime.utc(2026, 11, 20)),
-            ),
-          );
-      await db.customStatement('DELETE FROM sync_outbox');
-    }
+    // Both edits must descend from the same field versions. Two independent
+    // inserts can share a clock tick with the edit and win a writer-ID tie.
+    await a
+        .into(a.todoItems)
+        .insert(
+          TodoItemsCompanion.insert(
+            id: 't1',
+            title: 'Original',
+            createdAt: DateTime.utc(2026, 11, 19),
+            dueDate: Value(DateTime.utc(2026, 11, 20)),
+          ),
+        );
+    await _apply(b, await _lastPayload(a));
+    expect((await b.getTodoItem('t1'))!.title, 'Original');
+    await a.customStatement('DELETE FROM sync_outbox');
 
     await (a.update(a.todoItems)..where((t) => t.id.equals('t1'))).write(
       const TodoItemsCompanion(title: Value('Title from A')),

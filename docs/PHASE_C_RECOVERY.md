@@ -17,7 +17,7 @@ decrypts that backup. The UI states which credential is required.
 A package is a ZIP file with a fixed layout:
 
 ```text
-manifest.json                 identity, schema, checksums, file list
+manifest.enc                  sealed identity, schema, checksums, file list
 recovery.json                 versioned RecoveryBundle (DEK + attachment key)
 database/locus_planner.db     encrypted VACUUM INTO snapshot
 attachments/ab/<file-id>      sealed attachment blobs (optional)
@@ -31,6 +31,9 @@ Creation runs while the planner is live:
 - The manifest records the database ID, key ID, generation, cipher profile,
   schema version, SHA-256 and size of the snapshot, and per-attachment
   plaintext/sealed checksums.
+- A key derived specifically for the inventory seals the manifest. Its SHA-256
+  digest and the DEK share a dedicated authenticated package entry. Legacy
+  packages with a plaintext manifest.json require explicit confirmation.
 - The recovery envelope reuses the existing version-2 `RecoveryBundle` and
   PBKDF2-HMAC-SHA256/AES-256-GCM implementation. It wraps the DEK and, when
   attachments are included, the 32-byte device attachment key under a separate
@@ -80,7 +83,9 @@ installation is stashed in a staged rollback slot before the recovered key takes
 the live slot.
 
 Raw recovery retains the original database ID, key ID and generation. It is a
-restore of the same database, not a new installation.
+restore of the same database. Sync authorization is always reset. The app
+discards saved peer grants, pending transfers and old cursors, generates a
+new sync epoch and device ID, and requires pairing before sync resumes.
 
 ## Logical restore (decisions C1, C8 and C9)
 

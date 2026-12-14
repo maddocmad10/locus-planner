@@ -5,6 +5,10 @@ import 'dart:typed_data';
 
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
+import '../security/database_bootstrap.dart';
+import '../security/database_security_options.dart';
+import '../security/recovery_envelope.dart';
+import '../security/recovery_envelope_store.dart';
 import '../utils/app_clock.dart';
 import 'crypto/key_derivation.dart';
 import 'error_log_service.dart';
@@ -49,7 +53,7 @@ class AppLockSettings {
   /// 0 means "lock as soon as the app is left". Default is one minute.
   final int autoLockSeconds;
 
-  /// The store returned a malformed verifier. Settings prompts for a new PIN.
+  /// A malformed verifier keeps the lock active until owner recovery.
   /// A storage read error instead keeps the privacy cover active.
   final bool damaged;
 }
@@ -116,8 +120,9 @@ class AppLockService {
   static const _hashLength = 32;
 
   static const damagedNotice =
-      'The app lock record was damaged and the lock was turned off. '
-      'Set a new PIN.';
+      'The PIN record is damaged or uses an unsupported version. '
+      'Retry after restoring your credential store, or use the current '
+      'managed recovery key passphrase to set a new PIN.';
 
   final AppLockStore store;
   final DeriveKey derive;
@@ -135,16 +140,39 @@ class AppLockService {
     return null;
   }
 
-  Future<bool> isEnabled() async {
-    final config = _readConfig(await _readRaw());
-    return config != null;
+  Future<bool> isEnabled() async => (await settings()).enabled;
+
+  /// Recovery requires the current protected key as well as proof that
+  /// the owner can unwrap the active managed recovery envelope.
+  Future<void> recoverDamagedPin(String passphrase, String newPin) async {
+    final context = DatabaseRuntimeContext.current;
+    final metadata = context?.metadata;
+    if (context == null || metadata == null) throw const InvalidPinException();
+    final bundle = await RecoveryEnvelopeStore(
+      context.paths.recoveryEnvelopesDirectory,
+    ).current();
+    final record = await DatabaseSecurity.keyStore?.read(metadata.activeKeyId);
+    if (bundle == null ||
+        !bundle.isCurrentFor(metadata) ||
+        record == null ||
+        !record.active ||
+        record.databaseId != metadata.databaseId) {
+      throw const InvalidPinException();
+    }
+    await RecoveryEnvelopeService.verify(
+      bundle: bundle,
+      passphrase: passphrase,
+      expectedDek: record.bytes,
+    );
+    if (!(await settings()).damaged) throw const InvalidPinException();
+    await enable(newPin, autoLockSeconds: 0);
   }
 
   Future<AppLockSettings> settings() async {
     _damaged = false;
     final config = _readConfig(await _readRaw());
     return AppLockSettings(
-      enabled: config != null,
+      enabled: config != null || _damaged,
       autoLockSeconds: config?.autoLockSeconds ?? defaultAutoLockSeconds,
       damaged: _damaged,
     );
@@ -305,7 +333,7 @@ class AppLockService {
       store.write(jsonEncode(config.toJson()));
 
   _PinConfig? _readConfig(String? raw) {
-    if (raw == null || raw.isEmpty) return null;
+    if (raw == null) return null;
     try {
       final decoded = jsonDecode(raw);
       if (decoded is! Map<String, dynamic>) {
@@ -356,8 +384,6 @@ class AppLockService {
           stack,
         ),
       );
-      // A damaged verifier cannot be checked. Treat the lock as absent rather
-      // than locking the owner out forever; the next enable() rewrites it.
       return null;
     }
   }

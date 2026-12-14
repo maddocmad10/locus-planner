@@ -477,6 +477,9 @@ class _MobileHomeState extends ConsumerState<_MobileHome>
       next,
     ) {
       final lock = next.valueOrNull;
+      if (previous?.valueOrNull?.enabled != lock?.enabled) {
+        unawaited(ref.read(todayWidgetServiceProvider).update());
+      }
       if (lock == null || lock.locked) return;
       final pending = _pendingTarget;
       if (pending != null) {

@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/services/app_lock_service.dart';
+import '../../../core/providers/service_providers.dart';
 import '../../../core/utils/app_clock.dart';
 import '../providers/app_lock_controller.dart';
 
@@ -273,6 +274,8 @@ class _AppLockScreenState extends ConsumerState<AppLockScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final notice = ref.watch(appLockControllerProvider).valueOrNull?.notice;
+    if (notice != null) return _PinRecoveryScreen(notice: notice);
     final waiting = _lockedUntil != null;
     final seconds = (_remaining.inMilliseconds / 1000).ceil();
     return Scaffold(
@@ -348,4 +351,108 @@ class _AppLockScreenState extends ConsumerState<AppLockScreen> {
       ),
     );
   }
+}
+
+class _PinRecoveryScreen extends ConsumerStatefulWidget {
+  const _PinRecoveryScreen({required this.notice});
+  final String notice;
+
+  @override
+  ConsumerState<_PinRecoveryScreen> createState() => _PinRecoveryScreenState();
+}
+
+class _PinRecoveryScreenState extends ConsumerState<_PinRecoveryScreen> {
+  final _passphrase = TextEditingController();
+  final _pin = TextEditingController();
+  final _confirm = TextEditingController();
+  bool _busy = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    _passphrase.dispose();
+    _pin.dispose();
+    _confirm.dispose();
+    super.dispose();
+  }
+
+  Future<void> _recover() async {
+    final problem = AppLockService.validatePin(_pin.text);
+    if (problem != null || _confirm.text != _pin.text) {
+      setState(() => _error = problem ?? 'The PINs do not match.');
+      return;
+    }
+    setState(() => _busy = true);
+    try {
+      await ref
+          .read(appLockServiceProvider)
+          .recoverDamagedPin(_passphrase.text, _pin.text);
+      if (mounted) ref.invalidate(appLockControllerProvider);
+    } catch (_) {
+      if (!mounted) return;
+      _passphrase.clear();
+      setState(() {
+        _busy = false;
+        _error =
+            'Could not verify the current managed recovery key. Check the passphrase and credential store.';
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    body: SafeArea(
+      child: Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(24),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 360),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  'Locus is locked',
+                  style: Theme.of(context).textTheme.headlineSmall,
+                ),
+                const SizedBox(height: 12),
+                Text(widget.notice),
+                for (final field in [
+                  (_passphrase, 'Recovery passphrase'),
+                  (_pin, 'New PIN'),
+                  (_confirm, 'Confirm PIN'),
+                ])
+                  TextField(
+                    controller: field.$1,
+                    enabled: !_busy,
+                    obscureText: true,
+                    keyboardType: field.$1 == _passphrase
+                        ? TextInputType.visiblePassword
+                        : TextInputType.number,
+                    decoration: InputDecoration(labelText: field.$2),
+                  ),
+                if (_error != null)
+                  Text(
+                    _error!,
+                    style: TextStyle(
+                      color: Theme.of(context).colorScheme.error,
+                    ),
+                  ),
+                const SizedBox(height: 16),
+                FilledButton(
+                  onPressed: _busy ? null : _recover,
+                  child: const Text('Reset PIN'),
+                ),
+                TextButton(
+                  onPressed: _busy
+                      ? null
+                      : () => ref.invalidate(appLockControllerProvider),
+                  child: const Text('Retry'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
 }

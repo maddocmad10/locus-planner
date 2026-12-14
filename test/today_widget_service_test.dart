@@ -75,6 +75,27 @@ void main() {
     expect(channel.zoneCalls, 1);
   });
 
+  test(
+    'PIN protection replaces the previously published event titles with counts',
+    () async {
+      final channel = _FakeWidgetChannel();
+      var hide = false;
+      final service = TodayWidgetService(
+        db,
+        invoke: channel.invoke,
+        clock: () => clock,
+        isAndroid: true,
+        hideTitles: () => hide,
+      );
+      await service.update();
+      hide = true;
+      await service.update();
+      expect(channel.publishes.first['body'], contains('Standup'));
+      expect(channel.publishes.last['body'], isNot(contains('Standup')));
+      expect(channel.publishes.last['eventCount'], 2);
+    },
+  );
+
   test('retries once immediately when the native zone changed', () async {
     final channel = _FakeWidgetChannel(
       zoneTokens: ['zone-A', 'zone-B'],

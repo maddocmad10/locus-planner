@@ -10,9 +10,14 @@ import '../../../core/providers/database_provider.dart';
 import '../../../core/utils/app_clock.dart';
 import '../../../core/utils/day_agenda.dart';
 import '../../../core/utils/day_math.dart';
+import '../../app_lock/providers/app_lock_controller.dart';
 
 final todayWidgetServiceProvider = Provider<TodayWidgetService>((ref) {
-  return TodayWidgetService(ref.watch(databaseProvider));
+  return TodayWidgetService(
+    ref.watch(databaseProvider),
+    hideTitles: () =>
+        ref.read(appLockControllerProvider).valueOrNull?.enabled ?? true,
+  );
 });
 
 /// Calls the Android widget channel. Tests inject a fake so the snapshot
@@ -39,6 +44,7 @@ class TodayWidgetService {
     WidgetChannelInvoker? invoke,
     DateTime Function()? clock,
     bool? isAndroid,
+    this.hideTitles,
   }) : _invoke = invoke ?? _channelInvoke,
        _clock = clock ?? AppClock.now,
        _isAndroid = isAndroid ?? Platform.isAndroid;
@@ -52,6 +58,7 @@ class TodayWidgetService {
   final WidgetChannelInvoker _invoke;
   final DateTime Function() _clock;
   final bool _isAndroid;
+  final bool Function()? hideTitles;
 
   int _generation = 0;
   bool _running = false;
@@ -126,7 +133,9 @@ class TodayWidgetService {
   }) async {
     final value = await _invoke('publishSnapshot', {
       'title': snapshot.title,
-      'body': snapshot.body,
+      'body': (hideTitles?.call() ?? false)
+          ? 'Open Locus to see your schedule.'
+          : snapshot.body,
       'eventCount': snapshot.eventCount,
       'taskCount': snapshot.taskCount,
       'habitCount': snapshot.habitCount,

@@ -143,6 +143,23 @@ void main() {
     return row.read<int>('n');
   }
 
+  test(
+    'restored phone discards saved authorization before automatic transfers',
+    () async {
+      await pair();
+      await phone.setSetting(AppDatabase.syncRebaseRequiredSettingKey, '1');
+      expect((await client.status()).paired, isFalse);
+      expect(await client.syncIfDue(), isNull);
+      expect(await client.downloadAttachment('a' * 64, kind: 'file'), isFalse);
+      await client.pruneOutboxIfUnpaired();
+      expect(tokens.token, isNull);
+      expect((await client.status()).needsRepair, isTrue);
+      server.regeneratePairingCode();
+      await pair();
+      expect((await client.status()).paired, isTrue);
+    },
+  );
+
   test('pairing stores the token and host, and unpair clears them', () async {
     expect((await client.status()).paired, isFalse);
 
