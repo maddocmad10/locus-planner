@@ -1,18 +1,19 @@
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
+
 import '../config/build_config.dart';
 import 'cipher_profile.dart';
 import 'database_key_store.dart';
 
 /// Process-wide configuration for the live-database encryption layer.
 ///
-/// Encryption is **disabled by default** until the release gates pass. The
-/// bundled SQLite3MC runtime is integrated and self-tested, but production
-/// migration still waits for physical-device and recovery validation, so it
-/// requires a separate migration switch.
+/// Release builds require encryption. Conversion of an existing plaintext
+/// database uses a separate, explicit migration switch.
 class DatabaseSecurityOptions {
   const DatabaseSecurityOptions.plaintext({this.dataDirectory})
     : encryptLiveDatabase = false,
+      searchLegacyDirectories = true,
       allowAutomaticConversion = false,
       profile = CipherProfiles.active,
       keyStore = null,
@@ -24,6 +25,7 @@ class DatabaseSecurityOptions {
     this.requireEncryptedAutomaticBackups = true,
     this.allowAutomaticConversion = false,
     this.dataDirectory,
+    this.searchLegacyDirectories = true,
   }) : encryptLiveDatabase = true;
 
   final bool encryptLiveDatabase;
@@ -45,6 +47,7 @@ class DatabaseSecurityOptions {
 
   /// Test/portable override for the sensitive-state directory.
   final Directory? dataDirectory;
+  final bool searchLegacyDirectories;
 }
 
 abstract final class DatabaseSecurity {
@@ -96,10 +99,19 @@ abstract final class DatabaseSecurity {
   /// therefore be enabled in a build without silently migrating data.
   static void configureFromEnvironment({Map<String, String>? environment}) {
     final env = environment ?? Platform.environment;
+    final smokeReady = Platform.isWindows
+        ? env['LOCUS_SMOKE_READY_FILE']
+        : null;
+    final smokeDirectory = smokeReady == null || smokeReady.isEmpty
+        ? null
+        : File(smokeReady).absolute.parent;
     final flag = (env['LOCUS_DB_ENCRYPTION'] ?? '').toLowerCase();
     final migrationFlag = (env['LOCUS_DB_MIGRATION'] ?? '').toLowerCase();
     final enabled =
-        BuildConfig.encryptDatabase || flag == '1' || flag == 'true';
+        kReleaseMode ||
+        BuildConfig.encryptDatabase ||
+        flag == '1' ||
+        flag == 'true';
     final migrationEnabled =
         BuildConfig.allowAutomaticDatabaseMigration ||
         migrationFlag == '1' ||
@@ -109,6 +121,8 @@ abstract final class DatabaseSecurity {
         DatabaseSecurityOptions.encrypted(
           keyStore: createDefaultDatabaseKeyStore(),
           allowAutomaticConversion: migrationEnabled,
+          dataDirectory: smokeDirectory,
+          searchLegacyDirectories: smokeDirectory == null,
         ),
       );
     } else {

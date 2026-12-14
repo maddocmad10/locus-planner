@@ -47,6 +47,8 @@ class LanSyncServer {
     this.requestReadTimeout = const Duration(seconds: 15),
     this.blobStoreLoader,
     this.maxConcurrentBlobUploads = 2,
+    this.maxConcurrentBlobDownloads = 2,
+    this.maxConcurrentUnauthenticatedRequests = 16,
     this.advertisedFeatures = features,
   });
 
@@ -70,6 +72,7 @@ class LanSyncServer {
   static const featureRecurrenceSpec = 'recurrence-spec-v1';
   static const featureCompletionSlots = 'completion-slot-v1';
   static const featureSkew = 'sync-skew-v1';
+  static const featureTokenConfirm = 'token-confirm-v1';
   static const features = <String>[
     featureAttachments,
     featureHlc,
@@ -79,6 +82,7 @@ class LanSyncServer {
     featureRecurrenceSpec,
     featureCompletionSlots,
     featureSkew,
+    featureTokenConfirm,
   ];
   final List<String> advertisedFeatures;
 
@@ -106,8 +110,12 @@ class LanSyncServer {
   /// those routes answer 503 and metadata-only sync keeps working.
   final Future<AttachmentStore> Function()? blobStoreLoader;
   final int maxConcurrentBlobUploads;
+  final int maxConcurrentBlobDownloads;
+  final int maxConcurrentUnauthenticatedRequests;
   Future<AttachmentStore?>? _blobStoreFuture;
   int _activeBlobUploads = 0;
+  int _activeBlobDownloads = 0;
+  int _activeUnauthenticatedRequests = 0;
 
   /// How long a client may take to finish sending a request body.
   final Duration requestReadTimeout;
@@ -139,7 +147,8 @@ class LanSyncServer {
   HttpServer? _server;
   String? _pairingCode;
   DateTime? _pairingExpiresAt;
-  String? _authError;
+  final _pairingFailures = <String, ({int count, DateTime retryAt})>{};
+  static const _maxPairingFailures = 100;
   int _failedPairAttempts = 0;
   bool _pairingInProgress = false;
 
@@ -227,6 +236,7 @@ class LanSyncServer {
     _pairingCode = _newPairingCode();
     _pairingExpiresAt = AppClock.now().add(const Duration(minutes: 5));
     _failedPairAttempts = 0;
+    _pairingFailures.clear();
   }
 
   Future<void> stop() async {
@@ -234,6 +244,7 @@ class LanSyncServer {
     _server = null;
     _pairingCode = null;
     _pairingExpiresAt = null;
+    _pairingFailures.clear();
     _identity = null;
     _discovery?.stop();
     _discovery = null;
@@ -491,6 +502,21 @@ class LanSyncServer {
   }
 
   Future<void> _downloadBlob(HttpRequest request, String hash) async {
+    if (_activeBlobDownloads >= maxConcurrentBlobDownloads) {
+      await _json(request, HttpStatus.tooManyRequests, {
+        'error': 'too_many_downloads',
+      });
+      return;
+    }
+    _activeBlobDownloads++;
+    try {
+      await _sendBlob(request, hash);
+    } finally {
+      _activeBlobDownloads--;
+    }
+  }
+
+  Future<void> _sendBlob(HttpRequest request, String hash) async {
     final store = await _blobStoreOrNull();
     if (store == null) {
       await _json(request, HttpStatus.serviceUnavailable, {
@@ -530,8 +556,8 @@ class LanSyncServer {
         }
         start = max(0, bytes.length - suffix);
       } else {
-        start = int.parse(rawStart);
-        end = rawEnd.isEmpty ? bytes.length - 1 : int.parse(rawEnd);
+        start = int.tryParse(rawStart) ?? -1;
+        end = rawEnd.isEmpty ? bytes.length - 1 : int.tryParse(rawEnd) ?? -1;
       }
       if (start < 0 || start >= bytes.length || end < start) {
         await _rangeNotSatisfiable(request, bytes.length);
@@ -637,32 +663,47 @@ class LanSyncServer {
           await _db.getSetting(AppDatabase.syncAllowCgnatSettingKey) == '1';
       if (remote == null ||
           !NetworkGuard.isAllowed(remote, allowCgnat: allowCgnat)) {
-        _failedPairAttempts++;
         await _json(request, 403, {'error': 'network_not_allowed'});
         return;
       }
       final path = request.uri.path;
-      if (request.method == 'GET' && path == '/api/v1/health') {
-        await _json(request, 200, {
-          'apiVersion': 1,
-          'service': 'locus-sync',
-          'pairingAvailable': pairingCode != null,
-          'features': advertisedFeatures,
-          'maxBlobBytes': maxBlobBytes,
-          'serverTimeMs': AppClock.now().millisecondsSinceEpoch,
-        });
+      final health = request.method == 'GET' && path == '/api/v1/health';
+      final pairing =
+          request.method == 'POST' && path == '/api/v1/pairing/exchange';
+      if (health || pairing) {
+        if (_activeUnauthenticatedRequests >=
+            maxConcurrentUnauthenticatedRequests) {
+          request.response.persistentConnection = false;
+          await _json(request, 503, {'error': 'sync_busy'});
+          return;
+        }
+        _activeUnauthenticatedRequests++;
+        try {
+          if (pairing) {
+            await _pair(request, remote.address);
+          } else {
+            await _json(request, 200, {
+              'apiVersion': 1,
+              'service': 'locus-sync',
+              'pairingAvailable': pairingCode != null,
+              'features': advertisedFeatures,
+              'maxBlobBytes': maxBlobBytes,
+              'serverTimeMs': AppClock.now().millisecondsSinceEpoch,
+            });
+          }
+        } finally {
+          _activeUnauthenticatedRequests--;
+        }
         return;
       }
-      if (request.method == 'POST' && path == '/api/v1/pairing/exchange') {
-        await _pair(request);
-        return;
-      }
-      final client = await _authenticatedClient(request);
+      final rotating =
+          request.method == 'POST' && path == '/api/v1/token/rotate';
+      final client = await _authenticatedClient(request, rotating: rotating);
       if (client == null) {
-        await _json(request, 401, {'error': _authError ?? 'unauthorized'});
+        await _json(request, 401, {'error': 'unauthorized'});
         return;
       }
-      if (request.method == 'POST' && path == '/api/v1/token/rotate') {
+      if (rotating) {
         await _rotateToken(request, client);
         return;
       }
@@ -680,6 +721,8 @@ class LanSyncServer {
         await _json(request, 200, {
           'apiVersion': 1,
           'features': advertisedFeatures,
+          'tokenIssuedAt': client['tokenIssuedAt'],
+          'tokenExpiresAt': client['tokenExpiresAt'],
           'maxBlobBytes': maxBlobBytes,
           'blobsAvailable': store != null,
           'serverDeviceId': await _db.getSetting(
@@ -987,9 +1030,25 @@ class LanSyncServer {
     }
   }
 
-  Future<void> _pair(HttpRequest request) async {
-    if (_failedPairAttempts >= 20) {
-      await _json(request, 429, {'error': 'pairing_rate_limited'});
+  int? _pairingRetryAfter(String address) {
+    final now = AppClock.now();
+    final retryAt = _failedPairAttempts >= _maxPairingFailures
+        ? _pairingExpiresAt
+        : _pairingFailures[address]?.retryAt;
+    if (retryAt == null || !retryAt.isAfter(now)) return null;
+    return (retryAt.difference(now).inMilliseconds / 1000).ceil();
+  }
+
+  Future<void> _rejectPairingRateLimit(HttpRequest request, int seconds) async {
+    request.response.headers.set('Retry-After', max(1, seconds));
+    request.response.persistentConnection = false;
+    await _json(request, 429, {'error': 'pairing_rate_limited'});
+  }
+
+  Future<void> _pair(HttpRequest request, String address) async {
+    final initialRetry = _pairingRetryAfter(address);
+    if (initialRetry != null) {
+      await _rejectPairingRateLimit(request, initialRetry);
       return;
     }
     final body = await _readJson(request);
@@ -1005,12 +1064,27 @@ class LanSyncServer {
       await _json(request, 400, {'error': 'invalid_pairing_request'});
       return;
     }
+    final retry = _pairingRetryAfter(address);
+    if (retry != null) {
+      await _rejectPairingRateLimit(request, retry);
+      return;
+    }
     if (_pairingInProgress) {
       await _json(request, 409, {'error': 'pairing_already_in_progress'});
       return;
     }
-    if (pairingCode == null || !_constantTimeEquals(code, _pairingCode)) {
-      _failedPairAttempts++;
+    final activeCode = pairingCode;
+    if (activeCode == null || !_constantTimeEquals(code, activeCode)) {
+      if (activeCode != null) {
+        final now = AppClock.now();
+        final count = (_pairingFailures[address]?.count ?? 0) + 1;
+        final delay = count < 5 ? 0 : min(120, 30 << min(2, count - 5));
+        _pairingFailures[address] = (
+          count: count,
+          retryAt: now.add(Duration(seconds: delay)),
+        );
+        _failedPairAttempts++;
+      }
       await _json(request, 403, {'error': 'invalid_or_expired_pairing_code'});
       return;
     }
@@ -1041,8 +1115,11 @@ class LanSyncServer {
         await _saveClients(clients);
       });
       // Pairing code is one-time. The user must explicitly generate another.
-      _pairingCode = null;
-      _pairingExpiresAt = null;
+      if (_pairingCode == activeCode) {
+        _pairingCode = null;
+        _pairingExpiresAt = null;
+        _pairingFailures.clear();
+      }
       await _json(request, 200, {
         'apiVersion': 1,
         'token': token,
@@ -1062,9 +1139,69 @@ class LanSyncServer {
   }
 
   Future<Map<String, dynamic>?> _authenticatedClient(
-    HttpRequest request,
-  ) async {
-    _authError = null;
+    HttpRequest request, {
+    required bool rotating,
+  }) async {
+    final digest = _tokenDigest(request);
+    if (digest == null) return null;
+    return _withClientsLock(() async {
+      final clients = await _readClients();
+      final now = AppClock.now().toUtc();
+      for (final client in clients) {
+        final match = _matchToken(client, digest, now);
+        if (match == null) continue;
+        // Rotation rechecks the presented credential in its own transaction.
+        if (rotating || match == 'previousTokenHash') return client;
+        final pending = match == 'pendingTokenHash';
+        final lastSeen = _tokenDate(client, 'lastSeenAt');
+        final hasPrevious = client.containsKey('previousTokenHash');
+        if (pending) {
+          client['tokenHash'] = client.remove('pendingTokenHash');
+          client.remove('pendingValidUntil');
+          client['tokenIssuedAt'] = now.toIso8601String();
+        }
+        if (pending ||
+            hasPrevious ||
+            lastSeen == null ||
+            now.difference(lastSeen).inHours >= 1) {
+          client.remove('previousTokenHash');
+          client.remove('previousValidUntil');
+          client['lastSeenAt'] = now.toIso8601String();
+          client['lastSeenIp'] = request.connectionInfo?.remoteAddress.address;
+          client['tokenExpiresAt'] = now.add(tokenLifetime).toIso8601String();
+          await _saveClients(clients);
+        }
+        return client;
+      }
+      return null;
+    });
+  }
+
+  static DateTime? _tokenDate(Map<String, dynamic> client, String field) {
+    final value = client[field];
+    return value is String ? DateTime.tryParse(value) : null;
+  }
+
+  static String? _matchToken(
+    Map<String, dynamic> client,
+    String digest,
+    DateTime now,
+  ) {
+    final expiry = _tokenDate(client, 'tokenExpiresAt');
+    if (expiry != null && !expiry.isAfter(now)) return null;
+    if (client['tokenHash'] == digest) return 'tokenHash';
+    if (client['pendingTokenHash'] == digest &&
+        _tokenDate(client, 'pendingValidUntil')?.isAfter(now) == true) {
+      return 'pendingTokenHash';
+    }
+    if (client['previousTokenHash'] == digest &&
+        _tokenDate(client, 'previousValidUntil')?.isAfter(now) == true) {
+      return 'previousTokenHash';
+    }
+    return null;
+  }
+
+  static String? _tokenDigest(HttpRequest request) {
     final authorization = request.headers.value(
       HttpHeaders.authorizationHeader,
     );
@@ -1073,69 +1210,69 @@ class LanSyncServer {
     }
     final token = authorization.substring(7).trim();
     if (token.isEmpty || token.length > 256) return null;
-    final digest = sha256.convert(utf8.encode(token)).toString();
-    final clients = await _readClients();
-    final now = AppClock.now().toUtc();
-    for (final client in clients) {
-      final matchesCurrent = client['tokenHash'] == digest;
-      final previousUntil = DateTime.tryParse(
-        client['previousValidUntil'] as String? ?? '',
-      );
-      final matchesPrevious =
-          client['previousTokenHash'] == digest &&
-          previousUntil != null &&
-          previousUntil.isAfter(now);
-      if (!matchesCurrent && !matchesPrevious) continue;
-      final expires = DateTime.tryParse(
-        client['tokenExpiresAt'] as String? ?? '',
-      );
-      if (matchesCurrent && expires != null && !expires.isAfter(now)) {
-        _authError = 'token_expired';
-        return null;
-      }
-      final lastSeen = DateTime.tryParse(client['lastSeenAt'] as String? ?? '');
-      if (lastSeen == null || now.difference(lastSeen).inHours >= 1) {
-        client['lastSeenAt'] = now.toIso8601String();
-        client['lastSeenIp'] = request.connectionInfo?.remoteAddress.address;
-        if (matchesCurrent) {
-          client['tokenExpiresAt'] = now.add(tokenLifetime).toIso8601String();
-        }
-        await _saveClients(clients);
-      }
-      return client;
-    }
-    return null;
+    return sha256.convert(utf8.encode(token)).toString();
   }
 
   Future<void> _rotateToken(
     HttpRequest request,
     Map<String, dynamic> client,
   ) async {
-    final now = AppClock.now().toUtc();
-    final token = _randomHex(32);
-    await _withClientsLock(() async {
+    final digest = _tokenDigest(request)!;
+    final confirm =
+        advertisedFeatures.contains(featureTokenConfirm) &&
+        request.headers.value(featuresHeader) == featureTokenConfirm;
+    final result = await _withClientsLock(() async {
+      final now = AppClock.now().toUtc();
       final clients = await _readClients();
       final index = clients.indexWhere(
         (entry) => entry['deviceId'] == client['deviceId'],
       );
-      if (index < 0) return;
+      if (index < 0) return null;
       final current = clients[index];
-      current['previousTokenHash'] = current['tokenHash'];
-      current['previousValidUntil'] = now
-          .add(tokenRotationGrace)
-          .toIso8601String();
-      current['tokenHash'] = sha256.convert(utf8.encode(token)).toString();
-      current['tokenIssuedAt'] = now.toIso8601String();
-      current['tokenExpiresAt'] = now.add(tokenLifetime).toIso8601String();
-      current['lastSeenAt'] = now.toIso8601String();
-      clients[index] = current;
+      final match = _matchToken(current, digest, now);
+      if (match == null ||
+          match == 'pendingTokenHash' ||
+          (confirm && match != 'tokenHash')) {
+        return null;
+      }
+      final token = _randomHex(32);
+      final replacement = sha256.convert(utf8.encode(token)).toString();
+      if (confirm) {
+        // A lost reply or failed secure-store write leaves the current grant
+        // intact. A retry replaces the unconfirmed digest.
+        current['tokenExpiresAt'] ??= now.add(tokenLifetime).toIso8601String();
+        current['pendingTokenHash'] = replacement;
+        current['pendingValidUntil'] = current['tokenExpiresAt'];
+      } else {
+        // Older phones expect an immediate replacement. Preserve the original
+        // deadline when a previous token retries a lost reply.
+        current.remove('pendingTokenHash');
+        current.remove('pendingValidUntil');
+        if (match == 'tokenHash') {
+          current['previousTokenHash'] = current['tokenHash'];
+          final expiry = _tokenDate(current, 'tokenExpiresAt');
+          final grace = now.add(tokenRotationGrace);
+          current['previousValidUntil'] =
+              (expiry != null && expiry.isBefore(grace) ? expiry : grace)
+                  .toIso8601String();
+        }
+        current['tokenHash'] = replacement;
+        current['tokenIssuedAt'] = now.toIso8601String();
+        current['tokenExpiresAt'] = now.add(tokenLifetime).toIso8601String();
+        current['lastSeenAt'] = now.toIso8601String();
+      }
       await _saveClients(clients);
+      return <String, dynamic>{
+        'token': token,
+        'tokenExpiresAt': current['tokenExpiresAt'],
+        'serverTimeMs': now.millisecondsSinceEpoch,
+      };
     });
-    await _json(request, 200, {
-      'token': token,
-      'tokenExpiresAt': now.add(tokenLifetime).toIso8601String(),
-      'serverTimeMs': now.millisecondsSinceEpoch,
-    });
+    await _json(
+      request,
+      result == null ? 401 : 200,
+      result ?? {'error': 'unauthorized'},
+    );
   }
 
   /// Returns a bounded snapshot page. The first page captures the outbox

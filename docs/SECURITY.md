@@ -82,8 +82,8 @@ attachments/tmp/                partial imports and open copies
   both sync and backup.
 - Android cloud backup and device transfer exclude `attachments/`, for the same
   reason as the database: the key does not travel.
-- Metadata syncs to a paired desktop; blob transfer is not implemented in this
-  version. The logical backup (`format_version` 4) carries attachment metadata
+- Metadata and supported blobs sync to a paired desktop. The logical backup
+  (`format_version` 4) carries attachment metadata
   with `attachments_included: false` and never carries bytes.
 - Import treats every file as untrusted input: names are sanitized, MIME is
   sniffed from magic bytes, executable/script extensions are refused, images

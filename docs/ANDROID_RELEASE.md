@@ -1,5 +1,16 @@
 # Android release
 
+Run `./gradlew :app:testDebugUnitTest` from `android/` after Flutter has
+created the wrapper. The tests cover share URIs and reminder queue behavior.
+Verify the minified APK on a device. Check native ZIP alignment with
+`zipalign -c -P 16 4 app-release.apk`.
+
+Android receives up to 500 planned reminders. The app rebuilds the queue
+while running and schedules a reminder to reopen Locus when the pending plan
+will run out. Android rearms the saved schedule after clock changes.
+Current planner rows store instants. Existing reminders keep those instants
+when the device travels to another time zone.
+
 ## App ID
 
 `applicationId` in `android/app/build.gradle.kts` is the app's identity on a phone. It is currently `com.locusplanner.app`, and the Android `namespace` and Kotlin package match it. Change the ID to one you own (for example a reversed domain name) **before the first real install**: if it changes later, Android treats the app as a different one, so there is no in-place update and the data does not carry over. If you change the ID, change the `namespace` and the Kotlin package directory to match so the manifest and plugin registration stay obvious. CI fails if the ID is still a `com.example...` template value.

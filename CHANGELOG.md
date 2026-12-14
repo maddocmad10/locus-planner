@@ -2,6 +2,14 @@
 
 All notable changes to Locus Planner are recorded here.
 
+## [1.6.2] - unreleased
+
+- Require encryption in release builds and strengthen password protection on new exports.
+- Recover from interrupted device credential renewal and limit pairing requests per address.
+- Validate Android shared files before reading them and preserve formatted shared text.
+- Rearm Android reminders after clock changes and extend the scheduling window.
+- Validate release candidates separately from public Windows publication.
+
 ## [1.6.1] - unreleased
 
 - Preserve newer schedules and date-only tasks when syncing with offline or older peers. Edits made after receiving a task from a faster clock propagate correctly.

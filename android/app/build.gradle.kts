@@ -57,6 +57,7 @@ android {
     namespace = "com.locusplanner.app"
     compileSdk = 36
     ndkVersion = flutter.ndkVersion
+    testOptions.unitTests.isIncludeAndroidResources = true
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -121,6 +122,17 @@ android {
             )
         }
     }
+}
+
+dependencies {
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.15.1")
+}
+
+// AGP packages merged assets for Robolectric. Flutter's copy task also writes
+// there, so declare the dependency that Gradle's task validation requires.
+tasks.matching { it.name == "packageDebugUnitTestForUnitTest" }.configureEach {
+    dependsOn("copyFlutterAssetsDebug")
 }
 
 kotlin {

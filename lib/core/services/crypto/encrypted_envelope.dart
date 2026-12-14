@@ -28,7 +28,7 @@ class EncryptedEnvelope {
   static const version = 2;
   static const legacyFormat = 'locus.encrypted-diary';
   static const legacyVersion = 1;
-  static const defaultIterations = 210000;
+  static const defaultIterations = 600000;
   static const payloadDiary = 'diary';
   static const payloadFullBackup = 'full-backup';
   static const _kdfName = 'PBKDF2-HMAC-SHA256';

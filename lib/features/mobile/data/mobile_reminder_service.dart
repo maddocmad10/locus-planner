@@ -34,6 +34,7 @@ class MobileReminderService {
   final ReminderPlatform _platform;
   StreamSubscription<List<Event>>? _eventSubscription;
   StreamSubscription<List<TodoItem>>? _taskSubscription;
+  Timer? _refreshTimer;
   Future<void>? _inFlight;
   bool _again = false;
 
@@ -49,6 +50,10 @@ class MobileReminderService {
       (_) => unawaited(refresh()),
       onError: (Object _) {},
     );
+    _refreshTimer ??= Timer.periodic(
+      const Duration(hours: 6),
+      (_) => unawaited(refresh()),
+    );
   }
 
   Future<void> stop() async {
@@ -56,6 +61,8 @@ class MobileReminderService {
     final tasks = _taskSubscription;
     _eventSubscription = null;
     _taskSubscription = null;
+    _refreshTimer?.cancel();
+    _refreshTimer = null;
     await events?.cancel();
     await tasks?.cancel();
   }
@@ -117,11 +124,15 @@ class MobileReminderService {
         return;
       }
       final now = AppClock.now();
+      const window = Duration(days: 60);
+      final horizon = now.add(window);
+      final eventRows = events ? await _db.select(_db.events).get() : <Event>[];
       final sources = <PlannedSource>[
         if (events)
           ...ReminderPlanner.sourcesForEvents(
-            await _db.select(_db.events).get(),
+            eventRows,
             now: now,
+            window: window,
           ),
         if (tasks)
           ...ReminderPlanner.sourcesForTasks(
@@ -129,8 +140,25 @@ class MobileReminderService {
             now: now,
           ),
       ];
-      final plan = ReminderPlanner.plan(sources, now: now);
-      await _platform.replaceAll(plan);
+      final plan = ReminderPlanner.plan(sources, now: now, totalLimit: 500);
+      final beyondWindow = eventRows.any((event) {
+        if (!event.hasReminder) return false;
+        final rule = event.recurrenceRule;
+        return event.startTime.isAfter(horizon) ||
+            ((event.recurrenceSpec != null ||
+                    (rule != null && rule != 'none')) &&
+                (event.recurrenceEnd?.isAfter(horizon) ?? true));
+      });
+      final truncated = plan.length < sources.length;
+      final end = truncated ? plan.last.fireAt : horizon;
+      final halfRemaining = end.difference(now) ~/ 2;
+      const week = Duration(days: 7);
+      await _platform.replaceAll(
+        plan,
+        refreshBy: beyondWindow || truncated
+            ? end.subtract(halfRemaining < week ? halfRemaining : week)
+            : null,
+      );
     } catch (_) {
       // Best-effort; see the class comment.
     }

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show SocketException;
 
 import 'package:drift/drift.dart' show Value, Variable;
 import 'package:flutter/material.dart';
@@ -437,10 +438,28 @@ class _MobileHomeState extends ConsumerState<_MobileHome>
       final result = await ref.read(mobileSyncClientProvider).syncNow();
       ref.invalidate(mobileSyncStatusProvider);
       if (mounted) _message(result);
+    } on SocketException {
+      if (mounted) {
+        _message(
+          'Could not reach the desktop. Check that both devices are on '
+          'the same trusted Wi-Fi, Locus is running with sync on, '
+          'and the Windows network profile is Private.',
+        );
+      }
+    } on TimeoutException {
+      if (mounted) {
+        _message(
+          'The desktop timed out. Check Wi-Fi, desktop sync and the Windows '
+          'Private-network firewall settings.',
+        );
+      }
     } catch (error) {
       if (mounted) _message('Sync failed: $error');
     } finally {
-      if (mounted) setState(() => _syncing = false);
+      if (mounted) {
+        ref.invalidate(mobileSyncStatusProvider);
+        setState(() => _syncing = false);
+      }
     }
   }
 

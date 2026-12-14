@@ -90,6 +90,15 @@ class _RemindersCardState extends ConsumerState<_RemindersCard>
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            if (capabilities.needsRefresh)
+              ListTile(
+                leading: const Icon(Icons.warning_amber_outlined),
+                title: const Text('Reminder schedule needs a refresh'),
+                onTap: () async {
+                  await ref.read(mobileReminderServiceProvider).refresh();
+                  if (mounted) await _load();
+                },
+              ),
             SwitchListTile(
               contentPadding: EdgeInsets.zero,
               title: const Text('Event reminders'),

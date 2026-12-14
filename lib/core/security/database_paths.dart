@@ -81,6 +81,13 @@ abstract final class DatabasePathsResolver {
     final databaseFile = File(
       p.join(dataDirectory.path, DatabasePaths.databaseFileName),
     );
+    if (!security.searchLegacyDirectories) {
+      return DatabasePaths(
+        dataDirectory: dataDirectory,
+        databaseFile: databaseFile,
+        legacyDocumentsFile: null,
+      );
+    }
     // A start-fresh request intentionally leaves the data directory without a
     // database. Never resurrect a legacy copy while that request is pending.
     final startFreshPending = await File(

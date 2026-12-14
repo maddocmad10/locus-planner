@@ -176,6 +176,51 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
     });
   }
 
+  Future<void> _checkSyncNetwork() async {
+    try {
+      final result = await Process.run(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          r'''
+Get-NetConnectionProfile -ErrorAction Stop |
+  ForEach-Object { "Network profile: $($_.InterfaceAlias) — $($_.NetworkCategory)" }
+$exe = [Environment]::GetEnvironmentVariable('LOCUS_FIREWALL_CHECK_PROGRAM')
+Get-NetFirewallRule -DisplayName 'Locus Planner LAN sync TCP','Locus Planner LAN sync UDP' -ErrorAction SilentlyContinue |
+  Where-Object { ($_ | Get-NetFirewallApplicationFilter).Program -eq $exe } |
+  ForEach-Object { "Firewall entry: $($_.DisplayName) — $($_.Enabled), $($_.Profile)" }
+''',
+        ],
+        environment: {
+          'LOCUS_FIREWALL_CHECK_PROGRAM': Platform.resolvedExecutable,
+        },
+      );
+      if (!mounted) return;
+      final report = result.stdout.toString().trim();
+      await showDialog<void>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Windows network'),
+          content: SelectableText(
+            result.exitCode != 0 || report.isEmpty
+                ? 'Windows did not report a network profile. Check Network & internet in Windows Settings.'
+                : '$report\n\nWindows may apply other firewall rules. Confirm connectivity from the phone.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(),
+              child: const Text('Close'),
+            ),
+          ],
+        ),
+      );
+    } on ProcessException {
+      if (mounted) _message('Windows network information is unavailable.');
+    }
+  }
+
   Future<void> _loadLaunchAtStartup() async {
     final service = ref.read(launchAtStartupServiceProvider);
     final enabled = await service.isEnabled();
@@ -1371,8 +1416,18 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
                     const Text(
                       'LAN hosting is currently enabled for Windows desktop builds only.',
                     ),
+                  if (Platform.isWindows)
+                    TextButton(
+                      onPressed: _checkSyncNetwork,
+                      child: const Text('Check network'),
+                    ),
                   if (_syncRunning) ...[
                     const SizedBox(height: 8),
+                    const Text(
+                      'Use a trusted Private Wi-Fi network. If Windows blocks '
+                      'incoming sync, ask an administrator to configure the '
+                      'optional Private-network firewall rules.',
+                    ),
                     SelectableText(
                       'Client endpoint: https://${_selectedLanAddress ?? '<desktop-IPv4-address>'}:${LanSyncServer.port}/api/v1',
                     ),
@@ -2175,6 +2230,26 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
                   subtitle: Text(
                     'Version $_version • Local-first productivity app',
                   ),
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  leading: const Icon(Icons.system_update_alt),
+                  title: const Text('Check for signed Windows updates'),
+                  subtitle: const Text(
+                    'Compare the installer with SHA256SUMS.txt on its release page.',
+                  ),
+                  onTap: () async {
+                    final opened = await launchUrl(
+                      Uri.https(
+                        'github.com',
+                        '/maddocmad10/locus-planner/releases/latest',
+                      ),
+                      mode: LaunchMode.externalApplication,
+                    );
+                    if (!opened && mounted) {
+                      _message('Could not open the release page.');
+                    }
+                  },
                 ),
                 const Divider(height: 1),
                 ListTile(

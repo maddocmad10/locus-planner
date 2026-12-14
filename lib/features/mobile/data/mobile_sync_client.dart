@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:drift/drift.dart';
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
@@ -13,6 +14,7 @@ import '../../../core/db/app_database.dart';
 import '../../../core/services/attachments/attachment_images.dart';
 import '../../../core/services/attachments/attachment_store.dart';
 import '../../../core/services/attachments/attachment_types.dart';
+import '../../../core/services/error_log_service.dart';
 import '../../../core/services/lan_sync_server.dart';
 import '../../../core/services/sync_change_applier.dart';
 import '../../../core/services/sync_discovery.dart';
@@ -51,6 +53,14 @@ class _PushReceipt {
   final String? entityId;
 }
 
+class _SyncAuthorizationRequired implements Exception {
+  const _SyncAuthorizationRequired();
+
+  @override
+  String toString() =>
+      'Pair this phone with the desktop again to resume sync. Local edits are kept.';
+}
+
 class MobileSyncStatus {
   const MobileSyncStatus({
     required this.paired,
@@ -59,6 +69,7 @@ class MobileSyncStatus {
     this.needsRepair = false,
     this.peerId,
     this.epoch,
+    this.rotationWarning,
   });
   final bool paired;
   final String? host;
@@ -68,6 +79,7 @@ class MobileSyncStatus {
   /// and deliberately not taken from another peer's recorded exchange.
   final String? peerId;
   final String? epoch;
+  final String? rotationWarning;
 
   /// This phone paired with an earlier version that used plain HTTP. It has no
   /// pinned certificate, so it must pair again.
@@ -218,6 +230,8 @@ class MobileSyncClient {
       'with the desktop again, scanning the QR code in desktop Settings.';
   final SyncTokenStore _tokenStore;
   final DesktopLocator _locator;
+  String? _rotationWarning;
+  bool _authorizationRequired = false;
 
   Future<MobileSyncStatus> status() async {
     if (await _db.getSetting(AppDatabase.syncRebaseRequiredSettingKey) == '1') {
@@ -231,12 +245,13 @@ class MobileSyncClient {
     final hasCredentials = token != null && token.isNotEmpty && host != null;
     final paired = hasCredentials && pin != null;
     return MobileSyncStatus(
-      paired: paired,
-      needsRepair: hasCredentials && pin == null,
+      paired: paired && !_authorizationRequired,
+      needsRepair: hasCredentials && (pin == null || _authorizationRequired),
       host: host,
       lastSync: paired && last != null ? DateTime.tryParse(last) : null,
       peerId: paired ? prefs.getString(_peerIdKey) : null,
       epoch: paired ? prefs.getString(_epochKey) : null,
+      rotationWarning: paired ? _rotationWarning : null,
     );
   }
 
@@ -297,6 +312,8 @@ class MobileSyncClient {
       );
     }
     await _tokenStore.write(token);
+    _authorizationRequired = false;
+    _rotationWarning = null;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(
       _hostKey,
@@ -554,25 +571,44 @@ class MobileSyncClient {
     }
   }
 
-  Future<void> _maybeRotateToken(Uri host, SharedPreferences prefs) async {
-    final raw = prefs.getString(_tokenExpiryKey);
-    final expiry = raw == null ? null : DateTime.tryParse(raw);
-    if (expiry == null) return;
-    final remaining = expiry.difference(AppClock.now().toUtc());
-    if (remaining > const Duration(days: 14)) return;
+  Future<void> _maybeRotateToken(Uri host, Map<String, dynamic>? status) async {
+    final features = status?['features'];
+    if (features is! List ||
+        !features.contains(LanSyncServer.featureTokenConfirm)) {
+      return;
+    }
+    final issued = DateTime.tryParse('${status?['tokenIssuedAt']}');
+    final expires = DateTime.tryParse('${status?['tokenExpiresAt']}');
+    if (issued == null || expires == null) return;
+    final timeMs = status?['serverTimeMs'];
+    final now = timeMs is int
+        ? DateTime.fromMillisecondsSinceEpoch(timeMs, isUtc: true)
+        : AppClock.now().toUtc();
+    if (now.difference(issued) < const Duration(days: 60) &&
+        expires.difference(now) > const Duration(days: 14)) {
+      _rotationWarning = null;
+      return;
+    }
     try {
       final result = await _request(
         'POST',
         host.resolve('/api/v1/token/rotate'),
+        feature: LanSyncServer.featureTokenConfirm,
       );
       final token = result['token'];
-      if (token is String && token.isNotEmpty) {
-        await _tokenStore.write(token);
+      if (token is! String || token.isEmpty) {
+        throw const FormatException('Desktop returned no replacement token.');
       }
-      final next = result['tokenExpiresAt'];
-      if (next is String) await prefs.setString(_tokenExpiryKey, next);
-    } catch (_) {
-      // An older desktop has no rotation endpoint. Keep the current token.
+      await _tokenStore.write(token);
+      // The next authenticated request confirms the replacement.
+      _rotationWarning = null;
+    } on _SyncAuthorizationRequired {
+      rethrow;
+    } on Exception catch (error, stack) {
+      _rotationWarning = error is PlatformException
+          ? 'Could not save the new sync credential. Check secure storage.'
+          : 'Could not renew the sync credential. Locus will retry next sync.';
+      await ErrorLogService.log(error, stack);
     }
   }
 
@@ -587,8 +623,6 @@ class MobileSyncClient {
       throw StateError(_needsRepairMessage);
     }
     final host = _normalizeHost(hostText);
-    await _maybeRotateToken(host, prefs);
-
     final status = await _serverStatus(host);
     final deviceId = await _db.ensureDeviceIdentity();
     final receiptStore = SyncReceiptStore(_db);
@@ -607,6 +641,7 @@ class MobileSyncClient {
         'before syncing; local work is kept.',
       );
     }
+    await _maybeRotateToken(host, status);
 
     // Capabilities belong to this exact peer/epoch. A missing status route is
     // recorded as unknown, not as a peer without features.
@@ -2349,6 +2384,7 @@ class MobileSyncClient {
     Map<String, dynamic>? body,
     bool authenticated = true,
     String? pin,
+    String? feature,
   }) async {
     final prefs = await SharedPreferences.getInstance();
     final pinned = pin ?? prefs.getString(_pinKey);
@@ -2359,6 +2395,9 @@ class MobileSyncClient {
           .openUrl(method, uri)
           .timeout(const Duration(seconds: 12));
       request.headers.set(HttpHeaders.acceptHeader, 'application/json');
+      if (feature != null) {
+        request.headers.set(LanSyncServer.featuresHeader, feature);
+      }
       if (body != null) request.headers.contentType = ContentType.json;
       if (authenticated) {
         final token = await _tokenStore.read();
@@ -2389,6 +2428,10 @@ class MobileSyncClient {
             'resync_required',
           }.contains(decoded['error'])) {
         throw SyncResyncRequired('${decoded['error']}');
+      }
+      if (response.statusCode == HttpStatus.unauthorized && authenticated) {
+        _authorizationRequired = true;
+        throw const _SyncAuthorizationRequired();
       }
       if (response.statusCode < 200 || response.statusCode >= 300) {
         final message = decoded is Map

@@ -50,9 +50,8 @@ Future<void> main(List<String> args) async {
       .firstWhere((arg) => true, orElse: () => null);
   final startInBackground = args.contains('--background');
 
-  // E0 gate: live encryption is off unless the release environment turns it
-  // on. Automatic plaintext conversion has its own LOCUS_DB_MIGRATION switch.
-  // The connection factory then owns key, identity and recovery rules.
+  // Release builds always encrypt. Automatic plaintext conversion has its
+  // own LOCUS_DB_MIGRATION switch.
   DatabaseSecurity.configureFromEnvironment();
 
   // Native SQLite3MultipleCiphers is not a pub package, so register its
@@ -85,6 +84,9 @@ Future<void> main(List<String> args) async {
 
   final instanceResult = await _singleInstanceService.acquire(
     activationUri: initialUri,
+    directory: DatabaseSecurity.current.searchLegacyDirectories
+        ? null
+        : DatabaseSecurity.current.dataDirectory,
   );
   if (instanceResult == SingleInstanceResult.alreadyRunning) {
     exit(0);
@@ -154,6 +156,7 @@ Future<void> main(List<String> args) async {
       UncontrolledProviderScope(container: container, child: const LocusApp()),
     );
     _signalSmokeReadyAfterFirstFrame();
+    if (!DatabaseSecurity.current.searchLegacyDirectories) return;
     if (initialUri != null) {
       unawaited(_handleActivation(container, windowService, initialUri));
     }

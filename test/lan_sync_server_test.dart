@@ -879,7 +879,7 @@ void main() {
   });
 
   test('a new pairing code resets the failed-attempt lockout', () async {
-    for (var i = 0; i < 20; i++) {
+    for (var i = 0; i < 5; i++) {
       final response = await request(
         'POST',
         '/api/v1/pairing/exchange',
@@ -914,6 +914,51 @@ void main() {
     );
     expect(paired['status'], HttpStatus.ok);
   });
+
+  test(
+    'lost rotation replies preserve the current token until confirmation',
+    () async {
+      var now = DateTime.utc(2026, 12, 14);
+      AppClock.now = () => now;
+      final paired = await request(
+        'POST',
+        '/api/v1/pairing/exchange',
+        body: {
+          'code': server.pairingCode,
+          'deviceId': 'phone',
+          'name': 'Phone',
+        },
+      );
+      final original = paired['body']['token'] as String;
+      Future<Map<String, dynamic>> rotate() => request(
+        'POST',
+        '/api/v1/token/rotate',
+        headers: {
+          HttpHeaders.authorizationHeader: 'Bearer $original',
+          LanSyncServer.featuresHeader: LanSyncServer.featureTokenConfirm,
+        },
+      );
+      Future<Map<String, dynamic>> status(String token) => request(
+        'GET',
+        '/api/v1/status',
+        headers: {HttpHeaders.authorizationHeader: 'Bearer $token'},
+      );
+      final lostReply = await rotate();
+      expect(lostReply['status'], 200);
+      now = now.add(const Duration(days: 1));
+      expect((await status(original))['status'], 200);
+      final retry = await rotate();
+      expect(retry['status'], 200);
+      expect(
+        (await status(lostReply['body']['token'] as String))['status'],
+        401,
+      );
+      final confirmed = await status(retry['body']['token'] as String);
+      expect(confirmed['status'], 200);
+      expect(DateTime.parse(confirmed['body']['tokenIssuedAt'] as String), now);
+      expect((await status(original))['status'], 401);
+    },
+  );
 
   test('pairing again replaces the old token of the same device', () async {
     final oldToken = await pairForTest('returning-phone');

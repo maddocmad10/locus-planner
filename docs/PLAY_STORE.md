@@ -1,5 +1,12 @@
 # Play Store release and exact-alarm policy
 
+Base the privacy policy and Data Safety answers on the distributed build.
+Paired sync exchanges selected planner data and attachment bytes over the
+local network. Optional desktop calendar subscriptions make HTTPS requests
+to feed providers chosen by the user. Export, diagnostic sharing and the
+support link let users choose where to transmit files or information.
+Verify the developer account's closed-test requirements in Play Console.
+
 This is the operational checklist for the Android companion. Locus is
 offline-only: no planner data is sent to any service, and there is no account.
 

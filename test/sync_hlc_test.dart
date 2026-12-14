@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:drift/drift.dart';
 import 'package:drift/native.dart';
@@ -143,6 +144,79 @@ void scheduleMergeTests() {
 }
 
 void main() {
+  test('three replicas converge after concurrent edits and replay', () async {
+    final replicas = [
+      await _db('desktop'),
+      await _db('phone-a'),
+      await _db('phone-b'),
+    ];
+    for (final replica in replicas) {
+      addTearDown(replica.close);
+    }
+    final appliers = replicas.map(SyncChangeApplier.new).toList();
+    const seedCount = int.fromEnvironment(
+      'LOCUS_SYNC_SEEDS',
+      defaultValue: 200,
+    );
+    for (var seed = 0; seed < seedCount; seed++) {
+      final random = Random(seed);
+      final id = 'seed-$seed';
+      await replicas.first
+          .into(replicas.first.todoItems)
+          .insert(
+            TodoItemsCompanion.insert(
+              id: id,
+              title: 'initial',
+              createdAt: DateTime.now(),
+            ),
+          );
+      Future<Map<String, dynamic>> capture(AppDatabase db) async => {
+        ...await _lastPayload(db),
+        'entityType': 'todo',
+        'entityId': id,
+        'operation': 'upsert',
+      };
+
+      final initial = await capture(replicas.first);
+      for (final applier in appliers.skip(1)) {
+        await applier.apply([initial]);
+      }
+      final edits = [
+        TodoItemsCompanion(title: Value('title-$seed')),
+        TodoItemsCompanion(notes: Value('notes-$seed')),
+        TodoItemsCompanion(priority: Value(1 + random.nextInt(3))),
+      ]..shuffle(random);
+      final changes = <Map<String, dynamic>>[];
+      for (var i = 0; i < replicas.length; i++) {
+        final db = replicas[i];
+        await (db.update(
+          db.todoItems,
+        )..where((row) => row.id.equals(id))).write(edits[i]);
+        changes.add(await capture(db));
+      }
+      for (var i = 0; i < replicas.length; i++) {
+        final delivery = [...changes, changes[random.nextInt(changes.length)]]
+          ..shuffle(random);
+        for (final message in delivery) {
+          await appliers[i].apply([message]);
+        }
+        final row = (await replicas[i].getTodoItem(id))!;
+        expect(row.title, 'title-$seed', reason: 'seed $seed, replica $i');
+        expect(row.notes, 'notes-$seed', reason: 'seed $seed, replica $i');
+        expect(
+          row.priority,
+          edits.firstWhere((edit) => edit.priority.present).priority.value,
+          reason: 'seed $seed, replica $i',
+        );
+      }
+    }
+    for (final replica in replicas) {
+      expect(
+        await replica.customSelect('PRAGMA foreign_key_check').get(),
+        isEmpty,
+      );
+    }
+  });
   scheduleMergeTests();
   test(
     'an equal-clock winner remains replayable after its reply is lost',

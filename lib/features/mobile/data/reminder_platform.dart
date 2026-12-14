@@ -12,6 +12,7 @@ class ReminderCapabilities {
     this.notificationsAllowed = true,
     this.exactAlarmsAllowed = true,
     this.exactAlarmsEnabled = true,
+    this.needsRefresh = false,
   });
 
   /// False when there is no Android reminder support behind the channel (other
@@ -29,6 +30,7 @@ class ReminderCapabilities {
   /// [exactAlarmsAllowed]; this lets the user choose approximate reminders
   /// even when the OS permits exact ones.
   final bool exactAlarmsEnabled;
+  final bool needsRefresh;
 
   bool get exactTimingActive => exactAlarmsAllowed && exactAlarmsEnabled;
 
@@ -38,7 +40,10 @@ class ReminderCapabilities {
 /// The Android side of event reminders: alarms and notifications.
 abstract interface class ReminderPlatform {
   /// Replaces every pending reminder with [reminders].
-  Future<void> replaceAll(List<PlannedReminder> reminders);
+  Future<void> replaceAll(
+    List<PlannedReminder> reminders, {
+    DateTime? refreshBy,
+  });
 
   Future<void> cancelAll();
 
@@ -110,10 +115,13 @@ class MethodChannelReminderPlatform implements ReminderPlatform {
   }
 
   @override
-  Future<void> replaceAll(List<PlannedReminder> reminders) =>
-      _channel.invokeMethod<void>('replaceAll', {
-        'reminders': [for (final reminder in reminders) reminder.toMap()],
-      });
+  Future<void> replaceAll(
+    List<PlannedReminder> reminders, {
+    DateTime? refreshBy,
+  }) => _channel.invokeMethod<void>('replaceAll', {
+    'reminders': [for (final reminder in reminders) reminder.toMap()],
+        if (refreshBy != null) 'refreshBy': refreshBy.millisecondsSinceEpoch,
+  });
 
   @override
   Future<void> cancelAll() => _channel.invokeMethod<void>('cancelAll');
@@ -145,6 +153,7 @@ class MethodChannelReminderPlatform implements ReminderPlatform {
         notificationsAllowed: result['notificationsAllowed'] != false,
         exactAlarmsAllowed: result['exactAlarmsAllowed'] != false,
         exactAlarmsEnabled: result['exactAlarmsEnabled'] != false,
+        needsRefresh: result['needsRefresh'] == true,
       );
     } on MissingPluginException {
       return ReminderCapabilities.unsupported;

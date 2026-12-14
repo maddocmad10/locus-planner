@@ -1,3 +1,6 @@
+@Timeout(Duration(minutes: 3))
+library;
+
 import 'dart:convert';
 
 import 'package:drift/drift.dart' show Value;
@@ -53,7 +56,7 @@ void main() {
     expect(envelope['format'], EncryptedDiaryService.format);
     expect(envelope['cipher'], 'AES-256-GCM');
     expect((envelope['kdf'] as Map)['algorithm'], 'PBKDF2-HMAC-SHA256');
-    expect((envelope['kdf'] as Map)['iterations'], 210000);
+    expect((envelope['kdf'] as Map)['iterations'], 600000);
     expect(base64Decode(envelope['nonce'] as String), hasLength(12));
 
     await db.delete(db.diaryEntries).go();

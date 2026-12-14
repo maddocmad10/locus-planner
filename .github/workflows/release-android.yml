@@ -32,10 +32,13 @@ jobs:
       - name: Validate tag matches pubspec version
         run: |
           APP_VERSION=$(sed -n 's/^version: \([^+]*\).*/\1/p' pubspec.yaml)
-          test "v$APP_VERSION" = "$GITHUB_REF_NAME" || {
+          BASE="v$APP_VERSION"
+          RC_SUFFIX="${GITHUB_REF_NAME#"$BASE"}"
+          if [[ "$GITHUB_REF_NAME" != "$BASE" &&
+                ( "$GITHUB_REF_NAME" != "$BASE"* || ! "$RC_SUFFIX" =~ ^-rc[1-9][0-9]*$ ) ]]; then
             echo "Tag $GITHUB_REF_NAME does not match pubspec version $APP_VERSION" >&2
             exit 1
-          }
+          fi
       - name: Check UTF-8 and mojibake
         run: dart tool/check_encoding.dart
       - name: Validate, test and build unsigned release bundle

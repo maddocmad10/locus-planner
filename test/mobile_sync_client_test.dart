@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:drift/drift.dart' show Variable;
 import 'package:drift/native.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:locus_planner/core/db/app_database.dart';
 import 'package:locus_planner/core/services/lan_sync_server.dart';
@@ -12,6 +13,7 @@ import 'package:locus_planner/core/services/sync_discovery.dart';
 import 'package:locus_planner/core/services/sync_change_applier.dart';
 import 'package:locus_planner/core/services/sync_receipt_store.dart';
 import 'package:locus_planner/core/utils/diary_merge.dart';
+import 'package:locus_planner/core/utils/app_clock.dart';
 import 'package:locus_planner/features/mobile/data/mobile_sync_client.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -19,12 +21,16 @@ import 'helpers/test_tls_identity.dart';
 
 class _MemoryTokenStore implements SyncTokenStore {
   String? token;
+  bool failWrite = false;
 
   @override
   Future<String?> read() async => token;
 
   @override
-  Future<void> write(String value) async => token = value;
+  Future<void> write(String value) async {
+    if (failWrite) throw PlatformException(code: 'write_failed');
+    token = value;
+  }
 
   @override
   Future<void> delete() async => token = null;
@@ -84,6 +90,25 @@ void main() {
     code: server.pairingCode!,
     fingerprint: server.fingerprint!,
   );
+
+  test('credential renewal retries after secure storage fails', () async {
+    final originalClock = AppClock.now;
+    var now = DateTime.utc(2026, 12, 14);
+    AppClock.now = () => now;
+    addTearDown(() => AppClock.now = originalClock);
+    await pair();
+    final oldToken = tokens.token;
+    now = now.add(const Duration(days: 61));
+    tokens.failWrite = true;
+    await client.syncNow();
+    expect(tokens.token, oldToken);
+    expect((await client.status()).rotationWarning, contains('secure storage'));
+    tokens.failWrite = false;
+    await client.syncNow();
+    expect(tokens.token, isNot(oldToken));
+    expect((await client.status()).rotationWarning, isNull);
+    expect((await client.status()).paired, isTrue);
+  });
 
   test('a stalled JSON response releases sync for the next attempt', () async {
     await pair();
@@ -869,7 +894,13 @@ void main() {
     final deviceId = await phone.ensureDeviceIdentity();
     await server.revokeDevice(deviceId);
 
-    await expectLater(client.syncNow(), throwsA(isA<HttpException>()));
+    await expectLater(
+      client.syncNow(),
+      throwsA(
+        predicate((Object error) => '$error'.contains('Pair this phone')),
+      ),
+    );
+    expect((await client.status()).needsRepair, isTrue);
   });
 
   Future<void> pointAt(String savedHost) async {

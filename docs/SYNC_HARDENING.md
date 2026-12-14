@@ -75,21 +75,22 @@ below the horizon" rule is not wired into `MobileSyncClient` yet.
 after 30 days. The Settings Activity/Conflicts panel and Restore-mine action
 are still pending.
 
-### Token lifetime (S6, partial)
+### Token lifetime and pairing limits
 
 Paired clients carry `tokenIssuedAt`, `tokenExpiresAt`, `lastSeenAt` and
-`lastSeenIp`. Authentication slides a 90-day expiry, returns
-`401 token_expired`, and `POST /api/v1/token/rotate` issues a new token while
-keeping the previous one valid for five minutes. The phone rotates when fewer
-than 14 days remain. Per-IP exponential pairing backoff is still pending.
+`lastSeenIp`. Successful authentication slides a 90-day expiry. Peers that
+advertise `token-confirm-v1` renew at 60 days of age or with 14 days left.
+The current credential remains valid while the replacement is pending.
+First use promotes the securely stored replacement and invalidates the old
+credential. Older paired clients still use the five-minute overlap.
+Pairing limits are per address, with a separate ceiling for each live code
+and a cap on simultaneous pairing requests.
 
 ## Not yet implemented
 
 - Returning-phone tombstone-horizon resync rule (S3).
 - Settings Activity/Conflicts UI and Restore-mine (S4).
-- Per-IP pairing backoff; token-expiry grace retry on the phone (S6).
-- Bluetooth RFCOMM transport (1.8), Windows closed-app reminders/presence
-  (1.7), Linux (1.9) and iOS (2.0).
+- Bluetooth RFCOMM transport (1.8), Linux (1.9) and iOS (2.0).
 
 ## Tests
 

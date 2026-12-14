@@ -14,7 +14,10 @@ class FakeReminderPlatform implements ReminderPlatform {
   );
 
   @override
-  Future<void> replaceAll(List<PlannedReminder> reminders) async {
+  Future<void> replaceAll(
+    List<PlannedReminder> reminders, {
+    DateTime? refreshBy,
+  }) async {
     // Yield, as a real channel call would, so overlapping calls are possible.
     await Future<void>.delayed(Duration.zero);
     if (failing) throw StateError('platform unavailable');

@@ -316,6 +316,11 @@ class _SyncScreenState extends ConsumerState<_SyncScreen> {
                     ),
                 ],
                 const SizedBox(height: 16),
+                if (status?.rotationWarning case final warning?)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 12),
+                    child: Text('Needs attention. $warning'),
+                  ),
                 if (status?.needsRepair == true)
                   Padding(
                     padding: const EdgeInsets.only(bottom: 12),

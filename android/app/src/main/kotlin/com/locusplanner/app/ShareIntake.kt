@@ -3,6 +3,7 @@ package com.locusplanner.app
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Parcelable
 import android.os.Handler
 import android.os.Looper
 import android.provider.OpenableColumns
@@ -80,8 +81,8 @@ object ShareIntake {
         id: String,
         dir: File,
     ): JSONObject? {
-        val subject = intent.getStringExtra(Intent.EXTRA_SUBJECT)?.trim().orEmpty()
-        val extraText = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
+        val subject = intent.getCharSequenceExtra(Intent.EXTRA_SUBJECT)?.toString()?.trim().orEmpty()
+        val extraText = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.trim().orEmpty()
         val clipTexts = mutableListOf<String>()
         val uris = LinkedHashSet<Uri>()
 
@@ -95,7 +96,12 @@ object ShareIntake {
             }
         }
         @Suppress("DEPRECATION")
-        intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)?.let(uris::add)
+        if (intent.action == Intent.ACTION_SEND_MULTIPLE) {
+            intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
+                ?.filterIsInstance<Uri>()?.let(uris::addAll)
+        } else {
+            (intent.getParcelableExtra<Parcelable>(Intent.EXTRA_STREAM) as? Uri)?.let(uris::add)
+        }
 
         val allText = buildList {
             if (subject.isNotEmpty()) add(subject)
@@ -106,23 +112,31 @@ object ShareIntake {
         val files = JSONArray()
         val rejected = JSONArray()
         for ((ordinal, uri) in uris.withIndex()) {
-            val mime = context.contentResolver.getType(uri)
-                ?: intent.type
-                ?: "application/octet-stream"
-            val name = queryDisplayName(context, uri) ?: "shared-file"
-            if (ordinal >= MAX_FILES) {
+            val reason = when {
+                ordinal >= MAX_FILES -> "too_many_files"
+                !canReadSharedUri(context, uri) -> "unsupported_uri"
+                else -> null
+            }
+            if (reason != null) {
                 rejected.put(
                     JSONObject()
-                        .put("name", name)
-                        .put("mimeType", mime)
+                        .put("name", "shared-file")
+                        .put("mimeType", intent.type ?: "application/octet-stream")
                         .put("ordinal", ordinal)
-                        .put("reason", "More than $MAX_FILES files were shared")
-                        .put("reasonCode", "too_many_files")
+                        .put("reason", if (reason == "too_many_files") {
+                            "More than $MAX_FILES files were shared"
+                        } else {
+                            "The share must come from another app's content provider"
+                        })
+                        .put("reasonCode", reason)
                         .put("retryable", false)
                         .put("status", "rejected"),
                 )
                 continue
             }
+            val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull()
+                ?: intent.type ?: "application/octet-stream"
+            val name = queryDisplayName(context, uri) ?: "shared-file"
             val safe = name
                 .replace(Regex("[^A-Za-z0-9._-]"), "_")
                 .take(80)
@@ -193,6 +207,20 @@ object ShareIntake {
     /// Copies one content URI, distinguishing an unreadable source from a file
     /// over the 25 MB limit and from a full/interrupted destination. The Dart
     /// importer turns the code into a durable retryable or rejected outcome.
+    internal fun canReadSharedUri(context: Context, uri: Uri): Boolean {
+        if (uri.scheme != "content") return false
+        val authority = uri.authority ?: return false
+        @Suppress("DEPRECATION")
+        val provider = context.packageManager.resolveContentProvider(authority, 0)
+        if (provider != null &&
+            (provider.packageName == context.packageName ||
+                provider.applicationInfo.uid == context.applicationInfo.uid)
+        ) return false
+        // A URI grant can make provider content accessible without normal
+        // package visibility. The resolver still enforces the read grant.
+        return !authority.contains('@')
+    }
+
     private fun copyWithLimit(
         context: Context,
         uri: Uri,

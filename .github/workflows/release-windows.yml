@@ -61,7 +61,12 @@ jobs:
         run: |
           $raw = (Select-String -Path pubspec.yaml -Pattern '^version:\s*(\S+)' ).Matches.Groups[1].Value
           $appVersion = $raw.Split('+')[0]
-          if ("v$appVersion" -ne "$env:GITHUB_REF_NAME") { throw "Tag $env:GITHUB_REF_NAME does not match pubspec version $appVersion" }
+          $baseTag = "v$appVersion"
+          $isCandidate = $env:GITHUB_REF_NAME -cmatch ('^' + [regex]::Escape($baseTag) + '-rc[1-9][0-9]*$')
+          if ($env:GITHUB_REF_NAME -cne $baseTag -and !$isCandidate) {
+            throw "Tag $env:GITHUB_REF_NAME does not match pubspec version $appVersion"
+          }
+          "LOCUS_IS_CANDIDATE=$($isCandidate.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_ENV -Append
           "LOCUS_VERSION=$appVersion" | Out-File -FilePath $env:GITHUB_ENV -Append
           $lines = Get-Content CHANGELOG.md
           $heading = "## [$appVersion]"
@@ -78,48 +83,9 @@ jobs:
           if (-not ($body -join "`n").Trim()) { throw "CHANGELOG section $appVersion is empty." }
           $body | Set-Content -Path release-notes.md
           "RELEASE_NOTES_PATH=release-notes.md" | Out-File -FilePath $env:GITHUB_ENV -Append
-      - run: flutter pub get --enforce-lockfile
-      - run: dart run build_runner build --delete-conflicting-outputs
-      - run: >-
-          flutter build windows --release
-          --dart-define=LOCUS_DB_ENCRYPTION=true
-          --dart-define=LOCUS_SUPPORT_EMAIL=$env:LOCUS_SUPPORT_EMAIL
-          --dart-define=LOCUS_PRIVACY_URL=$env:LOCUS_PRIVACY_URL
-          --obfuscate --split-debug-info=build/symbols/windows
-      - name: Verify the Windows SQLite3MultipleCiphers bundle
-        run: >-
-          dart tool/verify_release_bundle.dart --platform=windows
-          --path=build/windows/x64/runner/Release
-          --support-email="$env:LOCUS_SUPPORT_EMAIL"
-          --privacy-url="$env:LOCUS_PRIVACY_URL"
-      - name: Smoke test release executable
+      - name: Build and smoke test release executable
         shell: pwsh
-        run: |
-          $exe = Resolve-Path 'build/windows/x64/runner/Release/locus_planner.exe'
-          $temp = Join-Path $env:RUNNER_TEMP 'locus-smoke-appdata'
-          New-Item -ItemType Directory -Force -Path $temp | Out-Null
-          $env:APPDATA = $temp
-          $env:LOCALAPPDATA = $temp
-          $readyFile = Join-Path $temp 'planner-startup.ready'
-          Remove-Item $readyFile -Force -ErrorAction SilentlyContinue
-          $env:LOCUS_SMOKE_READY_FILE = $readyFile
-          $proc = Start-Process -FilePath $exe.Path -PassThru
-          try {
-            $deadline = (Get-Date).AddSeconds(60)
-            $ready = $false
-            while ((Get-Date) -lt $deadline) {
-              Start-Sleep -Milliseconds 500
-              $proc.Refresh()
-              if ($proc.HasExited) { throw "Application exited early with code $($proc.ExitCode)" }
-              if ($proc.MainWindowHandle -ne 0 -and (Test-Path $readyFile)) { $ready = $true; break }
-            }
-            if (-not $ready) { throw 'Planner did not render its first frame within 60 seconds' }
-          } finally {
-            if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
-          }
-          $db = Get-ChildItem $temp -Recurse -Filter locus_planner.db -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $db) { throw 'Smoke test did not create locus_planner.db' }
-          dart tool/verify_release_bundle.dart "--database=$($db.FullName)"
+        run: ./tool/build_windows_release.ps1
       - name: Encrypt private debug symbols
         shell: bash
         env:
@@ -166,10 +132,21 @@ jobs:
           Copy-Item 'build/windows/x64/runner/Release/*' 'dist/LocusPlanner/' -Recurse -Force
           Compress-Archive -Path 'dist/LocusPlanner/*' -DestinationPath "dist/LocusPlanner-${env:LOCUS_VERSION}-windows-x64.zip"
       - name: Build Inno Setup installer
+        env:
+          LOCUS_WINDOWS_PUBLISHER: ${{ vars.LOCUS_WINDOWS_PUBLISHER }}
         shell: pwsh
         run: |
-          choco install innosetup --no-progress -y
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "installer\LocusPlanner.iss"
+          if (-not $env:LOCUS_WINDOWS_PUBLISHER) { throw 'Configure LOCUS_WINDOWS_PUBLISHER in repository variables.' }
+          $setup = Join-Path $env:RUNNER_TEMP 'innosetup-6.7.4.exe'
+          Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe' -OutFile $setup
+          $sig = Get-AuthenticodeSignature -FilePath $setup
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.GetNameInfo('SimpleName', $false) -ne 'Pyrsys B.V.') {
+            throw 'Inno Setup publisher signature verification failed.'
+          }
+          $compilerDir = Join-Path $env:RUNNER_TEMP 'inno-compiler'
+          $install = Start-Process -FilePath $setup -WindowStyle Hidden -ArgumentList @('/CURRENTUSER', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/NOICONS', "/DIR=`"$compilerDir`"") -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw 'Inno Setup installation failed.' }
+          & (Join-Path $compilerDir 'ISCC.exe') 'installer/LocusPlanner.iss'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Sign installer
         env:
@@ -214,28 +191,46 @@ jobs:
         run: |
           $installer = Resolve-Path "dist/LocusPlanner-Setup-$env:LOCUS_VERSION.exe"
           $installDir = Join-Path $env:RUNNER_TEMP 'LocusPlanner-Installer-Smoke'
-          $process = Start-Process -FilePath $installer.Path -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$installDir`"") -Wait -PassThru
+          $process = Start-Process -FilePath $installer.Path -ArgumentList @('/ALLUSERS', '/TASKS=privatefirewall', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$installDir`"") -Wait -PassThru
           if ($process.ExitCode -ne 0) { throw "Installer failed with exit code $($process.ExitCode)" }
           $installedExe = Join-Path $installDir 'locus_planner.exe'
           if (-not (Test-Path $installedExe)) { throw 'Installed executable was not found' }
+          $firewallNames = @('Locus Planner LAN sync TCP', 'Locus Planner LAN sync UDP')
+          foreach ($ruleName in $firewallNames) {
+            $rule = Get-NetFirewallRule -DisplayName $ruleName -ErrorAction Stop
+            $address = $rule | Get-NetFirewallAddressFilter
+            $program = $rule | Get-NetFirewallApplicationFilter
+            if ($rule.Profile -ne 'Private' -or $address.RemoteAddress -ne 'LocalSubnet' -or $program.Program -ne $installedExe) {
+              throw "Unexpected firewall scope for $ruleName"
+            }
+          }
           $env:APPDATA = Join-Path $env:RUNNER_TEMP 'locus-installer-appdata'
           $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'locus-installer-localappdata'
           New-Item -ItemType Directory -Force -Path $env:APPDATA, $env:LOCALAPPDATA | Out-Null
-          $app = Start-Process -FilePath $installedExe -PassThru
+          $env:LOCUS_SMOKE_READY_FILE = Join-Path $env:LOCALAPPDATA 'planner.ready'
+          $app = Start-Process -FilePath $installedExe -WindowStyle Hidden -PassThru
           try {
-            Start-Sleep -Seconds 5
-            $app.Refresh()
-            if ($app.HasExited) { throw "Installed application exited early with code $($app.ExitCode)" }
+            $deadline = [DateTime]::UtcNow.AddSeconds(60)
+            while (!(Test-Path -LiteralPath $env:LOCUS_SMOKE_READY_FILE)) {
+              if ($app.HasExited) { throw "Installed application exited early with code $($app.ExitCode)" }
+              if ([DateTime]::UtcNow -gt $deadline) { throw 'Installed planner did not start.' }
+              Start-Sleep -Milliseconds 250
+            }
           } finally {
             if (-not $app.HasExited) { Stop-Process -Id $app.Id -Force }
           }
           $uninstaller = Join-Path $installDir 'unins000.exe'
           if (-not (Test-Path $uninstaller)) { throw 'Uninstaller was not found' }
-          $uninstall = Start-Process -FilePath $uninstaller -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -Wait -PassThru
+          $uninstall = Start-Process -FilePath $uninstaller -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -WindowStyle Hidden -Wait -PassThru
           if ($uninstall.ExitCode -ne 0) { throw "Uninstaller failed with exit code $($uninstall.ExitCode)" }
           if (Test-Path $installedExe) { throw 'Installed files remain after uninstall' }
+          if (Get-NetFirewallRule -DisplayName $firewallNames -ErrorAction SilentlyContinue) {
+            throw 'Device sync firewall rules remain after uninstall.'
+          }
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
+          draft: ${{ env.LOCUS_IS_CANDIDATE == 'true' }}
+          prerelease: ${{ env.LOCUS_IS_CANDIDATE == 'true' }}
           generate_release_notes: false
           body_path: release-notes.md
           files: |

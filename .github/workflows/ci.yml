@@ -2,7 +2,7 @@ name: Locus CI
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, feature/android ]
   pull_request:
     branches: [ main ]
 
@@ -76,6 +76,11 @@ jobs:
           flutter build apk --release
           --dart-define=LOCUS_DB_ENCRYPTION=true
           --obfuscate --split-debug-info=build/symbols/android
+      - name: Run Android JVM tests
+        working-directory: android
+        run: |
+          bash gradlew :app:testDebugUnitTest
+          test -n "$(find ../build/app -path '*/test-results/testDebugUnitTest/TEST-*.xml' -print)"
       - name: Build debug-signed release AAB (build check only)
         env:
           LOCUS_ALLOW_DEBUG_SIGNING: 'true'
@@ -87,6 +92,8 @@ jobs:
         run: |
           dart tool/verify_release_bundle.dart --platform=android --path=build/app/outputs/flutter-apk/app-release.apk
           dart tool/verify_release_bundle.dart --platform=android --path=build/app/outputs/bundle/release/app-release.aab
+          zipalign="$(find "$ANDROID_HOME/build-tools" -name zipalign | sort -V | tail -1)"
+          "$zipalign" -c -P 16 4 build/app/outputs/flutter-apk/app-release.apk
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: locus-android-apk
@@ -114,36 +121,7 @@ jobs:
       - run: dart run build_runner build --delete-conflicting-outputs
       - run: >-
           flutter build windows --release
-          --dart-define=LOCUS_DB_ENCRYPTION=true
           --obfuscate --split-debug-info=build/symbols/windows
-      - name: Verify the Windows SQLite3MultipleCiphers bundle
-        run: dart tool/verify_release_bundle.dart --platform=windows --path=build/windows/x64/runner/Release
-
-      - name: Smoke test Windows release executable
+      - name: Verify Windows bundle and encryption on first launch
         shell: pwsh
-        run: |
-          $exe = Resolve-Path 'build/windows/x64/runner/Release/locus_planner.exe'
-          $temp = Join-Path $env:RUNNER_TEMP 'locus-smoke-appdata'
-          New-Item -ItemType Directory -Force -Path $temp | Out-Null
-          $env:APPDATA = $temp
-          $env:LOCALAPPDATA = $temp
-          $readyFile = Join-Path $temp 'planner-startup.ready'
-          Remove-Item $readyFile -Force -ErrorAction SilentlyContinue
-          $env:LOCUS_SMOKE_READY_FILE = $readyFile
-          $proc = Start-Process -FilePath $exe.Path -PassThru
-          try {
-            $deadline = (Get-Date).AddSeconds(60)
-            $ready = $false
-            while ((Get-Date) -lt $deadline) {
-              Start-Sleep -Milliseconds 500
-              $proc.Refresh()
-              if ($proc.HasExited) { throw "Application exited early with code $($proc.ExitCode)" }
-              if ($proc.MainWindowHandle -ne 0 -and (Test-Path $readyFile)) { $ready = $true; break }
-            }
-            if (-not $ready) { throw 'Planner did not render its first frame within 60 seconds' }
-          } finally {
-            if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
-          }
-          $db = Get-ChildItem $temp -Recurse -Filter locus_planner.db -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $db) { throw 'Smoke test did not create locus_planner.db' }
-          dart tool/verify_release_bundle.dart "--database=$($db.FullName)"
+        run: ./tool/build_windows_release.ps1 -SmokeOnly

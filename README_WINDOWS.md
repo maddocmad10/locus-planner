@@ -32,7 +32,17 @@ Output: `build/windows/x64/runner/Release/locus_planner.exe` plus its `data` fol
 
 For end-user distribution, use the tagged Windows Release workflow. It builds a ZIP and an Inno Setup installer, runs a process-level smoke test, and publishes SHA-256 checksums. Do not run `flutter pub add msix` on a consumer machine; installer configuration is maintained in `installer/LocusPlanner.iss`.
 
-To build the installer locally, first build the Windows release and stage the complete `build/windows/x64/runner/Release` directory into `dist/LocusPlanner`, then compile `installer/LocusPlanner.iss` with Inno Setup 6. Set `LOCUS_VERSION` to the version you are packaging.
+Set `LOCUS_SUPPORT_EMAIL` and `LOCUS_PRIVACY_URL`, then run
+`pwsh -File tool/build_windows_release.ps1` to build, verify and smoke-test
+the release with a fresh encrypted profile. To build the installer locally,
+stage the complete release directory in `dist/LocusPlanner`, set
+`LOCUS_VERSION` and `LOCUS_WINDOWS_PUBLISHER`, then compile
+`installer/LocusPlanner.iss` with Inno Setup 6.
+
+Install per user by default. A user with administrator access can choose an
+all-users install and opt into inbound device-sync rules for Private networks
+and the local subnet. Device Sync settings can report the active profiles
+and matching firewall entries.
 
 ## 6. Android companion app
 

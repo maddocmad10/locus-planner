@@ -224,9 +224,9 @@ decision changes.
 - **B3. Camera:** implemented. Android shows **Take photo** via `image_picker`
   and then applies the standard image pipeline.
 - **B4. Share intake:** implemented. `MainActivity` handles `ACTION_SEND` and
-  `ACTION_SEND_MULTIPLE`, copies each URI into `cacheDir/shared` and hands only
-  those app-private paths to Dart; `_importSharedFiles` creates a task and
-  attaches the files. Unreadable items are skipped individually.
+  `ACTION_SEND_MULTIPLE`. Accepted files are staged under the app-private
+  `share_intake/<uuid>` directory. Dart imports the batch and reports rejected
+  or unreadable items separately.
 - **B5. Standalone-line images:** kept. Mixed inline text/image rendering
   remains out of scope.
 - **B6. Mobile search:** implemented as a mobile search page matching task
@@ -254,11 +254,8 @@ decision changes.
 
 ## Section C: recovery decisions
 
-Recorded: 2026-11-19. Source: Phase C — Recovery implementation in
-`schema1.docx`. Phase C services (`recovery_package_service`,
-`database_recovery_service`, `logical_restore_service`, `restore_journal`,
-`sync_restore_coordinator`) are not implemented yet; this section records the
-choices to build against.
+The recovery and logical restore paths implement these decisions. See
+`LAUNCH_ACCEPTANCE.md` for installed-candidate acceptance.
 
 ### C1. Sync rebase after logical restore
 

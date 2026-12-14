@@ -79,7 +79,7 @@ class LocusArchiveService {
 
   static const format = 'locus.archive';
   static const version = 1;
-  static const iterations = 210000;
+  static const iterations = 600000;
   static const maxManifestBytes = 64 * 1024 * 1024;
   static const maxBlobCount = 100000;
   static const chunkSize = 64 * 1024;
@@ -230,7 +230,11 @@ class LocusArchiveService {
       } finally {
         await output.close();
       }
-      await verifyArchive(archive: temp, passphrase: passphrase);
+      await _verifyArchive(
+        archive: temp,
+        passphrase: passphrase,
+        written: (header: headerBytes, key: key),
+      );
       await AtomicFile.replace(temp, target);
     } finally {
       await AtomicFile.deleteIfExists(temp);
@@ -247,6 +251,12 @@ class LocusArchiveService {
   Future<void> verifyArchive({
     required File archive,
     required String passphrase,
+  }) => _verifyArchive(archive: archive, passphrase: passphrase);
+
+  Future<void> _verifyArchive({
+    required File archive,
+    required String passphrase,
+    ({Uint8List header, Uint8List key})? written,
   }) async {
     if (passphrase.isEmpty) {
       throw const LocusArchiveException('Enter the archive passphrase.');
@@ -254,6 +264,11 @@ class LocusArchiveService {
     final input = await archive.open();
     try {
       final header = await _readExact(input, _headerLength);
+      if (written != null && !_bytesEqual(header, written.header)) {
+        throw const LocusArchiveException(
+          'The archive header changed while writing.',
+        );
+      }
       if (!_bytesEqual(
         header.sublist(0, encryptedMagic.length),
         encryptedMagic,
@@ -279,11 +294,13 @@ class LocusArchiveService {
       if (length < 0 || length > maxPlainBytes) {
         throw const LocusArchiveException('The archive length is invalid.');
       }
-      final key = await KeyDerivation.derive(
-        unorm.nfc(passphrase),
-        salt,
-        fileIterations,
-      );
+      final key =
+          written?.key ??
+          await KeyDerivation.derive(
+            unorm.nfc(passphrase),
+            salt,
+            fileIterations,
+          );
       final reader = _ChunkedOpenReader(input, key, nonceBase, header, length);
       final magic = await reader.readExact(plainMagic.length);
       if (!_bytesEqual(magic, plainMagic)) {

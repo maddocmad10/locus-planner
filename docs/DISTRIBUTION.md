@@ -8,16 +8,15 @@ The tagged Windows release workflow builds:
 - an Inno Setup installer from `installer/LocusPlanner.iss`;
 - SHA-256 checksums for both.
 
-The tagged Windows release workflow signs both the inner executable and the
-Inno Setup installer when the signing secrets are configured. Each signature is
-timestamped and then verified with `signtool verify /pa` before artifacts are
-uploaded. Without the secrets the workflow still builds, but the job summary
-marks the artifacts as unsigned and they must not be presented as a public
-build.
+The tagged Windows release workflow requires signing credentials for both the
+inner executable and the Inno Setup installer. Each signature is timestamped
+and verified with `signtool verify /pa` before artifacts are uploaded.
+Tags of the form `v1.6.2-rc1` create a draft prerelease. Keep acceptance
+evidence in a restricted location and review the draft before promotion.
 
 The selected Windows route is an **OV code-signing certificate** with the
-direct-download installer. Tagged Windows builds use
-`--dart-define=LOCUS_DB_ENCRYPTION=true --obfuscate --split-debug-info=...`;
+direct-download installer. The canonical Windows release script verifies
+encryption on a fresh profile and builds with obfuscation.
 symbols are archived separately. The executable's version resource identifies
 **Locus Planner** as the company and product. The installer requires
 `LOCUS_VERSION` and fails rather than falling back to an old version; the
@@ -40,6 +39,11 @@ repository):
 - `WINDOWS_CERTIFICATE_BASE64`: the `.pfx`, encoded with
   `[Convert]::ToBase64String([IO.File]::ReadAllBytes('cert.pfx'))`
 - `WINDOWS_CERTIFICATE_PASSWORD`
+- `WINDOWS_CERTIFICATE_SUBJECT`
+
+Set the repository variable `LOCUS_WINDOWS_PUBLISHER` to the verified
+installer publisher. Set `LOCUS_SUPPORT_EMAIL` and `LOCUS_PRIVACY_URL`
+to the real support address and published privacy policy in release secrets.
 
 The workflow uses the Windows SDK `signtool` with SHA-256 and the DigiCert
 timestamp service. It runs only for `v*.*.*` tags. The expected result is no

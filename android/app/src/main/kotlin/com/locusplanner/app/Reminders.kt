@@ -39,6 +39,8 @@ object Reminders {
     private const val KEY_ITEMS = "items"
     private const val KEY_STATS = "stats"
     private const val KEY_EXACT_ENABLED = "exact_enabled"
+    private const val KEY_REFRESH_BY = "refresh_by"
+    private const val KEY_REFRESH_NOTICE_SENT = "refresh_notice_sent"
     private const val ALARM_REQUEST_CODE = 7301
     private const val MAX_STATS = 200
 
@@ -66,7 +68,7 @@ object Reminders {
         }
     }
 
-    private fun save(context: Context, items: List<Reminder>) {
+    private fun save(context: Context, items: List<Reminder>, refreshBy: Long? = null) {
         val array = JSONArray()
         for (item in items) {
             array.put(
@@ -81,21 +83,25 @@ object Reminders {
         }
         // commit(), not apply(): this can run in a receiver whose process may
         // be stopped right after it returns.
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val edit = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_ITEMS, array.toString())
-            .commit()
+        if (refreshBy != null) {
+            edit.putLong(KEY_REFRESH_BY, refreshBy)
+                .remove(KEY_REFRESH_NOTICE_SENT)
+        }
+        edit.commit()
     }
 
     /** Replaces every pending reminder with [items] and re-arms the alarm. */
-    fun replaceAll(context: Context, items: List<Reminder>) {
+    fun replaceAll(context: Context, items: List<Reminder>, refreshBy: Long? = null) {
         // A reminder that is due but whose alarm was late must not be lost
         // just because the app was opened and sent a fresh list that no longer
         // contains it.
-        fireDue(context)
+        fireDue(context, notifyRefresh = false)
         val now = System.currentTimeMillis()
         val kept = items.filter { now - it.at <= MAX_LATENESS_MS }.sortedBy { it.at }
-        save(context, kept)
+        save(context, kept, refreshBy ?: 0L)
         recordStat(
             context,
             kind = "batch",
@@ -108,7 +114,7 @@ object Reminders {
     }
 
     fun cancelAll(context: Context) {
-        save(context, emptyList())
+        save(context, emptyList(), 0L)
         schedule(context)
     }
 
@@ -117,7 +123,7 @@ object Reminders {
      * late), removes them from the list and arms the alarm for the next one.
      * Also the way back after a reboot or an app update, when alarms are gone.
      */
-    fun fireDue(context: Context) {
+    fun fireDue(context: Context, notifyRefresh: Boolean = true) {
         val now = System.currentTimeMillis()
         val (due, upcoming) = load(context).partition { it.at <= now }
         if (due.isNotEmpty()) save(context, upcoming)
@@ -144,7 +150,25 @@ object Reminders {
                 )
             }
         }
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (notifyRefresh && needsRefresh(context) &&
+            !prefs.getBoolean(KEY_REFRESH_NOTICE_SENT, false)
+        ) {
+            show(context, Reminder(
+                id = "refresh", kind = "maintenance", at = now,
+                title = "Refresh Locus reminders",
+                body = "Open Locus to schedule reminders beyond the current window.",
+                entityId = "",
+            ))
+            prefs.edit().putBoolean(KEY_REFRESH_NOTICE_SENT, true).commit()
+        }
         schedule(context)
+    }
+
+    fun needsRefresh(context: Context): Boolean {
+        val refreshBy = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getLong(KEY_REFRESH_BY, 0L)
+        return refreshBy > 0 && refreshBy <= System.currentTimeMillis()
     }
 
     /** Content-free delivery statistics for the diagnostics ZIP. */
@@ -201,20 +225,23 @@ object Reminders {
     private fun schedule(context: Context) {
         val alarms = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
         val pending = alarmIntent(context)
-        val next = load(context).minByOrNull { it.at }
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val refreshBy = prefs.getLong(KEY_REFRESH_BY, 0L)
+            .takeIf { it > 0 && !prefs.getBoolean(KEY_REFRESH_NOTICE_SENT, false) }
+        val next = listOfNotNull(load(context).minOfOrNull { it.at }, refreshBy).minOrNull()
         if (next == null) {
             alarms.cancel(pending)
             return
         }
         try {
             if (canScheduleExact(context, alarms)) {
-                alarms.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, next.at, pending)
+                alarms.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, next, pending)
             } else {
-                alarms.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, next.at, pending)
+                alarms.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, next, pending)
             }
         } catch (e: SecurityException) {
             // Exact alarms were revoked between the check and the call.
-            alarms.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, next.at, pending)
+            alarms.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, next, pending)
         }
     }
 

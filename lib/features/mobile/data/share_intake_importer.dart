@@ -148,7 +148,9 @@ class ShareIntakeIssue {
   bool get retryable => status == ShareFileStatus.retryable;
 
   String get label => reason == null || reason!.trim().isEmpty
-      ? (reasonCode ?? 'Could not be added')
+      ? (reasonCode == 'unsupported_uri'
+            ? 'Share the file from another app’s content provider.'
+            : reasonCode ?? 'Could not be added')
       : reason!;
 }
 

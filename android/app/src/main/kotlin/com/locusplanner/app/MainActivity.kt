@@ -258,7 +258,8 @@ class MainActivity : FlutterActivity() {
                             entityId = (it["entityId"] as String?) ?: "",
                         )
                     }
-                    Reminders.replaceAll(applicationContext, items)
+                    val refreshBy = call.argument<Number>("refreshBy")?.toLong()
+                    Reminders.replaceAll(applicationContext, items, refreshBy)
                     result.success(null)
                 } catch (e: Exception) {
                     result.error("reminders_failed", e.message, null)
@@ -279,6 +280,7 @@ class MainActivity : FlutterActivity() {
                         "notificationsAllowed" to notificationsAllowed(),
                         "exactAlarmsAllowed" to Reminders.systemAllowsExact(alarms),
                         "exactAlarmsEnabled" to Reminders.exactRemindersEnabled(this),
+                        "needsRefresh" to Reminders.needsRefresh(this),
                     ),
                 )
             }

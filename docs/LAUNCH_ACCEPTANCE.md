@@ -7,7 +7,7 @@ Attach the files/links named below to the release record.
 
 | Field | Value |
 | --- | --- |
-| Version / build | 1.6.1+6 candidate |
+| Version / build | 1.6.2+7 candidate |
 | Commit / tag | |
 | Windows installer | path, SHA-256, signer subject, signature status |
 | Android AAB / splits | path, SHA-256, signer, Play test-track version |
@@ -15,6 +15,34 @@ Attach the files/links named below to the release record.
 | Private symbols | location |
 | Support email / privacy URL | actual non-placeholder `LOCUS_SUPPORT_EMAIL` / HTTPS `LOCUS_PRIVACY_URL` |
 | Approver / date | |
+
+## Candidate results
+
+Record the result and a restricted evidence reference for each scenario.
+Use synthetic data for screenshots and logs. Keep real diagnostics, symbols,
+and signing records out of the public repository. A draft release or the Play
+test track distributes binaries only. Record hashes for the exact binaries tested.
+
+| Scenario | Result | Evidence |
+| --- | --- | --- |
+| A. Clean install and pairing | Unverified | |
+| B. Sync, replay and conflicts | Unverified | |
+| C. Reminders and Android platform behavior | Unverified | |
+| D. Backup and restore | Unverified | |
+| E–H. Remaining installed-candidate checks | Unverified | |
+| Upgrade populated paired installations and preserve queued edits | Unverified | |
+| Drop the token-rotation reply and retry using the saved credential | Unverified | |
+| Reject unsupported shares and retain formatted text | Unverified | |
+| Pair from another phone while one source is throttled | Unverified | |
+| Re-arm Android reminders after clock changes with the app closed | Unverified | |
+| Windows standard-user install and opt-in elevated firewall setup and removal | Unverified | |
+| Run on 4 KB and 16 KB Android environments | Unverified | |
+
+Run mixed-version sync on Android 1.6.0 and 1.6.1 with Windows 1.6.2,
+Android 1.6.2 with Windows 1.6.1, and both platforms on 1.6.2. Ordinary
+upgrades preserve pairing. Explicit recovery clears prior device authorizations
+and requires deliberate re-pairing. Increment the Android build number for
+each new candidate uploaded to Play.
 
 ## A — Fresh launch and pairing
 
