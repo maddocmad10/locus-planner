@@ -732,6 +732,7 @@ extension _SyncTriggers on AppDatabase {
       'description',
       'description_format',
       'start_time',
+      'floating_start',
       'end_time',
       'category',
       'has_reminder',
@@ -772,6 +773,7 @@ extension _SyncTriggers on AppDatabase {
       'parent_id',
       'project_id',
       'reminder_at',
+      'floating_reminder',
       'estimated_minutes',
       'is_important',
       'urgency_override',
@@ -902,6 +904,7 @@ extension _SyncTriggers on AppDatabase {
     final hasEventRecurrenceColumns = await _columnExists('events', 'all_day');
     final hasEventFormat = await _columnExists('events', 'description_format');
     final hasEventSpec = await _columnExists('events', 'recurrence_spec');
+    final hasFloatingStart = await _columnExists('events', 'floating_start');
     final eventBasePayload = hasEventRecurrenceColumns
         ? "json_object('id', NEW.id, 'title', NEW.title, 'description', NEW.description, 'start_time', NEW.start_time, 'end_time', NEW.end_time, 'category', NEW.category, 'has_reminder', NEW.has_reminder, 'reminder_minutes', NEW.reminder_minutes, 'recurrence_rule', NEW.recurrence_rule, 'recurrence_spec', ${hasEventSpec ? 'NEW.recurrence_spec' : 'NULL'}, 'all_day', NEW.all_day, 'recurrence_end', NEW.recurrence_end, 'recurrence_exceptions', NEW.recurrence_exceptions)"
         : "json_object('id', NEW.id, 'title', NEW.title, 'description', NEW.description, 'start_time', NEW.start_time, 'end_time', NEW.end_time, 'category', NEW.category, 'has_reminder', NEW.has_reminder, 'reminder_minutes', NEW.reminder_minutes, 'recurrence_rule', NEW.recurrence_rule, 'recurrence_spec', NULL, 'all_day', 0, 'recurrence_end', NULL, 'recurrence_exceptions', '[]')";
@@ -910,10 +913,15 @@ extension _SyncTriggers on AppDatabase {
     final eventPayload =
         '${eventBasePayload.substring(0, eventBasePayload.length - 1)}, '
         "'description_format', "
-        '${hasEventFormat ? 'NEW.description_format' : "'plain'"})';
+        '${hasEventFormat ? 'NEW.description_format' : "'plain'"}, '
+        "'floating_start', ${hasFloatingStart ? 'NEW.floating_start' : 'NULL'})";
     final hasTodoFormat = await _columnExists('todo_items', 'notes_format');
     final hasTodoSpec = await _columnExists('todo_items', 'recurrence_spec');
     final hasTodoSlot = await _columnExists('todo_items', 'due_kind');
+    final hasFloatingReminder = await _columnExists(
+      'todo_items',
+      'floating_reminder',
+    );
     final hasCompletionKey = await _columnExists(
       'todo_completions',
       'occurrence_key',
@@ -924,7 +932,8 @@ extension _SyncTriggers on AppDatabase {
     );
     final todoPayload =
         "json_object('id', NEW.id, 'title', NEW.title, 'notes', NEW.notes, 'completed', NEW.completed, 'created_at', NEW.created_at, 'start_date', NEW.start_date, 'due_date', NEW.due_date, 'priority', NEW.priority, 'tags', NEW.tags, 'recurrence_rule', NEW.recurrence_rule, 'recurrence_spec', ${hasTodoSpec ? 'NEW.recurrence_spec' : 'NULL'}, 'parent_id', NEW.parent_id, 'project_id', NEW.project_id, 'reminder_at', NEW.reminder_at, 'estimated_minutes', NEW.estimated_minutes, 'is_important', NEW.is_important, 'urgency_override', NEW.urgency_override, 'due_kind', ${hasTodoSlot ? 'NEW.due_kind' : "'legacy_instant'"}, 'due_date_key', ${hasTodoSlot ? 'NEW.due_date_key' : 'NULL'}, 'undated_generation', ${hasTodoSlot ? 'NEW.undated_generation' : 'NULL'}, "
-        "'notes_format', ${hasTodoFormat ? 'NEW.notes_format' : "'plain'"})";
+        "'notes_format', ${hasTodoFormat ? 'NEW.notes_format' : "'plain'"}, "
+        "'floating_reminder', ${hasFloatingReminder ? 'NEW.floating_reminder' : 'NULL'})";
     final tables = <({String table, String type, String id, String payload, String versionKey})>[
       (
         table: 'projects',
@@ -1107,6 +1116,15 @@ extension _SyncTriggers on AppDatabase {
         if (specMissing) {
           availableFields = availableFields
               .where((field) => field != 'recurrence_spec')
+              .toList();
+        }
+        if (!hasFloatingStart || !hasFloatingReminder) {
+          availableFields = availableFields
+              .where(
+                (field) =>
+                    (field != 'floating_start' || hasFloatingStart) &&
+                    (field != 'floating_reminder' || hasFloatingReminder),
+              )
               .toList();
         }
         if (item.type == 'todo' && !hasTodoSlot) {

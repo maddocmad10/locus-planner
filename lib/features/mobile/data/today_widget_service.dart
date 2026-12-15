@@ -110,7 +110,7 @@ class TodayWidgetService {
           '${result.reason ?? 'unknown'}',
         );
         return;
-      } catch (error) {
+      } on Object catch (error) {
         debugPrint('Today widget update failed: $error');
         return;
       }
@@ -121,7 +121,7 @@ class TodayWidgetService {
     try {
       final token = await _invoke('zoneToken', null);
       return token is String && token.isNotEmpty ? token : null;
-    } catch (_) {
+    } on Object catch (_) {
       return null;
     }
   }

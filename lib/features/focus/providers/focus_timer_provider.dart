@@ -502,7 +502,9 @@ class FocusTimerNotifier extends Notifier<FocusTimerState> {
       await _clearPendingIfSame(sessionId);
       await _clearPersistedState();
       if (showNotification) {
-        SystemSound.play(SystemSoundType.alert).catchError((Object _) {});
+        unawaited(
+          SystemSound.play(SystemSoundType.alert).catchError((Object _) {}),
+        );
       }
       _sessionStart = null;
       _sessionId = null;

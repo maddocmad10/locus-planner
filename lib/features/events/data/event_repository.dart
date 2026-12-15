@@ -4,6 +4,8 @@ import 'package:uuid/uuid.dart';
 
 import '../../../core/db/app_database.dart';
 import '../../../core/models/reminder_kind.dart';
+import '../../../core/reminders/floating_time.dart';
+import '../../../core/reminders/reminder_planner.dart';
 import '../../../core/providers/database_provider.dart';
 import '../../../core/providers/service_providers.dart';
 import '../../../core/reminders/reminder_identity.dart';
@@ -198,7 +200,15 @@ class EventRepository {
       return;
     }
     final now = AppClock.now();
-    final nextStart = _nextReminderStart(event, now);
+    final nextStart =
+        FloatingTime.civilFor(event.startTime, event.floatingStart) == null
+        ? _nextReminderStart(event, now)
+        : ReminderPlanner.sourcesForEvents(
+            [event],
+            now: now,
+            window: const Duration(days: 730),
+            perEventLimit: 1,
+          ).firstOrNull?.occurrence;
     if (nextStart == null) {
       _notifications.cancelOccurrence(ReminderKind.event, event.id);
       return;
@@ -276,6 +286,9 @@ class EventRepository {
               descriptionFormat == 'md1' ? 'md1' : 'plain',
             ),
             startTime: Value(startTime),
+            floatingStart: Value(
+              allDay ? null : FloatingTime.capture(startTime),
+            ),
             endTime: Value(endTime),
             category: Value(category),
             hasReminder: Value(hasReminder),
@@ -301,11 +314,27 @@ class EventRepository {
     final existing = await (_db.select(
       _db.events,
     )..where((t) => t.id.equals(event.id))).getSingleOrNull();
-    await _db.update(_db.events).replace(event);
+    final startChanged =
+        existing == null ||
+        (!existing.startTime.isAtSameMomentAs(event.startTime) &&
+            !Recurrence.projectFloatingEvent(
+              existing,
+            ).startTime.isAtSameMomentAs(event.startTime));
+    final updated = event.copyWith(
+      startTime: startChanged ? event.startTime : existing.startTime,
+      floatingStart: Value(
+        event.allDay
+            ? null
+            : startChanged
+            ? FloatingTime.capture(event.startTime)
+            : event.floatingStart,
+      ),
+    );
+    await _db.update(_db.events).replace(updated);
     // Keep OS ownership for an unchanged occurrence: a refresh re-titles the
     // existing toast instead of briefly owning it twice.
     _cancelReminderFor(existing, forgetOsOwned: false);
-    await _scheduleReminder(event);
+    await _scheduleReminder(updated);
   }
 
   Future<void> delete(String id) async {

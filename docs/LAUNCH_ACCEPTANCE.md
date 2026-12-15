@@ -35,6 +35,8 @@ test track distributes binaries only. Record hashes for the exact binaries teste
 | Reject unsupported shares and retain formatted text | Unverified | |
 | Pair from another phone while one source is throttled | Unverified | |
 | Re-arm Android reminders after clock changes with the app closed | Unverified | |
+| Advance the Android refill job with Locus in the background and confirm the queue is rebuilt from an encrypted profile | Unverified | |
+| Change time zones with fixed and floating reminders queued, including a daylight-saving transition | Unverified | |
 | Windows standard-user install and opt-in elevated firewall setup and removal | Unverified | |
 | Run on 4 KB and 16 KB Android environments | Unverified | |
 

@@ -296,7 +296,7 @@ class ShareIntakeImporter {
         taskCreated = true;
         task = await _db.getTodoItem(intake.id);
         createdDefaults = task;
-      } catch (error) {
+      } on Object catch (error) {
         await _markState(intake.id, ShareIntakeStatus.retryable);
         return ShareIntakeImportResult(
           intakeId: intake.id,
@@ -432,7 +432,7 @@ class ShareIntakeImporter {
           reason: error.message,
           reasonCode: _reasonCodeForMessage(error.message),
         );
-      } catch (error) {
+      } on Object catch (error) {
         // Storage, read or database failure: keep the staged bytes and task.
         await _setFileStatus(
           intakeId: intake.id,

@@ -1342,7 +1342,7 @@ class LanSyncServer {
     try {
       return await future;
     } finally {
-      _snapshotMaterializing.remove(key);
+      unawaited(_snapshotMaterializing.remove(key));
     }
   }
 

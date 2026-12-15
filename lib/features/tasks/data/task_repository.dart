@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:drift/drift.dart' show Variable;
+import 'package:drift/drift.dart' show Value, Variable;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/db/app_database.dart';
@@ -8,6 +8,7 @@ import '../../../core/models/reminder_kind.dart';
 import '../../../core/providers/database_provider.dart';
 import '../../../core/providers/service_providers.dart';
 import '../../../core/reminders/reminder_identity.dart';
+import '../../../core/reminders/floating_time.dart';
 import '../../../core/services/notification_service.dart';
 import '../../../core/services/undo_service.dart';
 import '../../../core/utils/app_clock.dart';
@@ -261,7 +262,24 @@ class TaskRepository {
     final shift = task.dueDate == null || nextDue == null
         ? Duration.zero
         : nextDue.difference(task.dueDate!);
-    final reminderAt = task.reminderAt?.add(shift);
+    final storedReminder = task.reminderAt;
+    final civilReminder = storedReminder == null
+        ? null
+        : FloatingTime.civilFor(storedReminder, task.floatingReminder);
+    final DateTime? reminderAt;
+    if (civilReminder == null) {
+      reminderAt = storedReminder?.toUtc().add(shift);
+    } else {
+      final civilShift = task.dueDate == null || nextDue == null
+          ? Duration.zero
+          : DateTime.parse(
+              '${FloatingTime.civil(nextDue.toLocal())}Z',
+            ).difference(
+              DateTime.parse('${FloatingTime.civil(task.dueDate!.toLocal())}Z'),
+            );
+      final civil = DateTime.parse('${civilReminder}Z').add(civilShift);
+      reminderAt = FloatingTime.localFromCivil(FloatingTime.civil(civil));
+    }
     // The due-date advance and its history row must commit together: a crash
     // between them would either lose the completion or show the task as done
     // twice.
@@ -316,6 +334,7 @@ class TaskRepository {
             parentId: task.parentId,
             projectId: task.projectId,
             reminderAt: task.reminderAt,
+            floatingReminder: Value(task.floatingReminder),
             dueKind: task.dueKind,
             dueDateKey: task.dueDateKey,
             undatedGeneration: task.undatedGeneration,
@@ -450,7 +469,7 @@ class TaskRepository {
   void _cancelReminderFor(TodoItem? task, {bool forgetOsOwned = true}) {
     final notifications = _notifications;
     if (task == null || notifications == null) return;
-    final reminder = task.reminderAt;
+    final reminder = TaskSchedule.reminderTime(task);
     if (reminder == null) {
       notifications.cancelOccurrence(
         ReminderKind.task,

@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:drift/drift.dart';
 
 import '../db/app_database.dart';
+import '../reminders/floating_time.dart';
 import 'day_math.dart';
 import 'recurrence_spec.dart';
 import './app_clock.dart';
@@ -172,7 +173,68 @@ class Recurrence {
     return null;
   }
 
+  static Event projectFloatingEvent(Event event) {
+    final start = FloatingTime.resolve(event.startTime, event.floatingStart);
+    if (start.isAtSameMomentAs(event.startTime)) return event;
+    final duration = event.endTime?.difference(event.startTime);
+    return event.copyWith(
+      startTime: start,
+      endTime: Value(duration == null ? null : start.add(duration)),
+    );
+  }
+
   static List<Event> expand(Event event, DateTime from, DateTime to) {
+    final civil = FloatingTime.civilFor(event.startTime, event.floatingStart);
+    if (civil != null) {
+      return [
+        for (final occurrence in floatingOccurrences(event, civil, from, to))
+          occurrence.event,
+      ];
+    }
+    return _expand(event, from, to);
+  }
+
+  /// Expands wall-clock slots before converting each one to the device zone.
+  /// A missing DST hour affects one occurrence, not the rest of the series.
+  static Iterable<({Event event, String civilStart})> floatingOccurrences(
+    Event source,
+    String civilStart,
+    DateTime from,
+    DateTime to,
+  ) sync* {
+    if (!from.isBefore(to)) return;
+    final seed = DateTime.parse('${civilStart}Z');
+    final duration = source.endTime?.difference(source.startTime);
+    DateTime asCivil(DateTime local) =>
+        DateTime.parse('${FloatingTime.civil(local.toLocal())}Z');
+    final template = source.copyWith(
+      startTime: seed,
+      endTime: Value(duration == null ? null : seed.add(duration)),
+      recurrenceEnd: Value(
+        source.recurrenceEnd == null ? null : asCivil(source.recurrenceEnd!),
+      ),
+    );
+    const margin = Duration(days: 1);
+    for (final occurrence in _expand(
+      template,
+      asCivil(from).subtract(margin),
+      asCivil(to).add(margin),
+    )) {
+      final slot = FloatingTime.civil(occurrence.startTime);
+      final actual = FloatingTime.localFromCivil(slot);
+      if (!actual.isBefore(from) && actual.isBefore(to)) {
+        yield (
+          event: source.copyWith(
+            startTime: actual,
+            endTime: Value(duration == null ? null : actual.add(duration)),
+          ),
+          civilStart: slot,
+        );
+      }
+    }
+  }
+
+  static List<Event> _expand(Event event, DateTime from, DateTime to) {
     final spec = RecurrenceSpec.tryParse(event.recurrenceSpec);
     if (spec?.isMonthlyWeekday == true) {
       return spec!.expandEvent(event, from, to);
@@ -220,7 +282,7 @@ class Recurrence {
           startTime: occurrence,
           endTime: end == null
               ? const Value(null)
-              : Value(DayMath.addDays(end, dayDelta)),
+              : Value(_addDays(end, dayDelta)),
         ),
       );
       index++;
@@ -275,11 +337,11 @@ class Recurrence {
     if (index <= 0 && rule != weekdays) return start;
     switch (rule) {
       case daily:
-        return DayMath.addDays(start, index);
+        return _addDays(start, index);
       case weekly:
-        return DayMath.addDays(start, index * 7);
+        return _addDays(start, index * 7);
       case biweekly:
-        return DayMath.addDays(start, index * 14);
+        return _addDays(start, index * 14);
       case weekdays:
         return _weekdayOccurrenceAt(start, index);
       case monthly:
@@ -302,17 +364,17 @@ class Recurrence {
     // weekend, its first occurrence is the following Monday.
     if (start.weekday >= DateTime.saturday) {
       final daysToMonday = DateTime.monday + 7 - start.weekday;
-      final firstMonday = DayMath.addDays(start, daysToMonday);
+      final firstMonday = _addDays(start, daysToMonday);
       final weeks = index ~/ 5;
       final weekdayOffset = index % 5;
-      return DayMath.addDays(firstMonday, weeks * 7 + weekdayOffset);
+      return _addDays(firstMonday, weeks * 7 + weekdayOffset);
     }
 
     final offset = start.weekday - DateTime.monday;
     final target = offset + index;
     final weeks = target ~/ 5;
     final weekdayOffset = target % 5;
-    return DayMath.addDays(start, weeks * 7 + weekdayOffset - offset);
+    return _addDays(start, weeks * 7 + weekdayOffset - offset);
   }
 
   static int _weekdayIndexAtOrAfter(DateTime start, DateTime pivot) {
@@ -333,8 +395,12 @@ class Recurrence {
   static int _calendarDayDistance(DateTime a, DateTime b) =>
       DayMath.calendarDaysBetween(a, b);
 
+  static DateTime _addDays(DateTime source, int days) => source.isUtc
+      ? source.add(Duration(days: days))
+      : DayMath.addDays(source, days);
+
   static DateTime _withDate(DateTime source, int year, int month, int day) =>
-      DateTime(
+      (source.isUtc ? DateTime.utc : DateTime.new)(
         year,
         month,
         day,

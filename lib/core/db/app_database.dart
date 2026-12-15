@@ -4,6 +4,7 @@ import 'package:uuid/uuid.dart';
 import '../domain/project_status.dart';
 import '../utils/day_math.dart';
 import '../utils/app_clock.dart';
+import '../reminders/floating_time.dart';
 import '../utils/sync_ids.dart';
 import '../services/attachments/attachment_types.dart';
 import '../services/error_log_service.dart';
@@ -50,7 +51,12 @@ part 'sync_triggers.dart';
   ],
 )
 class AppDatabase extends _$AppDatabase {
-  AppDatabase() : super(_openConnection());
+  AppDatabase() : _reminderReadOnly = false, super(_openConnection());
+
+  /// A verified, read-only connection to an already migrated database.
+  AppDatabase.forReminderRead(super.e) : _reminderReadOnly = true;
+
+  final bool _reminderReadOnly;
 
   /// Settings rows that describe this machine's current state, not the user's
   /// data. They are left out of backups and never replaced by an import.
@@ -173,7 +179,8 @@ class AppDatabase extends _$AppDatabase {
   /// [schemaVersion] lets an upgrade test stop at an intermediate release (for
   /// example 12) instead of always migrating to [currentSchemaVersion].
   AppDatabase.forTesting(super.e, {int? schemaVersion})
-    : _schemaVersionOverride = schemaVersion;
+    : _reminderReadOnly = false,
+      _schemaVersionOverride = schemaVersion;
 
   int? _schemaVersionOverride;
 
@@ -185,6 +192,7 @@ class AppDatabase extends _$AppDatabase {
   @override
   MigrationStrategy get migration => MigrationStrategy(
     onCreate: (Migrator m) async {
+      if (_reminderReadOnly) throw StateError('Reminder database is missing.');
       await m.createAll();
       await _createIndexes();
       await _createTodoIndexes();
@@ -206,6 +214,7 @@ class AppDatabase extends _$AppDatabase {
       await _createSyncOutboxTriggers();
     },
     onUpgrade: (Migrator m, int from, int to) async {
+      if (_reminderReadOnly) throw StateError('Planner upgrade is required.');
       if (from < 2 && to >= 2) {
         await m.createTable(habits);
         await m.createTable(habitLogs);
@@ -491,8 +500,18 @@ class AppDatabase extends _$AppDatabase {
         // peer capabilities.
         await _createSchema31Stores(m);
       }
+      if (from < 32 && to >= 32) {
+        if (!await _columnExists('events', 'floating_start')) {
+          await m.addColumn(events, events.floatingStart);
+        }
+        if (!await _columnExists('todo_items', 'floating_reminder')) {
+          await m.addColumn(todoItems, todoItems.floatingReminder);
+        }
+        await _createSyncOutboxTriggers();
+      }
     },
     beforeOpen: (details) async {
+      if (_reminderReadOnly) return;
       // SQLite ignores REFERENCES / ON DELETE CASCADE unless this is switched
       // on for every connection.
       await customStatement('PRAGMA foreign_keys = ON');
@@ -1272,6 +1291,7 @@ class AppDatabase extends _$AppDatabase {
         parentId: Value(parentId),
         projectId: Value(projectId),
         reminderAt: Value(reminderAt),
+        floatingReminder: Value(FloatingTime.capture(reminderAt)),
         dueKind: Value(dueKind),
         dueDateKey: Value(dueDateKey),
         undatedGeneration: Value(undatedGeneration),
@@ -1346,10 +1366,21 @@ class AppDatabase extends _$AppDatabase {
     String? parentId,
     String? projectId,
     DateTime? reminderAt,
+    Value<String?> floatingReminder = const Value.absent(),
     String dueKind = 'legacy_instant',
     String? dueDateKey,
     String? undatedGeneration,
-  }) async {
+  }) => transaction(() async {
+    final previous = await getTodoItem(id);
+    final sameReminder =
+        !floatingReminder.present &&
+        reminderAt != null &&
+        (previous?.reminderAt?.isAtSameMomentAs(reminderAt) == true ||
+            FloatingTime.optional(
+                  previous?.reminderAt,
+                  previous?.floatingReminder,
+                )?.isAtSameMomentAs(reminderAt) ==
+                true);
     await (update(todoItems)..where((t) => t.id.equals(id))).write(
       TodoItemsCompanion(
         title: Value(title),
@@ -1363,13 +1394,20 @@ class AppDatabase extends _$AppDatabase {
         recurrenceSpec: Value(recurrenceSpec),
         parentId: Value(parentId),
         projectId: Value(projectId),
-        reminderAt: Value(reminderAt),
+        reminderAt: Value(sameReminder ? previous!.reminderAt : reminderAt),
+        floatingReminder: floatingReminder.present
+            ? floatingReminder
+            : Value(
+                sameReminder
+                    ? previous!.floatingReminder
+                    : FloatingTime.capture(reminderAt),
+              ),
         dueKind: Value(dueKind),
         dueDateKey: Value(dueDateKey),
         undatedGeneration: Value(undatedGeneration),
       ),
     );
-  }
+  });
 
   /// Every task nested beneath [id] through `parent_id`. The query is an
   /// iterative breadth walk so a malformed cycle can never hang it.

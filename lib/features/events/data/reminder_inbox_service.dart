@@ -9,6 +9,7 @@ import '../../../core/providers/database_provider.dart';
 import '../../../core/providers/service_providers.dart';
 import '../../../core/reminders/platform_reminder_store.dart';
 import '../../../core/reminders/reminder_identity.dart';
+import '../../../core/reminders/floating_time.dart';
 import '../../../core/services/notification_service.dart';
 import '../../../core/utils/app_clock.dart';
 import '../../../core/utils/recurrence.dart';
@@ -201,7 +202,10 @@ class ReminderInboxService {
               task == null ||
               task.completed ||
               task.reminderAt == null ||
-              task.reminderAt!.millisecondsSinceEpoch !=
+              FloatingTime.resolve(
+                    task.reminderAt!,
+                    task.floatingReminder,
+                  ).millisecondsSinceEpoch !=
                   item.dueAt.millisecondsSinceEpoch) {
             continue;
           }
@@ -377,7 +381,9 @@ class ReminderInboxService {
       } else {
         final task = tasksById[entityId];
         if (task == null || task.completed) continue;
-        dueAt = task.reminderAt ?? state.occurrenceStart;
+        dueAt =
+            FloatingTime.optional(task.reminderAt, task.floatingReminder) ??
+            state.occurrenceStart;
         reminderAt = dueAt;
         title = task.title;
       }
@@ -467,7 +473,10 @@ class ReminderInboxService {
     if (!from.isBefore(now)) return const [];
     final result = <MissedReminder>[];
     for (final task in tasks) {
-      final reminderAt = task.reminderAt;
+      final reminderAt = FloatingTime.optional(
+        task.reminderAt,
+        task.floatingReminder,
+      );
       if (task.completed || reminderAt == null) continue;
       if (reminderAt.isBefore(from) || reminderAt.isAfter(now)) continue;
       result.add(

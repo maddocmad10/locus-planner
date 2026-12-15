@@ -1,7 +1,8 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math';
 
-import 'package:drift/drift.dart';
+import 'package:drift/drift.dart' hide isNull;
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:locus_planner/core/db/app_database.dart';
@@ -25,6 +26,24 @@ Future<Map<String, dynamic>> _lastPayload(AppDatabase db) async {
     'payload': jsonDecode(row.read<String>('payload')) as Map<String, dynamic>,
     'deviceId': row.readNullable<String>('device_id'),
   };
+}
+
+Future<List<Map<String, dynamic>>> _pending(AppDatabase db, String id) async {
+  final rows =
+      await (db.select(db.syncOutbox)
+            ..where((row) => row.entityId.equals(id))
+            ..orderBy([(row) => OrderingTerm.asc(row.id)]))
+          .get();
+  return [
+    for (final row in rows)
+      {
+        'entityType': row.entityType,
+        'entityId': row.entityId,
+        'operation': row.operation,
+        'deviceId': row.deviceId,
+        'payload': jsonDecode(row.payload),
+      },
+  ];
 }
 
 Future<void> _apply(AppDatabase target, Map<String, dynamic> change) async {
@@ -209,6 +228,26 @@ void main() {
           reason: 'seed $seed, replica $i',
         );
       }
+      if (random.nextBool()) {
+        final writer = replicas[random.nextInt(replicas.length)];
+        await (writer.delete(
+          writer.todoItems,
+        )..where((row) => row.id.equals(id))).go();
+        final deleted = (await _pending(writer, id)).last;
+        expect(deleted['operation'], 'delete');
+        for (var i = 0; i < replicas.length; i++) {
+          await appliers[i].apply([deleted]);
+          final replay = [...changes, initial, deleted]..shuffle(random);
+          for (final message in replay) {
+            await appliers[i].apply([message]);
+          }
+          expect(
+            await replicas[i].getTodoItem(id),
+            isNull,
+            reason: 'stale replay revived seed $seed on replica $i',
+          );
+        }
+      }
     }
     for (final replica in replicas) {
       expect(
@@ -216,7 +255,77 @@ void main() {
         isEmpty,
       );
     }
-  });
+  }, timeout: const Timeout(Duration(minutes: 20)));
+
+  test(
+    'three replicas converge after offline completion, relay and restart',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'locus-sync-restart-',
+      );
+      addTearDown(() => directory.delete(recursive: true));
+      final desktop = await _db('desktop');
+      final first = await _db('phone-a');
+      final file = File(
+        '${directory.path}${Platform.pathSeparator}phone-b.sqlite',
+      );
+      var second = AppDatabase.forTesting(NativeDatabase(file));
+      addTearDown(() async {
+        await desktop.close();
+        await first.close();
+        await second.close();
+      });
+      await second.setSetting(AppDatabase.syncDeviceIdSettingKey, 'phone-b');
+      final tasks = TaskRepository(desktop, UndoService());
+      final id = await tasks.add(
+        title: 'Recurring parent',
+        dueDate: DateTime(2027, 1, 18),
+        recurrenceRule: 'daily',
+      );
+      final child = await tasks.add(title: 'Child', parentId: id);
+      final baseline = await SyncChangeApplier.readFullState(desktop);
+      await SyncChangeApplier(first).apply(baseline);
+      await SyncChangeApplier(second).apply(baseline);
+
+      // Each phone completes the same slot while offline. Phone B dies after
+      // committing its outbox but before it gets a transport acknowledgment.
+      await TaskRepository(first, UndoService()).toggle(id, true);
+      await TaskRepository(second, UndoService()).toggle(id, true);
+      await second.close();
+      second = AppDatabase.forTesting(NativeDatabase(file));
+      final messages = [
+        ...await SyncChangeApplier.readFullState(first),
+        ...await SyncChangeApplier.readFullState(second),
+      ];
+      await SyncChangeApplier(desktop).apply(messages);
+      final relayed = await SyncChangeApplier.readFullState(desktop);
+      for (final replica in [first, second]) {
+        await SyncChangeApplier(replica).apply([...relayed, ...messages]);
+      }
+      final expected = (await desktop.getTodoItem(id))!.dueDateKey;
+      for (final replica in [desktop, first, second]) {
+        expect((await replica.todoCompletionsFor(id)), hasLength(1));
+        expect((await replica.getTodoItem(id))!.dueDateKey, expected);
+        expect((await replica.getTodoItem(child))!.parentId, id);
+      }
+
+      await (desktop.delete(
+        desktop.todoItems,
+      )..where((row) => row.id.equals(id))).go();
+      final tombstone = (await _pending(desktop, id)).last;
+      for (final replica in [desktop, first, second]) {
+        await SyncChangeApplier(
+          replica,
+        ).apply([tombstone, ...messages, tombstone]);
+        expect(await replica.getTodoItem(id), isNull);
+        expect(await replica.getTodoItem(child), isNull);
+        expect(
+          await replica.customSelect('PRAGMA foreign_key_check').get(),
+          isEmpty,
+        );
+      }
+    },
+  );
   scheduleMergeTests();
   test(
     'an equal-clock winner remains replayable after its reply is lost',

@@ -4,6 +4,10 @@ All notable changes to Locus Planner are recorded here.
 
 ## [1.6.2] - unreleased
 
+- Keep new local event and task reminders at their selected wall-clock time when the device changes zones. Schema 32 stores their time setting alongside the existing timestamp.
+- Refill the Android reminder queue in a background job and preserve delivered reminders across clock changes.
+- Test sync against delayed edits, tombstone replay, concurrent recurring completions and a restarted phone.
+
 - Require encryption in release builds and strengthen password protection on new exports.
 - Recover from interrupted device credential renewal and limit pairing requests per address.
 - Validate Android shared files before reading them and preserve formatted shared text.

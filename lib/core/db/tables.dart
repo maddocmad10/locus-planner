@@ -13,6 +13,7 @@ class Events extends Table {
       text().withDefault(const Constant('plain'))();
 
   DateTimeColumn get startTime => dateTime()();
+  TextColumn get floatingStart => text().nullable()();
   DateTimeColumn get endTime => dateTime().nullable()();
   TextColumn get category => text().withDefault(const Constant('general'))();
   BoolColumn get hasReminder => boolean().withDefault(const Constant(false))();
@@ -284,6 +285,7 @@ class TodoItems extends Table {
 
   /// Exact moment to show a reminder. Null means the task has no reminder.
   DateTimeColumn get reminderAt => dateTime().nullable()();
+  TextColumn get floatingReminder => text().nullable()();
 
   /// Optional effort estimate used by capacity calculations. This is an
   /// estimate, not a booking: actual calendar time lives in

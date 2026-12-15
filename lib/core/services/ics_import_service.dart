@@ -6,6 +6,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:uuid/uuid.dart';
 
 import '../db/app_database.dart';
+import '../reminders/floating_time.dart';
 import '../utils/day_math.dart';
 import '../utils/recurrence.dart';
 import 'ics_import.dart';
@@ -256,6 +257,9 @@ class IcsImportService {
     description: Value(event.description),
     descriptionFormat: const Value('plain'),
     startTime: Value(event.start),
+    floatingStart: Value(
+      event.floatingStart ? FloatingTime.capture(event.start) : null,
+    ),
     endTime: Value(event.end),
     category: Value(event.category),
     hasReminder: Value(!event.isAllDay && event.reminderMinutes != null),

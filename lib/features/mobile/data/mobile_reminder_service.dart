@@ -6,6 +6,8 @@ import '../../../core/db/app_database.dart';
 import '../../../core/providers/database_provider.dart';
 import '../../../core/utils/app_clock.dart';
 import '../../../core/reminders/reminder_planner.dart';
+import '../../../core/reminders/floating_time.dart';
+import '../../../core/services/error_log_service.dart';
 import 'reminder_platform.dart';
 
 final reminderPlatformProvider = Provider<ReminderPlatform>(
@@ -117,50 +119,61 @@ class MobileReminderService {
 
   Future<void> _apply() async {
     try {
-      final events = await isEnabled();
-      final tasks = await tasksEnabled();
-      if (!events && !tasks) {
+      final plan = await buildMobileReminderPlan(_db);
+      if (plan == null) {
         await _platform.cancelAll();
         return;
       }
-      final now = AppClock.now();
-      const window = Duration(days: 60);
-      final horizon = now.add(window);
-      final eventRows = events ? await _db.select(_db.events).get() : <Event>[];
-      final sources = <PlannedSource>[
-        if (events)
-          ...ReminderPlanner.sourcesForEvents(
-            eventRows,
-            now: now,
-            window: window,
-          ),
-        if (tasks)
-          ...ReminderPlanner.sourcesForTasks(
-            await _db.select(_db.todoItems).get(),
-            now: now,
-          ),
-      ];
-      final plan = ReminderPlanner.plan(sources, now: now, totalLimit: 500);
-      final beyondWindow = eventRows.any((event) {
-        if (!event.hasReminder) return false;
-        final rule = event.recurrenceRule;
-        return event.startTime.isAfter(horizon) ||
-            ((event.recurrenceSpec != null ||
-                    (rule != null && rule != 'none')) &&
-                (event.recurrenceEnd?.isAfter(horizon) ?? true));
-      });
-      final truncated = plan.length < sources.length;
-      final end = truncated ? plan.last.fireAt : horizon;
-      final halfRemaining = end.difference(now) ~/ 2;
-      const week = Duration(days: 7);
-      await _platform.replaceAll(
-        plan,
-        refreshBy: beyondWindow || truncated
-            ? end.subtract(halfRemaining < week ? halfRemaining : week)
-            : null,
-      );
-    } catch (_) {
-      // Best-effort; see the class comment.
+      await _platform.replaceAll(plan.reminders, refreshBy: plan.refreshBy);
+    } on Object catch (error, stack) {
+      // A failed platform call must leave the existing queue available for
+      // delivery and allow the next refresh to retry.
+      await ErrorLogService.log(error, stack);
     }
   }
+}
+
+typedef MobileReminderPlan = ({
+  List<PlannedReminder> reminders,
+  DateTime? refreshBy,
+});
+
+/// Shared by the foreground planner and the read-only Android refill engine.
+Future<MobileReminderPlan?> buildMobileReminderPlan(AppDatabase db) async {
+  final events =
+      await db.getSetting(AppDatabase.eventRemindersSettingKey) != 'false';
+  final tasks =
+      await db.getSetting(AppDatabase.taskRemindersSettingKey) != 'false';
+  if (!events && !tasks) return null;
+  final now = AppClock.now();
+  const window = Duration(days: 60);
+  final horizon = now.add(window);
+  final eventRows = events ? await db.select(db.events).get() : <Event>[];
+  final sources = <PlannedSource>[
+    ...ReminderPlanner.sourcesForEvents(eventRows, now: now, window: window),
+    if (tasks)
+      ...ReminderPlanner.sourcesForTasks(
+        await db.select(db.todoItems).get(),
+        now: now,
+      ),
+  ];
+  final reminders = ReminderPlanner.plan(sources, now: now, totalLimit: 500);
+  final beyondWindow = eventRows.any((event) {
+    if (!event.hasReminder) return false;
+    final rule = event.recurrenceRule;
+    final start = FloatingTime.resolve(event.startTime, event.floatingStart);
+    return start.isAfter(horizon) ||
+        ((event.recurrenceSpec != null || (rule != null && rule != 'none')) &&
+            (event.recurrenceEnd?.isAfter(horizon) ?? true));
+  });
+  final truncated = reminders.length < sources.length;
+  final end = truncated ? reminders.last.fireAt : horizon;
+  final halfRemaining = end.difference(now) ~/ 2;
+  const week = Duration(days: 7);
+  return (
+    reminders: reminders,
+    refreshBy: beyondWindow || truncated
+        ? end.subtract(halfRemaining < week ? halfRemaining : week)
+        : null,
+  );
 }

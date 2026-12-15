@@ -27,6 +27,17 @@ class MainActivity : FlutterActivity() {
     private var reminderChannel: MethodChannel? = null
     private var shareIntakeChannel: MethodChannel? = null
 
+    override fun onStart() {
+        ReminderRefillJob.foreground = true
+        super.onStart()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        ReminderRefillJob.foreground = false
+        ReminderRefillJob.schedule(applicationContext)
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         reminderChannel = MethodChannel(
@@ -248,16 +259,7 @@ class MainActivity : FlutterActivity() {
             "replaceAll" -> {
                 try {
                     val raw = call.argument<List<Map<String, Any?>>>("reminders") ?: emptyList()
-                    val items = raw.map {
-                        Reminder(
-                            id = it["id"] as String,
-                            kind = (it["kind"] as String?) ?: "event",
-                            at = (it["at"] as Number).toLong(),
-                            title = it["title"] as String,
-                            body = it["body"] as String,
-                            entityId = (it["entityId"] as String?) ?: "",
-                        )
-                    }
+                    val items = raw.map(Reminder::fromChannel)
                     val refreshBy = call.argument<Number>("refreshBy")?.toLong()
                     Reminders.replaceAll(applicationContext, items, refreshBy)
                     result.success(null)

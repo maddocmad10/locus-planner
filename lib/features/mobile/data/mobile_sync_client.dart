@@ -445,7 +445,7 @@ class MobileSyncClient {
     final startedEpoch = prefs.getString(_epochKey);
     try {
       return await _syncRecovering(expectedPeerId: startedPeerId);
-    } catch (error) {
+    } on Object catch (error) {
       if (error is! SyncBootstrapResult) {
         await _recordFailedExchange(peerId: startedPeerId, epoch: startedEpoch);
       }
@@ -471,7 +471,7 @@ class MobileSyncClient {
         accounted: 0,
         errorCode: 'sync_failed',
       );
-    } catch (_) {
+    } on Object catch (_) {
       // Status recording must never hide the original sync error.
     }
   }
@@ -1833,7 +1833,7 @@ class MobileSyncClient {
           );
         }
       }
-    } catch (_) {
+    } on Object catch (_) {
       for (final claim in byChangeId.values) {
         await receiptStore.deferRepair(claim, reasonCode: 'apply_failed');
       }
@@ -2077,7 +2077,7 @@ class MobileSyncClient {
       final store = await loader();
       await store.ensureLayout();
       return store;
-    } catch (_) {
+    } on Object catch (_) {
       return null;
     }
   }
@@ -2282,7 +2282,7 @@ class MobileSyncClient {
         await _recordBlobPresent(hash, bytes.length, hasThumb: hasThumb);
         await temporary.delete();
         return true;
-      } catch (_) {
+      } on Object catch (_) {
         if (attempt == 1) {
           await _recordBlobFailure(hash);
           return false;
@@ -2306,7 +2306,7 @@ class MobileSyncClient {
         await store.putThumb(hash, processed.thumbnail!);
         return true;
       }
-    } catch (_) {
+    } on Object catch (_) {
       // A missing thumbnail still leaves the full image usable.
     }
     return false;

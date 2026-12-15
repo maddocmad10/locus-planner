@@ -5,6 +5,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:intl/intl.dart';
 
 import '../db/app_database.dart';
+import '../reminders/floating_time.dart';
 import '../utils/app_clock.dart';
 import '../utils/recurrence.dart';
 import '../utils/recurrence_spec.dart';
@@ -77,21 +78,26 @@ class IcsExportService {
     ];
 
     for (final event in events) {
-      final start = _icsStart(event);
+      final civil = event.allDay
+          ? null
+          : FloatingTime.civilFor(event.startTime, event.floatingStart);
+      final scheduled = civil == null
+          ? event
+          : event.copyWith(startTime: DateTime.parse('${civil}Z'));
+      final start = _icsStart(scheduled);
       lines
         ..add('BEGIN:VEVENT')
         ..add('UID:${event.id}@locusplanner')
         ..add('DTSTAMP:$stamp')
         ..add(
           'DTSTART${event.allDay ? ';VALUE=DATE' : ''}:'
-          '${_formatEventDateTime(start, event.recurrenceRule, allDay: event.allDay)}',
+          '${_formatEventDateTime(start, event.recurrenceRule, allDay: event.allDay, floating: civil != null)}',
         );
       final end = event.endTime;
       if (end != null) {
-        final startShift = start.difference(event.startTime);
         lines.add(
           'DTEND${event.allDay ? ';VALUE=DATE' : ''}:'
-          '${_formatEventDateTime(end.add(startShift), event.recurrenceRule, allDay: event.allDay)}',
+          '${_formatEventDateTime(start.add(end.difference(event.startTime)), event.recurrenceRule, allDay: event.allDay, floating: civil != null)}',
         );
       }
       lines.add('SUMMARY:${_escapeIcsText(event.title)}');
@@ -102,7 +108,7 @@ class IcsExportService {
         lines.add(
           until == null
               ? 'RRULE:$rrule'
-              : 'RRULE:$rrule;UNTIL=${_formatUntil(until, event.allDay)}',
+              : 'RRULE:$rrule;UNTIL=${civil == null ? _formatUntil(until, event.allDay) : DateFormat("yyyyMMdd'T'HHmmss").format(until.toLocal())}',
         );
       }
       final exceptions = Recurrence.exceptionDayKeys(
@@ -114,7 +120,7 @@ class IcsExportService {
         );
       }
       if (event.recurrenceRule == Recurrence.monthly && specRule == null) {
-        final rdates = _monthlyClampedRdates(event.startTime);
+        final rdates = _monthlyClampedRdates(scheduled.startTime);
         if (rdates.isNotEmpty) {
           lines.add('RDATE:${rdates.join(',')}');
         }
@@ -247,9 +253,10 @@ class IcsExportService {
     DateTime dt,
     String? recurrenceRule, {
     bool allDay = false,
+    bool floating = false,
   }) {
     if (allDay) return DateFormat('yyyyMMdd').format(dt);
-    if (Recurrence.isRecurring(recurrenceRule)) {
+    if (floating || Recurrence.isRecurring(recurrenceRule)) {
       return DateFormat("yyyyMMdd'T'HHmmss").format(dt);
     }
     return _formatDateTime(dt);

@@ -30,6 +30,7 @@ class WindowsReminderService {
   StreamSubscription<List<Event>>? _eventSubscription;
   StreamSubscription<List<TodoItem>>? _taskSubscription;
   Timer? _midnightTimer;
+  Timer? _timeZoneTimer;
   Timer? _cancelRetry;
   Future<void>? _inFlight;
   bool _again = false;
@@ -51,6 +52,7 @@ class WindowsReminderService {
       onError: (Object _) {},
     );
     _scheduleMidnight();
+    _watchTimeZone();
     await refresh();
   }
 
@@ -67,6 +69,8 @@ class WindowsReminderService {
     NotificationService.clearOsScheduledIds();
     _midnightTimer?.cancel();
     _midnightTimer = null;
+    _timeZoneTimer?.cancel();
+    _timeZoneTimer = null;
     final events = _eventSubscription;
     final tasks = _taskSubscription;
     _eventSubscription = null;
@@ -86,6 +90,23 @@ class WindowsReminderService {
     return run;
   }
 
+  void _watchTimeZone() {
+    if (_timeZoneTimer != null) return;
+    (String, Duration) zone() {
+      final now = AppClock.now().toLocal();
+      return (now.timeZoneName, now.timeZoneOffset);
+    }
+
+    var previous = zone();
+    _timeZoneTimer = Timer.periodic(const Duration(minutes: 1), (_) {
+      final next = zone();
+      if (previous == next) return;
+      previous = next;
+      _scheduleMidnight();
+      unawaited(refresh());
+    });
+  }
+
   /// Runs [action] after every earlier serialized scheduler operation. Snooze
   /// and refresh share this lock so a native schedule cannot interleave with a
   /// reconciliation pass.
@@ -94,7 +115,7 @@ class WindowsReminderService {
     _queue = _queue.then((_) async {
       try {
         completer.complete(await action());
-      } catch (error, stack) {
+      } on Object catch (error, stack) {
         completer.completeError(error, stack);
       }
     });
@@ -204,7 +225,7 @@ class WindowsReminderService {
       try {
         await _toast.cancelAllExcept(const {});
         cleared = (await _toast.listScheduled())?.isEmpty == true;
-      } catch (_) {
+      } on Object catch (_) {
         // Keep the persisted ownership records until Windows confirms removal.
       }
       if (!cleared) {
@@ -296,7 +317,7 @@ class WindowsReminderService {
     var cancelFailed = false;
     try {
       await _toast.cancelAllExcept(keepIds);
-    } catch (_) {
+    } on Object catch (_) {
       // A failed prune must not abort scheduling the desired reminders.
       cancelFailed = true;
     }
@@ -313,7 +334,7 @@ class WindowsReminderService {
     List<String>? listed;
     try {
       listed = await _toast.listScheduled();
-    } catch (_) {
+    } on Object catch (_) {
       listed = null;
     }
     final enumerated = listed != null;

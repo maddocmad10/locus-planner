@@ -199,6 +199,11 @@ class _QuickCaptureSheetState extends ConsumerState<_QuickCaptureSheet> {
                                 id: Value(const Uuid().v4()),
                                 title: Value(title),
                                 startTime: Value(start),
+                                floatingStart: Value(
+                                  capture?.allDay == true
+                                      ? null
+                                      : FloatingTime.capture(start),
+                                ),
                                 allDay: Value(capture?.allDay ?? false),
                                 recurrenceRule: Value(capture?.recurrenceRule),
                                 hasReminder: Value(reminder != null),

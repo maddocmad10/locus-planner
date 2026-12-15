@@ -13,10 +13,13 @@ class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
             Intent.ACTION_BOOT_COMPLETED,
-            Intent.ACTION_MY_PACKAGE_REPLACED -> Reminders.fireDue(context)
+            Intent.ACTION_MY_PACKAGE_REPLACED -> Reminders.onClockChanged(context)
             Intent.ACTION_TIMEZONE_CHANGED,
-            Intent.ACTION_TIME_CHANGED,
-            Intent.ACTION_DATE_CHANGED -> Reminders.fireDue(context)
+            Intent.ACTION_TIME_CHANGED -> Reminders.onClockChanged(context)
+            Intent.ACTION_DATE_CHANGED -> {
+                Reminders.fireDue(context)
+                ReminderRefillJob.schedule(context)
+            }
         }
         TodayWidgetProvider.refreshAll(context)
     }

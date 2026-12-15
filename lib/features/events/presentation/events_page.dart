@@ -78,10 +78,11 @@ class _EventsPageState extends ConsumerState<EventsPage> {
     // Offered in the dropdown even if it isn't one of ours, so editing an
     // imported event doesn't silently change its category.
     final originalCategory = selectedCategory;
-    DateTime selectedDate = existingEvent?.startTime ?? AppClock.now();
-    TimeOfDay selectedTime = TimeOfDay.fromDateTime(
-      existingEvent?.startTime ?? AppClock.now(),
-    );
+    final eventStart = existingEvent == null
+        ? AppClock.now()
+        : Recurrence.projectFloatingEvent(existingEvent).startTime;
+    DateTime selectedDate = eventStart;
+    TimeOfDay selectedTime = TimeOfDay.fromDateTime(eventStart);
     bool hasReminder = existingEvent?.hasReminder ?? false;
     int reminderMinutes = existingEvent?.reminderMinutes ?? 10;
     String recurrenceRule = existingEvent?.recurrenceRule ?? Recurrence.none;

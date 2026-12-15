@@ -841,7 +841,7 @@ class _TodayScreenState extends ConsumerState<_TodayScreen> {
       context: context,
       builder: (_) => _EventEditDialog(
         event: event,
-        start: event.startTime,
+        start: Recurrence.projectFloatingEvent(event).startTime,
         imageResolver: (id) async {
           final service = await ref.read(attachmentServiceProvider.future);
           return service.thumbnailById(id);

@@ -5,11 +5,16 @@ created the wrapper. The tests cover share URIs and reminder queue behavior.
 Verify the minified APK on a device. Check native ZIP alignment with
 `zipalign -c -P 16 4 app-release.apk`.
 
-Android receives up to 500 planned reminders. The app rebuilds the queue
-while running and schedules a reminder to reopen Locus when the pending plan
-will run out. Android rearms the saved schedule after clock changes.
-Current planner rows store instants. Existing reminders keep those instants
-when the device travels to another time zone.
+Android stores up to 500 planned reminders and uses a persistent background
+job to refill the queue before it runs out. The job reads the current database
+in read-only mode. If Android delays the job until the refresh deadline,
+Locus prompts the user to reopen the app. A force-stopped app needs to be
+opened again before Android will run its jobs.
+
+New reminders entered with a local clock time follow the device time zone.
+Existing records and imported UTC or explicitly zoned times keep their saved
+instants. Floating reminders move through a skipped hour and use the earlier
+occurrence of a repeated hour. Verify both cases on the minified release.
 
 ## App ID
 

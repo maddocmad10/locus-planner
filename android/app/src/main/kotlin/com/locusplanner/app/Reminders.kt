@@ -10,6 +10,9 @@ import android.content.Intent
 import android.os.Build
 import org.json.JSONArray
 import org.json.JSONObject
+import java.time.DateTimeException
+import java.time.LocalDateTime
+import java.time.ZoneId
 
 /** One notification to show at [at], in epoch milliseconds. */
 data class Reminder(
@@ -19,7 +22,32 @@ data class Reminder(
     val title: String,
     val body: String,
     val entityId: String,
-)
+    val civilOccurrence: String? = null,
+    val leadMinutes: Int = 0,
+) {
+    fun inZone(zone: ZoneId): Reminder {
+        val civil = civilOccurrence ?: return this
+        return try {
+            val occurrence = LocalDateTime.parse(civil).atZone(zone).toInstant()
+            copy(at = occurrence.minusSeconds(leadMinutes * 60L).toEpochMilli())
+        } catch (error: DateTimeException) {
+            this
+        }
+    }
+
+    companion object {
+        fun fromChannel(raw: Map<String, Any?>) = Reminder(
+            id = raw["id"] as String,
+            kind = (raw["kind"] as String?) ?: "event",
+            at = (raw["at"] as Number).toLong(),
+            title = raw["title"] as String,
+            body = raw["body"] as String,
+            entityId = (raw["entityId"] as String?) ?: "",
+            civilOccurrence = raw["civilOccurrence"] as? String,
+            leadMinutes = (raw["leadMinutes"] as? Number)?.toInt() ?: 0,
+        ).inZone(ZoneId.systemDefault())
+    }
+}
 
 /**
  * Event reminders that work while the app is closed.
@@ -41,6 +69,9 @@ object Reminders {
     private const val KEY_EXACT_ENABLED = "exact_enabled"
     private const val KEY_REFRESH_BY = "refresh_by"
     private const val KEY_REFRESH_NOTICE_SENT = "refresh_notice_sent"
+    private const val KEY_ENABLED = "plan_enabled"
+    private const val KEY_GENERATION = "plan_generation"
+    private const val KEY_DELIVERED = "delivered"
     private const val ALARM_REQUEST_CODE = 7301
     private const val MAX_STATS = 200
 
@@ -61,6 +92,8 @@ object Reminders {
                     title = item.getString("title"),
                     body = item.getString("body"),
                     entityId = item.optString("entityId", ""),
+                    civilOccurrence = item.optString("civilOccurrence").ifEmpty { null },
+                    leadMinutes = item.optInt("leadMinutes"),
                 )
             }
         } catch (e: Exception) {
@@ -68,7 +101,12 @@ object Reminders {
         }
     }
 
-    private fun save(context: Context, items: List<Reminder>, refreshBy: Long? = null) {
+    private fun save(
+        context: Context,
+        items: List<Reminder>,
+        refreshBy: Long? = null,
+        enabled: Boolean = true,
+    ) {
         val array = JSONArray()
         for (item in items) {
             array.put(
@@ -78,7 +116,9 @@ object Reminders {
                     .put("at", item.at)
                     .put("title", item.title)
                     .put("body", item.body)
-                    .put("entityId", item.entityId),
+                    .put("entityId", item.entityId)
+                    .put("civilOccurrence", item.civilOccurrence)
+                    .put("leadMinutes", item.leadMinutes),
             )
         }
         // commit(), not apply(): this can run in a receiver whose process may
@@ -88,19 +128,29 @@ object Reminders {
             .putString(KEY_ITEMS, array.toString())
         if (refreshBy != null) {
             edit.putLong(KEY_REFRESH_BY, refreshBy)
+                .putBoolean(KEY_ENABLED, enabled)
+                .putLong(KEY_GENERATION, generation(context) + 1)
                 .remove(KEY_REFRESH_NOTICE_SENT)
         }
         edit.commit()
     }
 
     /** Replaces every pending reminder with [items] and re-arms the alarm. */
-    fun replaceAll(context: Context, items: List<Reminder>, refreshBy: Long? = null) {
+    fun replaceAll(
+        context: Context,
+        items: List<Reminder>,
+        refreshBy: Long? = null,
+        scheduleRefill: Boolean = true,
+    ) {
         // A reminder that is due but whose alarm was late must not be lost
         // just because the app was opened and sent a fresh list that no longer
         // contains it.
         fireDue(context, notifyRefresh = false)
         val now = System.currentTimeMillis()
-        val kept = items.filter { now - it.at <= MAX_LATENESS_MS }.sortedBy { it.at }
+        val delivered = delivered(context, now)
+        val kept = items.filter {
+            now - it.at <= MAX_LATENESS_MS && !delivered.has(it.id)
+        }.sortedBy { it.at }
         save(context, kept, refreshBy ?: 0L)
         recordStat(
             context,
@@ -111,11 +161,31 @@ object Reminders {
             count = kept.size,
         )
         schedule(context)
+        if (scheduleRefill) ReminderRefillJob.schedule(context)
     }
 
-    fun cancelAll(context: Context) {
-        save(context, emptyList(), 0L)
+    fun cancelAll(context: Context, scheduleRefill: Boolean = true) {
+        save(context, emptyList(), 0L, enabled = false)
         schedule(context)
+        if (scheduleRefill) ReminderRefillJob.schedule(context)
+    }
+
+    fun generation(context: Context): Long =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getLong(KEY_GENERATION, 0L)
+
+    fun refillDeadline(context: Context): Long? {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (!prefs.getBoolean(KEY_ENABLED, true)) return null
+        return prefs.getLong(KEY_REFRESH_BY, 0L)
+    }
+
+    fun onClockChanged(context: Context) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putLong(KEY_GENERATION, generation(context) + 1).commit()
+        val zone = ZoneId.systemDefault()
+        save(context, load(context).map { it.inZone(zone) })
+        fireDue(context, notifyRefresh = false)
+        ReminderRefillJob.schedule(context, immediate = true)
     }
 
     /**
@@ -125,14 +195,18 @@ object Reminders {
      */
     fun fireDue(context: Context, notifyRefresh: Boolean = true) {
         val now = System.currentTimeMillis()
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val delivered = delivered(context, now)
         val (due, upcoming) = load(context).partition { it.at <= now }
         if (due.isNotEmpty()) save(context, upcoming)
         val alarmType = if (exactRemindersEnabled(context)) "exact" else "approximate"
         for (reminder in due) {
             val lateness = now - reminder.at
             val minutesLate = (lateness / 60_000L).toInt().coerceAtLeast(0)
+            if (delivered.has(reminder.id)) continue
             if (lateness <= MAX_LATENESS_MS) {
                 show(context, reminder)
+                delivered.put(reminder.id, now)
                 recordStat(
                     context,
                     kind = reminder.kind,
@@ -150,7 +224,13 @@ object Reminders {
                 )
             }
         }
-        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (due.isNotEmpty()) {
+            val newest = delivered.keys().asSequence().sortedByDescending { delivered.getLong(it) }
+                .take(1500)
+            val bounded = JSONObject()
+            newest.forEach { bounded.put(it, delivered.getLong(it)) }
+            prefs.edit().putString(KEY_DELIVERED, bounded.toString()).commit()
+        }
         if (notifyRefresh && needsRefresh(context) &&
             !prefs.getBoolean(KEY_REFRESH_NOTICE_SENT, false)
         ) {
@@ -163,6 +243,21 @@ object Reminders {
             prefs.edit().putBoolean(KEY_REFRESH_NOTICE_SENT, true).commit()
         }
         schedule(context)
+    }
+
+    private fun delivered(context: Context, now: Long): JSONObject {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val recent = JSONObject()
+        val stored = try {
+            JSONObject(prefs.getString(KEY_DELIVERED, "{}") ?: "{}")
+        } catch (error: org.json.JSONException) {
+            return recent
+        }
+        for (id in stored.keys()) {
+            val at = stored.optLong(id, 0L)
+            if (now - at <= 14 * 24 * 60 * 60 * 1000L) recent.put(id, at)
+        }
+        return recent
     }
 
     fun needsRefresh(context: Context): Boolean {

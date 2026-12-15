@@ -6,7 +6,7 @@ import 'package:drift/drift.dart' show Variable;
 import 'package:flutter/foundation.dart'
     show LicenseEntryWithLineBreaks, LicenseRegistry;
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show rootBundle;
+import 'package:flutter/services.dart' show MethodChannel, rootBundle;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:window_manager/window_manager.dart';
 import 'package:tray_manager/tray_manager.dart';
@@ -38,9 +38,18 @@ import 'features/events/data/event_repository.dart';
 import 'features/events/data/reminder_inbox_service.dart';
 import 'features/tasks/data/task_repository.dart';
 import 'features/mobile/data/mobile_sync_client.dart';
+import 'features/mobile/data/reminder_background.dart';
 import 'core/providers/quick_capture_provider.dart';
 
 final SingleInstanceService _singleInstanceService = SingleInstanceService();
+
+@pragma('vm:entry-point')
+Future<void> reminderBackgroundMain() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await refillAndroidReminders(
+    const MethodChannel('locus_planner/reminder_refill'),
+  );
+}
 
 Future<void> main(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -754,7 +763,7 @@ Future<void> _shutdown({
     await container.read(reminderInboxServiceProvider).markStopped();
   } catch (_) {}
   try {
-    container.read(quickCaptureServiceProvider).dispose();
+    await container.read(quickCaptureServiceProvider).dispose();
   } catch (_) {}
   try {
     await container.read(lanSyncServerProvider).stop();

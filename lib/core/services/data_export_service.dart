@@ -1059,6 +1059,7 @@ class DataExportService {
             _strOrNull(e, 'descriptionFormat') == 'md1' ? 'md1' : 'plain',
           ),
           startTime: Value(_dt(e['startTime'], 'startTime')),
+          floatingStart: Value(_strOrNull(e, 'floatingStart')),
           endTime: Value(_dtOrNull(e['endTime'], 'endTime')),
           category: Value(_strOrNull(e, 'category') ?? 'general'),
           hasReminder: Value(_bool(e, 'hasReminder', fallback: false)),
@@ -1327,6 +1328,7 @@ class DataExportService {
           parentId: Value(todoParentById[id]),
           projectId: Value(linked ? projectId : null),
           reminderAt: Value(_dtOrNull(t['reminderAt'], 'reminderAt')),
+          floatingReminder: Value(_strOrNull(t, 'floatingReminder')),
           dueKind: Value(
             CompletionSlot.isKnownKind(_strOrNull(t, 'dueKind'))
                 ? _strOrNull(t, 'dueKind')!

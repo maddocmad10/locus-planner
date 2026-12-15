@@ -1,4 +1,5 @@
 import 'dart:convert';
+import '../reminders/floating_time.dart';
 import 'dart:developer' as developer;
 
 import 'package:crypto/crypto.dart';
@@ -161,6 +162,7 @@ class SyncChangeApplier {
             'description',
             'description_format',
             'start_time',
+            'floating_start',
             'end_time',
             'category',
             'has_reminder',
@@ -175,6 +177,7 @@ class SyncChangeApplier {
           // added columns as their database defaults instead of rejecting it.
           defaults: {
             'description_format': 'plain',
+            'floating_start': null,
             'all_day': 0,
             'recurrence_end': null,
             'recurrence_exceptions': '[]',
@@ -292,6 +295,7 @@ class SyncChangeApplier {
             'parent_id',
             'project_id',
             'reminder_at',
+            'floating_reminder',
             'estimated_minutes',
             'is_important',
             'urgency_override',
@@ -314,6 +318,7 @@ class SyncChangeApplier {
             'parent_id': null,
             'project_id': null,
             'reminder_at': null,
+            'floating_reminder': null,
             'estimated_minutes': null,
             'is_important': 0,
             'urgency_override': null,
@@ -1517,6 +1522,26 @@ class SyncChangeApplier {
       }
     }
 
+    final floating = _floatingColumns(type);
+    if (localRow != null &&
+        floating != null &&
+        (updates.containsKey(floating.epoch) ||
+            updates.containsKey(floating.civil))) {
+      final epoch = updates.containsKey(floating.epoch)
+          ? updates[floating.epoch]
+          : localRow[floating.epoch];
+      final civil = updates.containsKey(floating.civil)
+          ? updates[floating.civil]
+          : localRow[floating.civil];
+      if (civil != null && !FloatingTime.belongsTo(epoch, civil)) {
+        updates[floating.civil] = null;
+        winning[floating.civil] =
+            winning[floating.epoch] ??
+            winning[floating.civil] ??
+            _LocalVersion(incomingVersion, incomingCounter, incomingDevice);
+      }
+    }
+
     if (localRow == null) {
       if (revivingDeleted) {
         // Undo may only recreate a fully supplied row with valid parents.
@@ -1545,6 +1570,7 @@ class SyncChangeApplier {
         }
         throw const FormatException('Invalid payload value');
       }).toList();
+      _sanitizeFloatingValues(type, schema.columns, values);
       await _db.customStatement(
         'INSERT OR REPLACE INTO ${schema.table} '
         '(${schema.columns.join(', ')}) '
@@ -2362,6 +2388,7 @@ class SyncChangeApplier {
       }
     }
 
+    _sanitizeFloatingValues(type, schema.columns, values);
     await _upsertRow(schema.table, schema.columns, values);
     await _recordVersion(
       type,
@@ -2373,6 +2400,27 @@ class SyncChangeApplier {
       deleted: false,
     );
     return true;
+  }
+
+  static ({String epoch, String civil})? _floatingColumns(String type) =>
+      switch (type) {
+        'event' => (epoch: 'start_time', civil: 'floating_start'),
+        'todo' => (epoch: 'reminder_at', civil: 'floating_reminder'),
+        _ => null,
+      };
+
+  static void _sanitizeFloatingValues(
+    String type,
+    List<String> columns,
+    List<Object?> values,
+  ) {
+    final floating = _floatingColumns(type);
+    if (floating == null) return;
+    final epoch = columns.indexOf(floating.epoch);
+    final civil = columns.indexOf(floating.civil);
+    if (!FloatingTime.belongsTo(values[epoch], values[civil])) {
+      values[civil] = null;
+    }
   }
 
   Future<void> _upsertRow(

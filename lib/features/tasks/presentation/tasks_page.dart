@@ -110,7 +110,9 @@ class _TasksPageState extends ConsumerState<TasksPage> {
     final parentId = existing?.parentId ?? parent?.id;
     var startDate = existing?.startDate;
     DateTime? dueDate = existing?.dueDate ?? initialDueDate;
-    DateTime? reminderAt = existing?.reminderAt;
+    DateTime? reminderAt = existing == null
+        ? null
+        : TaskSchedule.reminderTime(existing);
     var priority = TaskPriority.fromStorage(existing?.priority);
     var recurrenceRule = existing?.recurrenceRule ?? Recurrence.none;
     final afterCompletionController = TextEditingController(
@@ -1052,7 +1054,7 @@ class _TaskCard extends StatelessWidget {
     final startLabel = task.startDate == null
         ? null
         : 'Starts: ${DateFormat('MMM dd, yyyy').format(task.startDate!)}';
-    final reminder = task.reminderAt;
+    final reminder = TaskSchedule.reminderTime(task);
     final hasDetails =
         task.notes != null ||
         startLabel != null ||

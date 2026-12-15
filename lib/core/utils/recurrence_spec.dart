@@ -142,8 +142,9 @@ class RecurrenceSpec {
   List<Event> expandEvent(Event event, DateTime from, DateTime to) {
     final result = <Event>[];
     final exceptions = _exceptionKeys(event.recurrenceExceptions);
-    var month = DateTime(from.year, from.month);
-    final lastMonth = DateTime(to.year, to.month);
+    final date = event.startTime.isUtc ? DateTime.utc : DateTime.new;
+    var month = date(from.year, from.month);
+    final lastMonth = date(to.year, to.month);
     while (!month.isAfter(lastMonth)) {
       final occurrence = _monthlyOccurrence(month, event.startTime);
       if (occurrence != null &&
@@ -159,11 +160,15 @@ class RecurrenceSpec {
             startTime: occurrence,
             endTime: event.endTime == null
                 ? const Value(null)
-                : Value(DayMath.addDays(event.endTime!, delta)),
+                : Value(
+                    event.endTime!.isUtc
+                        ? event.endTime!.add(Duration(days: delta))
+                        : DayMath.addDays(event.endTime!, delta),
+                  ),
           ),
         );
       }
-      month = DateTime(month.year, month.month + 1);
+      month = date(month.year, month.month + 1);
     }
     return result;
   }
@@ -185,13 +190,14 @@ class RecurrenceSpec {
       '${value.day.toString().padLeft(2, '0')}';
 
   DateTime? _monthlyOccurrence(DateTime month, DateTime start) {
+    final date = start.isUtc ? DateTime.utc : DateTime.new;
     final ordinal = this.ordinal;
     final weekday = this.weekday;
     if (ordinal == null || weekday == null) return null;
-    final daysInMonth = DateTime(month.year, month.month + 1, 0).day;
+    final daysInMonth = date(month.year, month.month + 1, 0).day;
     if (ordinal == -1) {
       for (var day = daysInMonth; day >= 1; day--) {
-        final candidate = DateTime(
+        final candidate = date(
           month.year,
           month.month,
           day,
@@ -204,11 +210,11 @@ class RecurrenceSpec {
       }
       return null;
     }
-    final firstWeekday = DateTime(month.year, month.month, 1).weekday;
+    final firstWeekday = date(month.year, month.month, 1).weekday;
     final offset = (weekday - firstWeekday + 7) % 7;
     final day = 1 + offset + (ordinal - 1) * 7;
     if (day > daysInMonth) return null;
-    return DateTime(
+    return date(
       month.year,
       month.month,
       day,

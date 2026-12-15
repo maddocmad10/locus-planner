@@ -43,9 +43,23 @@ void main() {
       21,
       24,
       28,
+      31,
     ]) {
       await upgradePair(from, AppDatabase.currentSchemaVersion);
     }
+  });
+
+  test('schema 31 reminders retain their original times when upgraded', () async {
+    final schema = await verifier.schemaAt(31);
+    schema.rawDatabase.execute(
+      "INSERT INTO events (id, title, start_time) VALUES ('legacy', 'Legacy', 1800795600)",
+    );
+    final db = AppDatabase.forTesting(schema.newConnection());
+    addTearDown(db.close);
+    await verifier.migrateAndValidate(db, AppDatabase.currentSchemaVersion);
+    final event = await db.select(db.events).getSingle();
+    expect(event.startTime.millisecondsSinceEpoch, 1800795600000);
+    expect(event.floatingStart, isNull);
   });
 
   test('schema 12 and 13 upgrade to the current version', () async {

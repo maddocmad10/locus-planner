@@ -16,6 +16,7 @@ class IcsEvent {
     this.isAllDay = false,
     this.tzid,
     this.tzResolved = true,
+    this.floatingStart = false,
     this.recurrenceId,
     this.recurrenceIdRaw,
     this.exdates = const [],
@@ -44,6 +45,7 @@ class IcsEvent {
 
   /// False when a TZID could not be resolved and floating local time was used.
   final bool tzResolved;
+  final bool floatingStart;
 
   /// Present on a modified occurrence (RECURRENCE-ID).
   final DateTime? recurrenceId;
@@ -355,6 +357,10 @@ class IcsParser {
         category: category,
         isAllDay: start.isAllDay,
         tzid: tzid,
+        floatingStart:
+            !start.isAllDay &&
+            (tzid == null || tzid.isEmpty) &&
+            !startProperty.value.toUpperCase().endsWith('Z'),
         tzResolved: start.tzResolved,
         recurrenceId: recurrenceId,
         recurrenceIdRaw: recurrenceIdProperty?.value.trim(),

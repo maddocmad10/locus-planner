@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import '../../../core/db/app_database.dart';
+import '../../../core/reminders/floating_time.dart';
 import '../../../core/utils/completion_slot.dart';
 import '../../../core/utils/day_math.dart';
 import '../../../core/utils/recurrence.dart';
@@ -599,12 +600,15 @@ class TaskSchedule {
 
   /// A moment to show a reminder, or null when it is in the past or absent.
   static DateTime? pendingReminder(TodoItem task, DateTime now) {
-    final reminder = task.reminderAt;
+    final reminder = reminderTime(task);
     if (task.completed || reminder == null || !reminder.isAfter(now)) {
       return null;
     }
     return reminder;
   }
+
+  static DateTime? reminderTime(TodoItem task) =>
+      FloatingTime.optional(task.reminderAt, task.floatingReminder);
 }
 
 /// The filter strip above the task list.

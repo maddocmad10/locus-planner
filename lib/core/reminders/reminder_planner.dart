@@ -3,6 +3,7 @@ import '../models/reminder_kind.dart';
 import '../utils/recurrence.dart';
 import '../utils/recurrence_spec.dart';
 import 'reminder_identity.dart';
+import 'floating_time.dart';
 
 /// A neutral reminder source the planner can schedule. [at] is already the
 /// moment the notification should fire, while [occurrenceStart] identifies the
@@ -15,6 +16,8 @@ class PlannedSource {
     required this.at,
     required this.body,
     this.occurrenceStart,
+    this.civilOccurrence,
+    this.leadMinutes = 0,
   });
 
   final ReminderKind kind;
@@ -23,6 +26,8 @@ class PlannedSource {
   final DateTime at;
   final String body;
   final DateTime? occurrenceStart;
+  final String? civilOccurrence;
+  final int leadMinutes;
 
   DateTime get occurrence => occurrenceStart ?? at;
 }
@@ -37,6 +42,8 @@ class PlannedReminder {
     required this.fireAt,
     required this.title,
     required this.body,
+    this.civilOccurrence,
+    this.leadMinutes = 0,
   });
 
   /// Canonical occurrence key (`kind:entityId@occurrenceStartMs`). Unique per
@@ -49,6 +56,8 @@ class PlannedReminder {
   final DateTime fireAt;
   final String title;
   final String body;
+  final String? civilOccurrence;
+  final int leadMinutes;
 
   String get eventId => entityId;
 
@@ -62,12 +71,20 @@ class PlannedReminder {
 
   /// The form sent to the Android side.
   Map<String, Object> toMap() => {
-    'id': id,
+    'id': civilOccurrence == null
+        ? id
+        : canonicalReminderKey(
+            kind,
+            entityId,
+            DateTime.parse('${civilOccurrence}Z'),
+          ),
     'kind': kind.name,
     'entityId': entityId,
     'at': fireAt.millisecondsSinceEpoch,
     'title': title,
     'body': body,
+    'civilOccurrence': ?civilOccurrence,
+    if (civilOccurrence != null) 'leadMinutes': leadMinutes,
   };
 }
 
@@ -100,6 +117,8 @@ class ReminderPlanner {
             fireAt: source.at,
             title: source.title,
             body: source.body,
+            civilOccurrence: source.civilOccurrence,
+            leadMinutes: source.leadMinutes,
           ),
     ];
     planned.sort((a, b) {
@@ -123,6 +142,37 @@ class ReminderPlanner {
     for (final event in events) {
       if (!event.hasReminder || event.reminderMinutes < 0) continue;
       final lead = Duration(minutes: event.reminderMinutes);
+      final floating = FloatingTime.civilFor(
+        event.startTime,
+        event.floatingStart,
+      );
+      if (floating != null) {
+        var count = 0;
+        for (final occurrence in Recurrence.floatingOccurrences(
+          event,
+          floating,
+          now.add(lead),
+          until.add(lead).add(const Duration(seconds: 1)),
+        )) {
+          final start = occurrence.event.startTime;
+          final at = start.subtract(lead);
+          if (!at.isAfter(now) || at.isAfter(until)) continue;
+          if (count++ == perEventLimit) break;
+          sources.add(
+            PlannedSource(
+              kind: ReminderKind.event,
+              id: event.id,
+              title: event.title,
+              at: at,
+              body: bodyFor(event.reminderMinutes),
+              occurrenceStart: start,
+              civilOccurrence: occurrence.civilStart,
+              leadMinutes: event.reminderMinutes,
+            ),
+          );
+        }
+        continue;
+      }
       final spec = RecurrenceSpec.tryParse(event.recurrenceSpec);
       if (spec?.isMonthlyWeekday == true) {
         for (final occurrence in spec!.expandEvent(
@@ -181,19 +231,24 @@ class ReminderPlanner {
     Iterable<TodoItem> tasks, {
     required DateTime now,
   }) {
-    return [
-      for (final task in tasks)
-        if (!task.completed &&
-            task.reminderAt != null &&
-            task.reminderAt!.isAfter(now))
-          PlannedSource(
-            kind: ReminderKind.task,
-            id: task.id,
-            title: task.title,
-            at: task.reminderAt!,
-            body: 'Task reminder',
-          ),
-    ];
+    final result = <PlannedSource>[];
+    for (final task in tasks) {
+      final stored = task.reminderAt;
+      if (task.completed || stored == null) continue;
+      final at = FloatingTime.resolve(stored, task.floatingReminder);
+      if (!at.isAfter(now)) continue;
+      result.add(
+        PlannedSource(
+          kind: ReminderKind.task,
+          id: task.id,
+          title: task.title,
+          at: at,
+          body: 'Task reminder',
+          civilOccurrence: FloatingTime.civilFor(stored, task.floatingReminder),
+        ),
+      );
+    }
+    return result;
   }
 
   /// The text under an event title.
