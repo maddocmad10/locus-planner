@@ -9,6 +9,7 @@ class _EventEditResult {
     this.allDay = false,
     this.delete = false,
     this.recurrenceRule,
+    this.recurrenceSpec,
     this.skipOccurrence,
   });
 
@@ -19,6 +20,7 @@ class _EventEditResult {
   final bool allDay;
   final bool delete;
   final String? recurrenceRule;
+  final String? recurrenceSpec;
   final DateTime? skipOccurrence;
 }
 
@@ -26,6 +28,7 @@ class _EventEditDialog extends StatefulWidget {
   const _EventEditDialog({
     required this.event,
     required this.start,
+    this.occurrence,
     this.onDownload,
     this.onKeep,
     this.imageResolver,
@@ -33,6 +36,7 @@ class _EventEditDialog extends StatefulWidget {
 
   final Event event;
   final DateTime start;
+  final DateTime? occurrence;
   final Md1ImageResolver? imageResolver;
   final Future<bool> Function(Attachment attachment)? onDownload;
   final Future<void> Function(Attachment attachment, bool pinned)? onKeep;
@@ -42,6 +46,7 @@ class _EventEditDialog extends StatefulWidget {
 }
 
 class _EventEditDialogState extends State<_EventEditDialog> {
+  static const _monthlyWeekday = 'monthly_weekday';
   late final TextEditingController _controller;
   late final TextEditingController _descriptionController;
   late DateTime _start;
@@ -58,7 +63,11 @@ class _EventEditDialogState extends State<_EventEditDialog> {
     );
     _start = widget.start;
     _allDay = widget.event.allDay;
-    _recurrenceRule = widget.event.recurrenceRule ?? Recurrence.none;
+    _recurrenceRule = Recurrence.isMonthlyWeekdayEvent(widget.event)
+        ? _monthlyWeekday
+        : Recurrence.isRecurring(widget.event.recurrenceRule)
+        ? widget.event.recurrenceRule!
+        : Recurrence.none;
     _descriptionFormat = widget.event.descriptionFormat;
   }
 
@@ -95,7 +104,7 @@ class _EventEditDialogState extends State<_EventEditDialog> {
 
   @override
   Widget build(BuildContext context) {
-    final recurring = Recurrence.isRecurring(widget.event.recurrenceRule);
+    final recurring = Recurrence.isRecurringEvent(widget.event);
     return AlertDialog(
       title: const Text('Edit event'),
       content: Column(
@@ -147,14 +156,18 @@ class _EventEditDialogState extends State<_EventEditDialog> {
           const SizedBox(height: 8),
           DropdownButtonFormField<String>(
             initialValue: _recurrenceRule,
-            items: Recurrence.values
-                .map(
-                  (rule) => DropdownMenuItem(
-                    value: rule,
-                    child: Text(Recurrence.label(rule)),
-                  ),
-                )
-                .toList(),
+            items: [
+              if (Recurrence.isMonthlyWeekdayEvent(widget.event))
+                DropdownMenuItem(
+                  value: _monthlyWeekday,
+                  child: Text(Recurrence.eventLabel(widget.event)),
+                ),
+              for (final rule in Recurrence.values)
+                DropdownMenuItem(
+                  value: rule,
+                  child: Text(Recurrence.label(rule)),
+                ),
+            ],
             onChanged: (value) =>
                 setState(() => _recurrenceRule = value ?? Recurrence.none),
             decoration: const InputDecoration(labelText: 'Repeat'),
@@ -162,21 +175,24 @@ class _EventEditDialogState extends State<_EventEditDialog> {
           if (recurring) ...[
             const SizedBox(height: 8),
             Text(
-              'Changes apply to every repeat. Skip this occurrence to remove '
-              'only the selected day.',
+              widget.occurrence == null
+                  ? 'Changes apply to every repeat.'
+                  : 'Changes apply to every repeat. Skip this occurrence to '
+                        'remove only the selected day.',
               style: Theme.of(context).textTheme.bodySmall,
             ),
-            Align(
-              alignment: Alignment.centerLeft,
-              child: TextButton.icon(
-                onPressed: () => Navigator.pop(
-                  context,
-                  _EventEditResult(skipOccurrence: widget.start),
+            if (widget.occurrence != null)
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton.icon(
+                  onPressed: () => Navigator.pop(
+                    context,
+                    _EventEditResult(skipOccurrence: widget.occurrence),
+                  ),
+                  icon: const Icon(Icons.event_busy_outlined),
+                  label: const Text('Skip this occurrence'),
                 ),
-                icon: const Icon(Icons.event_busy_outlined),
-                label: const Text('Skip this occurrence'),
               ),
-            ),
           ],
         ],
       ),
@@ -206,7 +222,14 @@ class _EventEditDialogState extends State<_EventEditDialog> {
                   : _descriptionFormat,
               start: _start,
               allDay: _allDay,
-              recurrenceRule: _recurrenceRule,
+              recurrenceRule:
+                  _recurrenceRule == _monthlyWeekday ||
+                      _recurrenceRule == Recurrence.none
+                  ? null
+                  : _recurrenceRule,
+              recurrenceSpec: _recurrenceRule == _monthlyWeekday
+                  ? widget.event.recurrenceSpec
+                  : null,
             ),
           ),
           child: const Text('Save'),

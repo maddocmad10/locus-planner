@@ -370,6 +370,36 @@ void main() {
     expect(await titleOf(phone, 't1'), isNull);
   });
 
+  test('schema 31 event and task undo can revive a tombstone', () async {
+    Future<void> insertEvent() => desktop.customStatement(
+      "INSERT INTO events (id, title, start_time) VALUES ('e1', 'Event', 1760000000)",
+    );
+    await insertEvent();
+    await insertTodo(desktop, 't1', 'Task');
+    await desktop.delete(desktop.events).go();
+    await desktop.delete(desktop.todoItems).go();
+    await insertEvent();
+    await insertTodo(desktop, 't1', 'Task');
+
+    final applier = SyncChangeApplier(phone);
+    for (final change in await outbox(desktop)) {
+      final payload = change['payload'] as Map<String, dynamic>;
+      final versions = payload['fv'] as Map<String, dynamic>?;
+      for (final field in [
+        'floating_start',
+        'floating_recurrence_end',
+        'floating_reminder',
+      ]) {
+        payload.remove(field);
+        versions?.remove(field);
+      }
+      final result = await applier.apply([change]);
+      expect(result.receipts.single.outcome, 'applied');
+    }
+    expect(await titleOf(phone, 't1'), 'Task');
+    expect((await phone.select(phone.events).getSingle()).title, 'Event');
+  });
+
   test('field-origins-v2 keeps the original writer id', () async {
     final applier = SyncChangeApplier(phone);
     await applier.apply([

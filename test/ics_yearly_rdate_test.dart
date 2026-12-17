@@ -26,13 +26,13 @@ void main() {
   ).replaceAll('\r\n ', '');
 
   test('a Feb 29 yearly series gets Feb 28 dates for non-leap years', () {
-    final ics = unfolded([_event(DateTime(2028, 2, 29, 9), 'yearly')]);
+    final ics = unfolded([_event(DateTime.utc(2028, 2, 29, 9), 'yearly')]);
 
     expect(ics, contains('RRULE:FREQ=YEARLY'));
     expect(
       ics,
       contains(
-        'RDATE:20290228T090000,20300228T090000,20310228T090000,20330228T090000',
+        'RDATE:20290228T090000Z,20300228T090000Z,20310228T090000Z,20330228T090000Z',
       ),
     );
     expect(ics, isNot(contains('20320228')), reason: '2032 is a leap year');

@@ -173,6 +173,32 @@ class Recurrence {
     return null;
   }
 
+  static bool isMonthlyWeekdayEvent(Event event) =>
+      RecurrenceSpec.tryParse(event.recurrenceSpec)?.isMonthlyWeekday == true;
+
+  static bool isRecurringEvent(Event event) =>
+      isRecurring(event.recurrenceRule) || isMonthlyWeekdayEvent(event);
+
+  static String eventLabel(Event event) => isMonthlyWeekdayEvent(event)
+      ? 'Monthly by weekday'
+      : label(event.recurrenceRule);
+
+  /// A UTC-shaped value for comparing and exporting civil dates.
+  static DateTime? floatingEnd(Event event, String civilStart) {
+    final end = event.recurrenceEnd;
+    if (end == null) return null;
+    final civilEnd = FloatingTime.civilFor(end, event.floatingRecurrenceEnd);
+    if (civilEnd != null) return DateTime.parse('${civilEnd}Z');
+
+    // Older rows recorded only the instant. When the original zone is
+    // unavailable, approximate its offset from the saved start.
+    if (FloatingTime.civil(event.startTime.toLocal()) == civilStart) {
+      return DateTime.parse('${FloatingTime.civil(end.toLocal())}Z');
+    }
+    final start = DateTime.parse('${civilStart}Z');
+    return end.toUtc().add(start.difference(event.startTime));
+  }
+
   static Event projectFloatingEvent(Event event) {
     final start = FloatingTime.resolve(event.startTime, event.floatingStart);
     if (start.isAtSameMomentAs(event.startTime)) return event;
@@ -210,9 +236,7 @@ class Recurrence {
     final template = source.copyWith(
       startTime: seed,
       endTime: Value(duration == null ? null : seed.add(duration)),
-      recurrenceEnd: Value(
-        source.recurrenceEnd == null ? null : asCivil(source.recurrenceEnd!),
-      ),
+      recurrenceEnd: Value(floatingEnd(source, civilStart)),
     );
     const margin = Duration(days: 1);
     for (final occurrence in _expand(

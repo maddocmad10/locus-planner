@@ -384,6 +384,38 @@ void main() {
       }
     });
 
+    testWidgets('skipping a later event occurrence keeps the first', (
+      tester,
+    ) async {
+      AppClock.now = () => DateTime(2026, 10, 28, 8);
+      try {
+        await db
+            .into(db.events)
+            .insert(
+              EventsCompanion.insert(
+                id: 'standup',
+                title: 'Standup',
+                startTime: DateTime(2026, 10, 26, 9),
+                recurrenceRule: const Value('daily'),
+              ),
+            );
+        await pumpApp(tester);
+        await tester.tap(find.text('Standup'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        await tester.tap(find.text('Skip this occurrence'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+
+        final event = await db.select(db.events).getSingle();
+        expect(event.recurrenceExceptions, '["2026-10-28"]');
+        expect(event.startTime, DateTime(2026, 10, 26, 9));
+        expect(find.text('Standup'), findsNothing);
+      } finally {
+        await closeApp(tester);
+      }
+    });
+
     testWidgets('upcoming days can be browsed and habits toggled', (
       tester,
     ) async {

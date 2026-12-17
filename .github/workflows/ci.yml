@@ -84,13 +84,11 @@ jobs:
         run: |
           bash gradlew :app:testDebugUnitTest
           test -n "$(find ../build/app -path '*/test-results/testDebugUnitTest/TEST-*.xml' -print)"
-      - name: Build debug-signed release AAB (build check only)
+      - name: Run tagged release build script (unsigned)
         env:
-          LOCUS_ALLOW_DEBUG_SIGNING: 'true'
-        run: >-
-          flutter build appbundle --release
-          --dart-define=LOCUS_DB_ENCRYPTION=true
-          --obfuscate --split-debug-info=build/symbols/android
+          LOCUS_SUPPORT_EMAIL: locus-ci@example.org
+          LOCUS_PRIVACY_URL: https://example.org/locus-ci-privacy
+        run: bash tool/build_android_release.sh --unsigned-for-ci
       - name: Verify the bundled SQLite3MultipleCiphers ABI libraries
         run: |
           dart tool/verify_release_bundle.dart --platform=android --path=build/app/outputs/flutter-apk/app-release.apk

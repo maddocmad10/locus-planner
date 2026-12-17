@@ -382,11 +382,18 @@ class NotificationService {
     }
   }
 
-  /// Cancels fallbacks whose moment passed while the machine slept. The
-  /// persisted platform row still surfaces the occurrence in the inbox.
-  void cancelPassedReminders(DateTime now) {
+  void pruneReminderTimers(
+    bool Function(String id, String kind, String entityId, DateTime fireAt)
+    keep,
+  ) {
     for (final entry in _scheduledReminders.entries.toList()) {
-      if (!entry.value.scheduledTime.isAfter(now)) {
+      final reminder = entry.value;
+      if (!keep(
+        reminder.stableId ?? entry.key,
+        reminder.kind,
+        reminder.entityId,
+        reminder.scheduledTime,
+      )) {
         _scheduledReminders.remove(entry.key)?.timer?.cancel();
       }
     }
@@ -431,9 +438,14 @@ class NotificationService {
     final minutesLate = lateness.inMinutes < 0 ? 0 : lateness.inMinutes;
     if (lateness <= maxReminderLateness) {
       try {
+        final hideTitles =
+            await _db?.getSetting(
+              AppDatabase.hideNotificationTitlesSettingKey,
+            ) ==
+            '1';
         await showNow(
-          title: entry.title,
-          body: entry.body,
+          title: hideTitles ? 'Locus reminder' : entry.title,
+          body: hideTitles ? '' : entry.body,
           suppressKey: entry.suppressKey,
         );
         ReminderDiagnostics.fired(kind: kind, minutesLate: minutesLate);

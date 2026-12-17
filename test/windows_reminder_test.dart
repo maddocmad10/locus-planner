@@ -346,6 +346,66 @@ void main() {
     expect(notifications.scheduledReminderKeys, hasLength(1));
   });
 
+  test('Windows fallbacks redact existing timers at delivery', () async {
+    await notifications.scheduleTaskReminder(
+      taskId: 'private',
+      title: 'Private title',
+      scheduledTime: DateTime.now().add(const Duration(milliseconds: 500)),
+    );
+    await db.setSetting(AppDatabase.hideNotificationTitlesSettingKey, '1');
+    await Future<void>.delayed(const Duration(milliseconds: 800));
+    expect(shown, ['Locus reminder']);
+  });
+
+  test(
+    'replanning replaces a stale timer and drops a deleted snooze',
+    () async {
+      toast.acceptId = (_) => false;
+      final now = DateTime.now();
+      await insertEvent(db, now, id: 'event');
+      await service.refresh();
+      final before = notifications.scheduledReminderKeys.single;
+
+      await db.customStatement(
+        'UPDATE events SET start_time = start_time + 3600',
+      );
+      await service.refresh();
+      expect(notifications.scheduledReminderKeys, hasLength(1));
+      expect(notifications.scheduledReminderKeys, isNot(contains(before)));
+
+      await service.snooze((await store.all()).single.id, 10);
+      await db.delete(db.events).go();
+      await service.refresh();
+      expect(await store.activeSnoozes(), isEmpty);
+      expect(notifications.scheduledReminderKeys, isEmpty);
+    },
+  );
+
+  test('moving an imported event preserves its duration', () async {
+    final start = DateTime(2027, 1, 12, 9);
+    await db
+        .into(db.events)
+        .insert(
+          EventsCompanion.insert(
+            id: 'imported',
+            title: 'Imported',
+            startTime: start,
+            endTime: Value(start.add(const Duration(hours: 1))),
+          ),
+        );
+    final existing = await db.select(db.events).getSingle();
+    final repo = EventRepository(db, notifications, UndoService());
+    await repo.update(
+      existing.copyWith(startTime: start.add(const Duration(hours: 3))),
+    );
+
+    final updated = await db.select(db.events).getSingle();
+    expect(
+      updated.endTime!.difference(updated.startTime),
+      const Duration(hours: 1),
+    );
+  });
+
   test('edit, delete and complete cancel canonical and hashed keys', () async {
     final now = DateTime.now();
     final eventRepo = EventRepository(db, notifications, UndoService());

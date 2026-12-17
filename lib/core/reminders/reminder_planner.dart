@@ -104,7 +104,7 @@ class ReminderPlanner {
   static List<PlannedReminder> plan(
     Iterable<PlannedSource> sources, {
     required DateTime now,
-    int totalLimit = maxTotal,
+    int? totalLimit = maxTotal,
   }) {
     final planned = <PlannedReminder>[
       for (final source in sources)
@@ -125,7 +125,7 @@ class ReminderPlanner {
       final byTime = a.fireAt.compareTo(b.fireAt);
       return byTime != 0 ? byTime : a.id.compareTo(b.id);
     });
-    return planned.length > totalLimit
+    return totalLimit != null && planned.length > totalLimit
         ? planned.sublist(0, totalLimit)
         : planned;
   }
@@ -177,8 +177,8 @@ class ReminderPlanner {
       if (spec?.isMonthlyWeekday == true) {
         for (final occurrence in spec!.expandEvent(
           event,
-          now.subtract(lead),
-          until,
+          now.add(lead),
+          until.add(lead).add(const Duration(seconds: 1)),
         )) {
           final fireAt = occurrence.startTime.subtract(lead);
           if (!fireAt.isAfter(now) || fireAt.isAfter(until)) continue;

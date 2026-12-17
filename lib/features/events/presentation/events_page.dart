@@ -502,9 +502,10 @@ class _EventsPageState extends ConsumerState<EventsPage> {
       ).showSnackBar(const SnackBar(content: Text('This item was deleted.')));
       return;
     }
+    final start = Recurrence.projectFloatingEvent(row).startTime;
     setState(() {
-      _focusedDay = row.startTime;
-      _selectedDay = row.startTime;
+      _focusedDay = start;
+      _selectedDay = start;
     });
     _showEventDialog(existingEvent: row);
   }

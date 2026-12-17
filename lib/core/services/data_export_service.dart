@@ -1070,6 +1070,7 @@ class DataExportService {
           recurrenceSpec: Value(_strOrNull(e, 'recurrenceSpec')),
           allDay: Value(_bool(e, 'allDay', fallback: false)),
           recurrenceEnd: Value(_dtOrNull(e['recurrenceEnd'], 'recurrenceEnd')),
+          floatingRecurrenceEnd: Value(_strOrNull(e, 'floatingRecurrenceEnd')),
           recurrenceExceptions: Value(
             _stringListJson(e['recurrenceExceptions'], 'recurrenceExceptions'),
           ),

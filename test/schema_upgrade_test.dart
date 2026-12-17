@@ -44,6 +44,7 @@ void main() {
       24,
       28,
       31,
+      32,
     ]) {
       await upgradePair(from, AppDatabase.currentSchemaVersion);
     }

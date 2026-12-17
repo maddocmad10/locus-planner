@@ -297,6 +297,11 @@ class EventRepository {
             recurrenceSpec: Value(recurrenceSpec),
             allDay: Value(allDay),
             recurrenceEnd: Value(recurrenceEnd),
+            floatingRecurrenceEnd: Value(
+              !allDay && !startTime.isUtc
+                  ? FloatingTime.capture(recurrenceEnd?.toLocal())
+                  : null,
+            ),
             recurrenceExceptions: Value(recurrenceExceptions),
           ),
         );
@@ -320,14 +325,34 @@ class EventRepository {
             !Recurrence.projectFloatingEvent(
               existing,
             ).startTime.isAtSameMomentAs(event.startTime));
+    final end = event.endTime;
+    final adjustedEnd =
+        startChanged &&
+            end != null &&
+            existing?.endTime?.isAtSameMomentAs(end) == true
+        ? event.startTime.add(end.difference(existing!.startTime))
+        : end;
+    final updatedStart = startChanged ? event.startTime : existing.startTime;
+    if (adjustedEnd != null &&
+        adjustedEnd.isBefore(updatedStart) &&
+        (startChanged || adjustedEnd != existing.endTime)) {
+      throw ArgumentError('Event end must be at or after its start.');
+    }
+    final floatingStart = event.allDay
+        ? null
+        : startChanged
+        ? FloatingTime.capture(event.startTime)
+        : event.floatingStart;
     final updated = event.copyWith(
-      startTime: startChanged ? event.startTime : existing.startTime,
-      floatingStart: Value(
-        event.allDay
+      startTime: updatedStart,
+      endTime: Value(adjustedEnd),
+      floatingStart: Value(floatingStart),
+      floatingRecurrenceEnd: Value(
+        floatingStart == null
             ? null
-            : startChanged
-            ? FloatingTime.capture(event.startTime)
-            : event.floatingStart,
+            : existing?.recurrenceEnd == event.recurrenceEnd
+            ? event.floatingRecurrenceEnd
+            : FloatingTime.capture(event.recurrenceEnd?.toLocal()),
       ),
     );
     await _db.update(_db.events).replace(updated);

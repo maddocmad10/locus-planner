@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:locus_planner/core/db/app_database.dart';
 import 'package:locus_planner/core/services/data_export_service.dart';
+import 'package:locus_planner/core/services/ics_import.dart';
 
 Event _event({
   String id = 'e1',
@@ -100,11 +101,14 @@ void main() {
     'adds RDATEs for month-end occurrences that RRULE would otherwise skip',
     () {
       final ics = DataExportService.buildIcsCalendar([
-        _event(start: DateTime(2026, 1, 31, 16, 30), recurrenceRule: 'monthly'),
+        _event(
+          start: DateTime.utc(2026, 1, 31, 16, 30),
+          recurrenceRule: 'monthly',
+        ),
       ], now: now);
       expect(ics, contains('RRULE:FREQ=MONTHLY\r\n'));
-      expect(ics, contains('RDATE:20260228T163000'));
-      expect(ics, contains(',20260430T163000'));
+      expect(ics, contains('RDATE:20260228T163000Z'));
+      expect(ics, contains(',20260430T163000Z'));
     },
   );
 
@@ -122,7 +126,10 @@ void main() {
     'weekday recurrence starting on weekend exports first real occurrence',
     () {
       final ics = DataExportService.buildIcsCalendar([
-        _event(start: DateTime(2026, 10, 10, 9), recurrenceRule: 'weekdays'),
+        _event(
+          start: DateTime.utc(2026, 10, 10, 9),
+          recurrenceRule: 'weekdays',
+        ),
       ], now: now);
       expect(ics, contains('DTSTART:20261012T090000'));
     },
@@ -131,7 +138,7 @@ void main() {
   test('writes UNTIL and EXDATE for a bounded series', () {
     final ics = DataExportService.buildIcsCalendar([
       _event(
-        start: DateTime(2026, 10, 5, 9),
+        start: DateTime.utc(2026, 10, 5, 9),
         recurrenceRule: 'daily',
         recurrenceEnd: DateTime.utc(2026, 12, 28, 9),
         recurrenceExceptions: '["2026-10-07","2026-10-08"]',
@@ -139,7 +146,32 @@ void main() {
     ], now: now);
 
     expect(ics, contains('RRULE:FREQ=DAILY;UNTIL=20261228T090000Z'));
-    expect(ics, contains('EXDATE:20261007T090000,20261008T090000'));
+    expect(ics, contains('EXDATE:20261007T090000Z,20261008T090000Z'));
+    expect(IcsParser.parse(ics).events.single.floatingStart, isFalse);
+  });
+
+  test('supplemental monthly and yearly dates respect the recurrence end', () {
+    final ics = DataExportService.buildIcsCalendar([
+      _event(
+        id: 'monthly',
+        start: DateTime.utc(2027, 1, 31, 9),
+        recurrenceRule: 'monthly',
+        recurrenceEnd: DateTime.utc(2027, 3, 31, 9),
+      ),
+      _event(
+        id: 'yearly',
+        start: DateTime.utc(2028, 2, 29, 9),
+        recurrenceRule: 'yearly',
+        recurrenceEnd: DateTime.utc(2029, 2, 28, 9),
+      ),
+    ], now: now);
+    final events = IcsParser.parse(ics).events;
+    expect(events.first.rdates.map((date) => date.toUtc()), [
+      DateTime.utc(2027, 2, 28, 9),
+    ]);
+    expect(events.last.rdates.map((date) => date.toUtc()), [
+      DateTime.utc(2029, 2, 28, 9),
+    ]);
   });
 
   test('writes VALUE=DATE and omits reminders for all-day events', () {
@@ -158,7 +190,7 @@ void main() {
     expect(ics, contains('DTSTART;VALUE=DATE:20261005'));
     expect(ics, contains('DTEND;VALUE=DATE:20261006'));
     expect(ics, contains('RRULE:FREQ=DAILY;UNTIL=20261009'));
-    expect(ics, contains('EXDATE:20261007'));
+    expect(ics, contains('EXDATE;VALUE=DATE:20261007'));
     expect(ics, isNot(contains('BEGIN:VALARM')));
   });
 }

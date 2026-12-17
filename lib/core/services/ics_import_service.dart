@@ -267,6 +267,11 @@ class IcsImportService {
     recurrenceRule: Value(oneOff ? null : event.recurrenceRule),
     allDay: Value(event.isAllDay),
     recurrenceEnd: Value(oneOff ? null : event.recurrenceEnd),
+    floatingRecurrenceEnd: Value(
+      !oneOff && event.floatingStart
+          ? FloatingTime.capture(event.recurrenceEnd)
+          : null,
+    ),
     recurrenceExceptions: Value(
       oneOff || recurrenceExceptions.isEmpty
           ? '[]'

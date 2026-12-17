@@ -741,6 +741,7 @@ extension _SyncTriggers on AppDatabase {
       'recurrence_spec',
       'all_day',
       'recurrence_end',
+      'floating_recurrence_end',
       'recurrence_exceptions',
     ],
     'project_task': [
@@ -905,6 +906,10 @@ extension _SyncTriggers on AppDatabase {
     final hasEventFormat = await _columnExists('events', 'description_format');
     final hasEventSpec = await _columnExists('events', 'recurrence_spec');
     final hasFloatingStart = await _columnExists('events', 'floating_start');
+    final hasFloatingEnd = await _columnExists(
+      'events',
+      'floating_recurrence_end',
+    );
     final eventBasePayload = hasEventRecurrenceColumns
         ? "json_object('id', NEW.id, 'title', NEW.title, 'description', NEW.description, 'start_time', NEW.start_time, 'end_time', NEW.end_time, 'category', NEW.category, 'has_reminder', NEW.has_reminder, 'reminder_minutes', NEW.reminder_minutes, 'recurrence_rule', NEW.recurrence_rule, 'recurrence_spec', ${hasEventSpec ? 'NEW.recurrence_spec' : 'NULL'}, 'all_day', NEW.all_day, 'recurrence_end', NEW.recurrence_end, 'recurrence_exceptions', NEW.recurrence_exceptions)"
         : "json_object('id', NEW.id, 'title', NEW.title, 'description', NEW.description, 'start_time', NEW.start_time, 'end_time', NEW.end_time, 'category', NEW.category, 'has_reminder', NEW.has_reminder, 'reminder_minutes', NEW.reminder_minutes, 'recurrence_rule', NEW.recurrence_rule, 'recurrence_spec', NULL, 'all_day', 0, 'recurrence_end', NULL, 'recurrence_exceptions', '[]')";
@@ -914,7 +919,8 @@ extension _SyncTriggers on AppDatabase {
         '${eventBasePayload.substring(0, eventBasePayload.length - 1)}, '
         "'description_format', "
         '${hasEventFormat ? 'NEW.description_format' : "'plain'"}, '
-        "'floating_start', ${hasFloatingStart ? 'NEW.floating_start' : 'NULL'})";
+        "'floating_start', ${hasFloatingStart ? 'NEW.floating_start' : 'NULL'}, "
+        "'floating_recurrence_end', ${hasFloatingEnd ? 'NEW.floating_recurrence_end' : 'NULL'})";
     final hasTodoFormat = await _columnExists('todo_items', 'notes_format');
     final hasTodoSpec = await _columnExists('todo_items', 'recurrence_spec');
     final hasTodoSlot = await _columnExists('todo_items', 'due_kind');
@@ -1123,6 +1129,7 @@ extension _SyncTriggers on AppDatabase {
               .where(
                 (field) =>
                     (field != 'floating_start' || hasFloatingStart) &&
+                    (field != 'floating_recurrence_end' || hasFloatingEnd) &&
                     (field != 'floating_reminder' || hasFloatingReminder),
               )
               .toList();

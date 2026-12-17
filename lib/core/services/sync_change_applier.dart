@@ -171,6 +171,7 @@ class SyncChangeApplier {
             'recurrence_spec',
             'all_day',
             'recurrence_end',
+            'floating_recurrence_end',
             'recurrence_exceptions',
           ],
           // A peer from before schema 15 sends the old payload shape. Treat the
@@ -180,6 +181,7 @@ class SyncChangeApplier {
             'floating_start': null,
             'all_day': 0,
             'recurrence_end': null,
+            'floating_recurrence_end': null,
             'recurrence_exceptions': '[]',
             'recurrence_spec': null,
           },
@@ -1544,9 +1546,14 @@ class SyncChangeApplier {
 
     if (localRow == null) {
       if (revivingDeleted) {
-        // Undo may only recreate a fully supplied row with valid parents.
+        // A complete legacy snapshot can omit floating-time metadata.
         final complete = schema.columns.every(
-          (column) => column == 'id' || payload.containsKey(column),
+          (column) =>
+              column == 'id' ||
+              payload.containsKey(column) ||
+              column == 'floating_start' ||
+              column == 'floating_recurrence_end' ||
+              column == 'floating_reminder',
         );
         if (!complete || !await _revivalParentsValid(type, payload)) {
           return false;

@@ -34,6 +34,7 @@ class Events extends Table {
   /// Last allowed occurrence start, inclusive. Covers RRULE `UNTIL` and a
   /// `COUNT` converted to an end date. Null means the series does not end.
   DateTimeColumn get recurrenceEnd => dateTime().nullable()();
+  TextColumn get floatingRecurrenceEnd => text().nullable()();
 
   /// JSON array of `YYYY-MM-DD` local dates removed from the series (EXDATE).
   TextColumn get recurrenceExceptions =>

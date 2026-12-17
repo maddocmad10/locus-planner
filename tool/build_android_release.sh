@@ -33,7 +33,9 @@ dart run build_runner build --delete-conflicting-outputs
 flutter analyze --fatal-infos
 flutter test
 
-flutter build appbundle --release --no-pub \
+# Refresh the plugin registrant for release after pub get and tests have
+# generated the development registrant.
+flutter build appbundle --release \
   --dart-define=LOCUS_DB_ENCRYPTION=true \
   --dart-define=LOCUS_SUPPORT_EMAIL="$SUPPORT_EMAIL" \
   --dart-define=LOCUS_PRIVACY_URL="$PRIVACY_URL" \

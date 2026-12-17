@@ -246,7 +246,7 @@ class _TodayScreenState extends ConsumerState<_TodayScreen> {
       ).showSnackBar(const SnackBar(content: Text('This item was deleted.')));
       return;
     }
-    _selectDay(row.startTime);
+    _selectDay(Recurrence.projectFloatingEvent(row).startTime);
     await _editEvent(context, ref, row);
   }
 
@@ -345,11 +345,11 @@ class _TodayScreenState extends ConsumerState<_TodayScreen> {
                         subtitle: Text(
                           dayEvents[i].event.allDay
                               ? dayEvents[i].isRecurring
-                                    ? 'All day · ${Recurrence.label(dayEvents[i].event.recurrenceRule)}'
+                                    ? 'All day · ${Recurrence.eventLabel(dayEvents[i].event)}'
                                     : 'All day'
                               : dayEvents[i].isRecurring
                               ? '${DateFormat('h:mm a').format(dayEvents[i].start)}'
-                                    ' · ${Recurrence.label(dayEvents[i].event.recurrenceRule)}'
+                                    ' · ${Recurrence.eventLabel(dayEvents[i].event)}'
                               : DateFormat('h:mm a').format(dayEvents[i].start),
                         ),
                         trailing: Row(
@@ -370,8 +370,12 @@ class _TodayScreenState extends ConsumerState<_TodayScreen> {
                               ),
                           ],
                         ),
-                        onTap: () =>
-                            _editEvent(context, ref, dayEvents[i].event),
+                        onTap: () => _editEvent(
+                          context,
+                          ref,
+                          dayEvents[i].event,
+                          occurrence: dayEvents[i].start,
+                        ),
                       ),
                     ],
                   ],
@@ -834,14 +838,16 @@ class _TodayScreenState extends ConsumerState<_TodayScreen> {
   Future<void> _editEvent(
     BuildContext context,
     WidgetRef ref,
-    Event event,
-  ) async {
+    Event event, {
+    DateTime? occurrence,
+  }) async {
     final syncClient = ref.read(mobileSyncClientProvider);
     final result = await showDialog<_EventEditResult>(
       context: context,
       builder: (_) => _EventEditDialog(
         event: event,
         start: Recurrence.projectFloatingEvent(event).startTime,
+        occurrence: occurrence,
         imageResolver: (id) async {
           final service = await ref.read(attachmentServiceProvider.future);
           return service.thumbnailById(id);
@@ -877,11 +883,9 @@ class _TodayScreenState extends ConsumerState<_TodayScreen> {
         builder: (dialogContext) => AlertDialog(
           title: const Text('Delete event?'),
           content: Text(
-            event.recurrenceRule == null ||
-                    event.recurrenceRule == Recurrence.none
-                ? '“${event.title}” will be removed from this phone.'
-                : 'Every repeat of “${event.title}” will be removed from this '
-                      'phone.',
+            Recurrence.isRecurringEvent(event)
+                ? 'Delete every repeat of “${event.title}”?'
+                : 'Delete “${event.title}”?',
           ),
           actions: [
             TextButton(
@@ -915,9 +919,8 @@ class _TodayScreenState extends ConsumerState<_TodayScreen> {
             startTime: result.start ?? event.startTime,
             allDay: result.allDay,
             hasReminder: result.allDay ? false : event.hasReminder,
-            recurrenceRule: Value(
-              result.recurrenceRule ?? event.recurrenceRule,
-            ),
+            recurrenceRule: Value(result.recurrenceRule),
+            recurrenceSpec: Value(result.recurrenceSpec),
           ),
         );
   }

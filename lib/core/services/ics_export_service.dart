@@ -85,30 +85,35 @@ class IcsExportService {
           ? event
           : event.copyWith(startTime: DateTime.parse('${civil}Z'));
       final start = _icsStart(scheduled);
+      final until = civil == null
+          ? event.recurrenceEnd
+          : Recurrence.floatingEnd(event, civil);
+      String format(DateTime value) {
+        if (event.allDay) return DateFormat('yyyyMMdd').format(value);
+        if (civil != null) return DateFormat("yyyyMMdd'T'HHmmss").format(value);
+        return _formatDateTime(value);
+      }
+
+      final dateParameter = event.allDay ? ';VALUE=DATE' : '';
       lines
         ..add('BEGIN:VEVENT')
         ..add('UID:${event.id}@locusplanner')
         ..add('DTSTAMP:$stamp')
-        ..add(
-          'DTSTART${event.allDay ? ';VALUE=DATE' : ''}:'
-          '${_formatEventDateTime(start, event.recurrenceRule, allDay: event.allDay, floating: civil != null)}',
-        );
+        ..add('DTSTART$dateParameter:${format(start)}');
       final end = event.endTime;
       if (end != null) {
         lines.add(
-          'DTEND${event.allDay ? ';VALUE=DATE' : ''}:'
-          '${_formatEventDateTime(start.add(end.difference(event.startTime)), event.recurrenceRule, allDay: event.allDay, floating: civil != null)}',
+          'DTEND$dateParameter:${format(start.add(end.difference(event.startTime)))}',
         );
       }
       lines.add('SUMMARY:${_escapeIcsText(event.title)}');
       final specRule = RecurrenceSpec.tryParse(event.recurrenceSpec)?.toRRule();
       final rrule = specRule ?? Recurrence.toRRule(event.recurrenceRule);
       if (rrule != null) {
-        final until = event.recurrenceEnd;
         lines.add(
           until == null
               ? 'RRULE:$rrule'
-              : 'RRULE:$rrule;UNTIL=${civil == null ? _formatUntil(until, event.allDay) : DateFormat("yyyyMMdd'T'HHmmss").format(until.toLocal())}',
+              : 'RRULE:$rrule;UNTIL=${format(until)}',
         );
       }
       final exceptions = Recurrence.exceptionDayKeys(
@@ -116,20 +121,22 @@ class IcsExportService {
       );
       if (exceptions.isNotEmpty) {
         lines.add(
-          'EXDATE:${_formatExceptions(exceptions, start, event.allDay)}',
+          'EXDATE$dateParameter:${_formatExceptions(exceptions, start, format)}',
         );
       }
-      if (event.recurrenceRule == Recurrence.monthly && specRule == null) {
-        final rdates = _monthlyClampedRdates(scheduled.startTime);
-        if (rdates.isNotEmpty) {
-          lines.add('RDATE:${rdates.join(',')}');
-        }
-      }
-      if (event.recurrenceRule == Recurrence.yearly) {
-        final rdates = _yearlyClampedRdates(event.startTime);
-        if (rdates.isNotEmpty) {
-          lines.add('RDATE:${rdates.join(',')}');
-        }
+      final supplemental = switch (specRule == null
+          ? event.recurrenceRule
+          : null) {
+        Recurrence.monthly => _monthlyClampedRdates(scheduled.startTime),
+        Recurrence.yearly => _yearlyClampedRdates(scheduled.startTime),
+        _ => const <DateTime>[],
+      };
+      final rdates = supplemental
+          .where((date) => until == null || !date.isAfter(until))
+          .map(format)
+          .toList();
+      if (rdates.isNotEmpty) {
+        lines.add('RDATE$dateParameter:${rdates.join(',')}');
       }
       var description = event.description;
       final omittedAttachments = attachmentCounts[event.id] ?? 0;
@@ -168,9 +175,10 @@ class IcsExportService {
   /// months when the original series starts on the 29th, 30th or 31st.
   /// Locus intentionally clamps those occurrences, so add explicit RDATEs for
   /// the next 50 years while retaining the RRULE for the normal months.
-  static List<String> _monthlyClampedRdates(DateTime start) {
+  static List<DateTime> _monthlyClampedRdates(DateTime start) {
     if (start.day <= 28) return const [];
-    final dates = <String>[];
+    final dates = <DateTime>[];
+    final date = start.isUtc ? DateTime.utc : DateTime.new;
     for (var offset = 1; offset <= 50 * 12; offset++) {
       final totalMonths = start.year * 12 + start.month - 1 + offset;
       final year = totalMonths ~/ 12;
@@ -178,17 +186,15 @@ class IcsExportService {
       final lastDay = DateTime(year, month + 1, 0).day;
       if (start.day > lastDay) {
         dates.add(
-          DateFormat("yyyyMMdd'T'HHmmss").format(
-            DateTime(
-              year,
-              month,
-              lastDay,
-              start.hour,
-              start.minute,
-              start.second,
-              start.millisecond,
-              start.microsecond,
-            ),
+          date(
+            year,
+            month,
+            lastDay,
+            start.hour,
+            start.minute,
+            start.second,
+            start.millisecond,
+            start.microsecond,
           ),
         );
       }
@@ -198,18 +204,15 @@ class IcsExportService {
 
   /// A series that starts on Feb 29 moves to Feb 28 in non-leap years in the
   /// app, but an RRULE alone would skip those years in other calendars.
-  static List<String> _yearlyClampedRdates(DateTime start) {
+  static List<DateTime> _yearlyClampedRdates(DateTime start) {
     if (start.month != 2 || start.day != 29) return const [];
-    final dates = <String>[];
+    final dates = <DateTime>[];
+    final date = start.isUtc ? DateTime.utc : DateTime.new;
     for (var offset = 1; offset <= 50; offset++) {
       final year = start.year + offset;
       final isLeap = DateTime(year, 3, 0).day == 29;
       if (!isLeap) {
-        dates.add(
-          DateFormat("yyyyMMdd'T'HHmmss").format(
-            DateTime(year, 2, 28, start.hour, start.minute, start.second),
-          ),
-        );
+        dates.add(date(year, 2, 28, start.hour, start.minute, start.second));
       }
     }
     return dates;
@@ -249,36 +252,18 @@ class IcsExportService {
     return DateFormat("yyyyMMdd'T'HHmmss'Z'").format(dt.toUtc());
   }
 
-  static String _formatEventDateTime(
-    DateTime dt,
-    String? recurrenceRule, {
-    bool allDay = false,
-    bool floating = false,
-  }) {
-    if (allDay) return DateFormat('yyyyMMdd').format(dt);
-    if (floating || Recurrence.isRecurring(recurrenceRule)) {
-      return DateFormat("yyyyMMdd'T'HHmmss").format(dt);
-    }
-    return _formatDateTime(dt);
-  }
-
-  static String _formatUntil(DateTime dt, bool allDay) {
-    if (allDay) return DateFormat('yyyyMMdd').format(dt);
-    return DateFormat("yyyyMMdd'T'HHmmss'Z'").format(dt.toUtc());
-  }
-
   static String _formatExceptions(
     Set<String> days,
     DateTime start,
-    bool allDay,
+    String Function(DateTime) format,
   ) {
     final sorted = days.toList()..sort();
+    final date = start.isUtc ? DateTime.utc : DateTime.new;
     return sorted
         .map((key) {
           final day = DateTime.parse(key);
-          if (allDay) return DateFormat('yyyyMMdd').format(day);
-          return DateFormat("yyyyMMdd'T'HHmmss").format(
-            DateTime(
+          return format(
+            date(
               day.year,
               day.month,
               day.day,

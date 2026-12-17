@@ -24,34 +24,22 @@ class AgendaEntry {
 /// The events that happen on [day], with repeats expanded into their
 /// occurrences and sorted by start time.
 ///
-/// A one-off event is shown on the day of its stored start time. A recurring
-/// event is shown on every occurrence, which is why the phone's Today list
-/// cannot simply filter on `event.startTime`. Unknown recurrence rules are
-/// treated as one-off, matching [Recurrence.expand], so a newer desktop cannot
-/// make an older phone hide an event.
+/// Uses the same local-time projection and recurrence rules as the calendar.
 List<AgendaEntry> agendaForDay(Iterable<Event> events, DateTime day) {
   final from = DateTime(day.year, day.month, day.day);
   final to = DayMath.addDays(from, 1);
   final entries = <AgendaEntry>[];
 
   for (final event in events) {
-    final recurring = Recurrence.isRecurring(event.recurrenceRule);
-    if (recurring) {
-      for (final occurrence in Recurrence.expand(event, from, to)) {
-        entries.add(
-          AgendaEntry(
-            event: event,
-            start: occurrence.startTime,
-            isRecurring: true,
-          ),
-        );
-      }
-      continue;
-    }
-
-    final start = event.startTime;
-    if (!start.isBefore(from) && start.isBefore(to)) {
-      entries.add(AgendaEntry(event: event, start: start, isRecurring: false));
+    final recurring = Recurrence.isRecurringEvent(event);
+    for (final occurrence in Recurrence.expand(event, from, to)) {
+      entries.add(
+        AgendaEntry(
+          event: event,
+          start: occurrence.startTime,
+          isRecurring: recurring,
+        ),
+      );
     }
   }
 

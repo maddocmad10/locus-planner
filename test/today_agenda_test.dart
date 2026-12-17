@@ -1,6 +1,8 @@
+import 'package:drift/drift.dart' show Value;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:locus_planner/core/db/app_database.dart';
 import 'package:locus_planner/core/utils/recurrence.dart';
+import 'package:locus_planner/core/utils/recurrence_spec.dart';
 import 'package:locus_planner/features/mobile/data/today_agenda.dart';
 
 Event _event({
@@ -23,6 +25,62 @@ Event _event({
 
 void main() {
   final today = DateTime(2026, 10, 28);
+
+  test('the agenda projects a floating event onto its civil day', () {
+    final stored = DateTime(2026, 10, 27, 23);
+    final event = _event(id: 'floating', start: stored).copyWith(
+      floatingStart: Value(
+        '${stored.millisecondsSinceEpoch ~/ 1000}|2026-10-28T09:00:00.000',
+      ),
+    );
+    expect(agendaForDay([event], stored), isEmpty);
+    expect(
+      agendaForDay([event], today).single.start,
+      DateTime(2026, 10, 28, 9),
+    );
+  });
+
+  test('the agenda expands monthly weekday rules without a legacy rule', () {
+    final event = _event(id: 'monthly', start: DateTime(2026, 9, 23, 9))
+        .copyWith(
+          recurrenceSpec: Value(
+            RecurrenceSpec.encodeMonthlyWeekday(
+              ordinal: 4,
+              weekday: DateTime.wednesday,
+            ),
+          ),
+        );
+    final entry = agendaForDay([event], today).single;
+    expect(entry.isRecurring, isTrue);
+    expect(entry.start, DateTime(2026, 10, 28, 9));
+  });
+
+  test('a floating series includes its civil end after a time-zone change', () {
+    final stored = DateTime(2026, 10, 27, 23);
+    final end = DateTime(2026, 10, 29, 22);
+    final event = _event(id: 'series', start: stored, rule: Recurrence.daily)
+        .copyWith(
+          floatingStart: Value(
+            '${stored.millisecondsSinceEpoch ~/ 1000}|2026-10-28T09:00:00.000',
+          ),
+          recurrenceEnd: Value(end),
+          floatingRecurrenceEnd: Value(
+            '${end.millisecondsSinceEpoch ~/ 1000}|2026-10-30T09:00:00.000',
+          ),
+        );
+    expect(
+      Recurrence.expand(
+        event,
+        DateTime(2026, 10, 27),
+        DateTime(2026, 11),
+      ).map((row) => row.startTime),
+      [
+        today.add(const Duration(hours: 9)),
+        DateTime(2026, 10, 29, 9),
+        DateTime(2026, 10, 30, 9),
+      ],
+    );
+  });
 
   test('a recurring event appears on every occurrence, not just its start', () {
     final event = _event(

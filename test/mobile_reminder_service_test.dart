@@ -61,6 +61,19 @@ void main() {
     expect(sent.single.body, 'Starts in 15 min');
   });
 
+  test('the Android queue keeps every simultaneous reminder', () async {
+    final start = DateTime(2026, 10, 28, 9);
+    await db.customStatement(
+      'WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<501) '
+      'INSERT INTO events(id,title,start_time,has_reminder,reminder_minutes) '
+      "SELECT 'e'||i,'Example',?,1,0 FROM seq",
+      [start.millisecondsSinceEpoch ~/ 1000],
+    );
+    final plan = (await buildMobileReminderPlan(db))!;
+    expect(plan.reminders, hasLength(501));
+    expect(plan.reminders.map((r) => r.entityId).toSet(), hasLength(501));
+  });
+
   test('an event added later is picked up by the watcher', () async {
     service.start();
     await until(() => platform.replaced.isNotEmpty);

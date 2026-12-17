@@ -509,6 +509,12 @@ class AppDatabase extends _$AppDatabase {
         }
         await _createSyncOutboxTriggers();
       }
+      if (from < 33 && to >= 33) {
+        if (!await _columnExists('events', 'floating_recurrence_end')) {
+          await m.addColumn(events, events.floatingRecurrenceEnd);
+        }
+        await _createSyncOutboxTriggers();
+      }
     },
     beforeOpen: (details) async {
       if (_reminderReadOnly) return;

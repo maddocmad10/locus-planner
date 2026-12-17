@@ -4,6 +4,7 @@ import 'package:drift/drift.dart';
 
 import '../db/app_database.dart';
 import '../models/reminder_kind.dart';
+import 'floating_time.dart';
 import '../services/notification_service.dart';
 import '../utils/app_clock.dart';
 import 'platform_reminder_store.dart';
@@ -246,17 +247,19 @@ class WindowsReminderService {
       return const {};
     }
 
-    final sources = <PlannedSource>[
+    final events = <String, Event>{
       if (eventsEnabled)
-        ...ReminderPlanner.sourcesForEvents(
-          await _db.select(_db.events).get(),
-          now: now,
-        ),
+        for (final event in await _db.select(_db.events).get())
+          if (event.hasReminder) event.id: event,
+    };
+    final tasks = <String, TodoItem>{
       if (tasksEnabled)
-        ...ReminderPlanner.sourcesForTasks(
-          await _db.select(_db.todoItems).get(),
-          now: now,
-        ),
+        for (final task in await _db.select(_db.todoItems).get())
+          if (!task.completed && task.reminderAt != null) task.id: task,
+    };
+    final sources = [
+      ...ReminderPlanner.sourcesForEvents(events.values, now: now),
+      ...ReminderPlanner.sourcesForTasks(tasks.values, now: now),
     ];
     final plan = ReminderPlanner.plan(
       sources,
@@ -280,8 +283,12 @@ class WindowsReminderService {
     for (final snooze in snoozes) {
       if (!snooze.fireAt.isAfter(now)) continue;
       final kind = snooze.reminderKind;
-      if (kind == ReminderKind.event && !eventsEnabled) continue;
-      if (kind == ReminderKind.task && !tasksEnabled) continue;
+      if (kind == ReminderKind.event && !events.containsKey(snooze.entityId)) {
+        continue;
+      }
+      if (kind == ReminderKind.task && !tasks.containsKey(snooze.entityId)) {
+        continue;
+      }
       final planned = PlannedReminder(
         kind: kind,
         entityId: snooze.entityId,
@@ -324,7 +331,33 @@ class WindowsReminderService {
 
     // A fallback that was due while the machine slept must not fire on wake;
     // the persisted row keeps the occurrence available to the inbox instead.
-    _notification?.cancelPassedReminders(now);
+    final desiredByKey = {
+      ...desired,
+      for (final reminder in desired.values) reminder.id: reminder,
+    };
+    _notification?.pruneReminderTimers((id, kind, entityId, fireAt) {
+      if (!fireAt.isAfter(now)) return false;
+      final reminder = desiredByKey[id];
+      if (reminder != null) return reminder.fireAt.isAtSameMomentAs(fireAt);
+
+      // Repositories can also arm a reminder outside the Windows plan.
+      if (kind == ReminderKind.task.name) {
+        final task = tasks[entityId];
+        return task != null &&
+            FloatingTime.resolve(
+              task.reminderAt!,
+              task.floatingReminder,
+            ).isAtSameMomentAs(fireAt);
+      }
+      final event = events[entityId];
+      if (event == null) return false;
+      return ReminderPlanner.sourcesForEvents(
+        [event],
+        now: fireAt.subtract(const Duration(seconds: 1)),
+        window: const Duration(seconds: 1),
+        perEventLimit: 1,
+      ).any((source) => source.at.isAtSameMomentAs(fireAt));
+    });
 
     final accepted = await _toast.schedule(items);
 
