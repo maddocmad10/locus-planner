@@ -10,7 +10,10 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:locus_planner/core/db/app_database.dart';
 import 'package:locus_planner/core/providers/database_provider.dart';
 import 'package:locus_planner/core/providers/service_providers.dart';
+import 'package:locus_planner/core/services/attachments/attachment_service.dart';
+import 'package:locus_planner/core/services/attachments/attachment_store.dart';
 import 'package:locus_planner/core/services/notification_service.dart';
+import 'package:locus_planner/core/services/sync_receipt_store.dart';
 import 'package:locus_planner/core/utils/app_clock.dart';
 import 'package:locus_planner/features/diary/data/diary_repository.dart';
 import 'package:locus_planner/core/widgets/quick_add_preview.dart';
@@ -20,6 +23,11 @@ import 'package:locus_planner/features/mobile/mobile_app.dart';
 
 import 'helpers/fake_reminder_platform.dart';
 import 'helpers/memory_app_lock_store.dart';
+
+class _FakeAttachmentStore extends Fake implements AttachmentStore {
+  @override
+  Future<bool> hasBlob(String sha256Hex) async => true;
+}
 
 class _FakeMobileSyncClient extends MobileSyncClient {
   _FakeMobileSyncClient(
@@ -82,6 +90,68 @@ void main() {
       await db.close();
     }
   });
+
+  testWidgets(
+    'a failed sync with no rejected rows offers retry and keeps the clean time',
+    (tester) async {
+      try {
+        final store = SyncReceiptStore(db);
+        for (final outcome in [
+          SyncExchangeOutcome.clean,
+          SyncExchangeOutcome.failed,
+        ]) {
+          await store.recordExchangeOutcome(
+            peerId: 'desktop',
+            epoch: 'e',
+            outcome: outcome,
+            requested: 0,
+            accounted: 0,
+          );
+        }
+        tester.view.physicalSize = const Size(412, 914);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              databaseProvider.overrideWithValue(db),
+              appLockServiceProvider.overrideWithValue(testAppLockService()),
+              reminderPlatformProvider.overrideWithValue(
+                FakeReminderPlatform(),
+              ),
+              mobileSyncClientProvider.overrideWithValue(
+                _FakeMobileSyncClient(
+                  db,
+                  const MobileSyncStatus(
+                    paired: true,
+                    peerId: 'desktop',
+                    epoch: 'e',
+                  ),
+                ),
+              ),
+            ],
+            child: const LocusMobileApp(),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(find.text('Last sync failed'), findsOneWidget);
+        expect(find.textContaining('Last clean sync'), findsOneWidget);
+        expect(find.textContaining('0 changes need attention'), findsNothing);
+        expect(find.textContaining('no sync yet'), findsNothing);
+        expect(find.text('Review'), findsNothing);
+        await tester.tap(find.text('Retry'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(find.text('Sync complete'), findsOneWidget);
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 1));
+        await db.close();
+      }
+    },
+  );
 
   testWidgets('Review recovers untouched items only for the current pairing', (
     tester,
@@ -339,6 +409,9 @@ void main() {
             mobileSyncClientProvider.overrideWith(
               (ref) => _FakeMobileSyncClient(db),
             ),
+            attachmentServiceProvider.overrideWith(
+              (ref) async => AttachmentService(db, _FakeAttachmentStore()),
+            ),
             notificationServiceProvider.overrideWithValue(
               NotificationService(
                 showOverride: ({required title, required body}) async {},
@@ -379,6 +452,69 @@ void main() {
         expect(find.text('Standup'), findsOneWidget);
         expect(find.textContaining('Daily'), findsOneWidget);
         expect(find.byIcon(Icons.repeat), findsOneWidget);
+      } finally {
+        await closeApp(tester);
+      }
+    });
+
+    testWidgets('event actions stay clear of the form with the keyboard open', (
+      tester,
+    ) async {
+      AppClock.now = () => DateTime(2026, 10, 28, 8);
+      try {
+        await db
+            .into(db.events)
+            .insert(
+              EventsCompanion.insert(
+                id: 'daily',
+                title: 'Standup',
+                startTime: DateTime(2026, 10, 26, 9),
+                recurrenceRule: const Value('daily'),
+              ),
+            );
+        await db
+            .into(db.attachments)
+            .insert(
+              AttachmentsCompanion.insert(
+                id: 'file',
+                eventId: const Value('daily'),
+                kind: 'file',
+                displayName: 'agenda.txt',
+                mimeType: 'text/plain',
+                sizeBytes: 54,
+                sha256: 'a' * 64,
+                createdAt: AppClock.now(),
+                updatedAt: AppClock.now(),
+              ),
+            );
+        await pumpApp(tester);
+        tester.view.physicalSize = const Size(412, 914);
+        await tester.pump();
+        await tester.tap(find.text('Standup'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        await tester.tap(find.byType(TextField).last);
+        tester.view.viewInsets = const FakeViewPadding(bottom: 336);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(find.text('Attachments (1)'), findsOneWidget);
+        final skip = find.text('Skip this occurrence');
+        await tester.ensureVisible(skip);
+        await tester.pump();
+        expect(skip.hitTestable(), findsOneWidget);
+        for (final label in ['Delete', 'Cancel', 'Save']) {
+          final action = find.text(label);
+          expect(action.hitTestable(), findsOneWidget);
+          expect(
+            tester.getBottomLeft(skip).dy,
+            lessThan(tester.getTopLeft(action).dy),
+          );
+          expect(tester.getBottomLeft(action).dy, lessThan(914 - 336));
+        }
+        await tester.tap(find.text('Save'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(find.text('Edit event'), findsNothing);
       } finally {
         await closeApp(tester);
       }

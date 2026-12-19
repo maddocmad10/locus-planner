@@ -389,37 +389,56 @@ class _AttachmentStripState extends ConsumerState<AttachmentStrip> {
             final column = Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Row(
-                  children: [
-                    Text(
-                      'Attachments${items.isEmpty ? '' : ' (${items.length})'}',
-                      style: Theme.of(context).textTheme.labelLarge,
-                    ),
-                    const Spacer(),
-                    if (Platform.isWindows || Platform.isAndroid)
-                      IconButton(
-                        tooltip: 'Paste image',
-                        onPressed: _busy ? null : () => _pasteImage(service),
-                        icon: const Icon(Icons.content_paste, size: 18),
+                SizedBox(
+                  width: double.infinity,
+                  child: Wrap(
+                    alignment: WrapAlignment.spaceBetween,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    spacing: 8,
+                    children: [
+                      Text(
+                        'Attachments${items.isEmpty ? '' : ' (${items.length})'}',
+                        style: Theme.of(context).textTheme.labelLarge,
                       ),
-                    if (Platform.isAndroid)
-                      IconButton(
-                        tooltip: 'Take photo',
-                        onPressed: _busy ? null : () => _takePhoto(service),
-                        icon: const Icon(Icons.photo_camera_outlined, size: 18),
+                      Wrap(
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          if (Platform.isWindows || Platform.isAndroid)
+                            IconButton(
+                              tooltip: 'Paste image',
+                              onPressed: _busy
+                                  ? null
+                                  : () => _pasteImage(service),
+                              icon: const Icon(Icons.content_paste, size: 18),
+                            ),
+                          if (Platform.isAndroid)
+                            IconButton(
+                              tooltip: 'Take photo',
+                              onPressed: _busy
+                                  ? null
+                                  : () => _takePhoto(service),
+                              icon: const Icon(
+                                Icons.photo_camera_outlined,
+                                size: 18,
+                              ),
+                            ),
+                          TextButton.icon(
+                            onPressed: _busy ? null : () => _pickFiles(service),
+                            icon: _busy
+                                ? const SizedBox(
+                                    width: 16,
+                                    height: 16,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                    ),
+                                  )
+                                : const Icon(Icons.attach_file, size: 18),
+                            label: const Text('Add'),
+                          ),
+                        ],
                       ),
-                    TextButton.icon(
-                      onPressed: _busy ? null : () => _pickFiles(service),
-                      icon: _busy
-                          ? const SizedBox(
-                              width: 16,
-                              height: 16,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            )
-                          : const Icon(Icons.attach_file, size: 18),
-                      label: const Text('Add'),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
                 if (items.isEmpty)
                   Text(

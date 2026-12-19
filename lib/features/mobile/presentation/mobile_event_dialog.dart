@@ -106,6 +106,7 @@ class _EventEditDialogState extends State<_EventEditDialog> {
   Widget build(BuildContext context) {
     final recurring = Recurrence.isRecurringEvent(widget.event);
     return AlertDialog(
+      scrollable: true,
       title: const Text('Edit event'),
       content: Column(
         mainAxisSize: MainAxisSize.min,

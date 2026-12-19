@@ -143,6 +143,49 @@ void main() {
     },
   );
 
+  test(
+    'an unsuccessful attempt preserves only its own clean checkpoint',
+    () async {
+      await pairPrefs(peerId: 'desktop', epoch: 'current');
+      final store = SyncReceiptStore(db);
+      Future<void> record(String outcome) => store.recordExchangeOutcome(
+        peerId: 'desktop',
+        epoch: 'current',
+        outcome: outcome,
+        requested: 1,
+        accounted: outcome == SyncExchangeOutcome.clean ? 1 : 0,
+      );
+      await record(SyncExchangeOutcome.clean);
+      final clean = (await store.latestClean())!.lastClean;
+      expect(clean, isNotNull);
+      final container = ProviderContainer(
+        overrides: [
+          databaseProvider.overrideWithValue(db),
+          mobileSyncClientProvider.overrideWithValue(client),
+        ],
+      );
+      addTearDown(container.dispose);
+      for (final outcome in [
+        SyncExchangeOutcome.failed,
+        SyncExchangeOutcome.partial,
+        SyncExchangeOutcome.attention,
+      ]) {
+        await record(outcome);
+        container.invalidate(mobileSyncStatusProvider);
+        final status = await container.read(mobileSyncStatusProvider.future);
+        expect(status.exchangeOutcome, outcome);
+        expect(status.lastClean, clean);
+        expect((await store.latestClean())?.lastClean, clean);
+        expect(status.attention, 0);
+      }
+      await pairPrefs(peerId: 'desktop', epoch: 'new');
+      container.invalidate(mobileSyncStatusProvider);
+      final next = await container.read(mobileSyncStatusProvider.future);
+      expect(next.lastClean, isNull);
+      expect(next.exchangeOutcome, isNull);
+    },
+  );
+
   test('review evidence for the active pairing survives a restart', () async {
     await pairPrefs(peerId: 'desktop-b', epoch: 'epoch-b');
     await stageReview('desktop-b', 'epoch-b');

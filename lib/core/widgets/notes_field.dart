@@ -61,10 +61,13 @@ class _NotesFieldState extends State<NotesField> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Row(
+        OverflowBar(
+          alignment: MainAxisAlignment.spaceBetween,
+          overflowAlignment: OverflowBarAlignment.start,
+          spacing: 8,
+          overflowSpacing: 4,
           children: [
             Text(widget.label, style: theme.textTheme.labelLarge),
-            const Spacer(),
             SegmentedButton<bool>(
               showSelectedIcon: false,
               style: const ButtonStyle(

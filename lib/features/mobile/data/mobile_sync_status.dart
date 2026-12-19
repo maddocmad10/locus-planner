@@ -82,6 +82,8 @@ class MobileSyncStatusSnapshot {
   bool get isPartial =>
       paired && exchangeOutcome == SyncExchangeOutcome.partial;
 
+  bool get failed => paired && exchangeOutcome == SyncExchangeOutcome.failed;
+
   bool get needsAttention =>
       paired &&
       (attention > 0 ||
@@ -121,9 +123,6 @@ final mobileSyncStatusProvider =
       final exchange = scoped
           ? await receipts.latestExchange(peerId: peerId, epoch: epoch)
           : null;
-      final clean = scoped
-          ? await receipts.latestClean(peerId: peerId, epoch: epoch)
-          : null;
       final capabilities = scoped
           ? await receipts.peerCapabilities(peerId: peerId, epoch: epoch)
           : const SyncPeerCapabilities.unknown();
@@ -150,7 +149,7 @@ final mobileSyncStatusProvider =
         epoch: epoch,
         pendingEdits: rows.first.read<int>('count'),
         attention: attention,
-        lastClean: clean?.lastClean,
+        lastClean: exchange?.lastClean,
         lastAttempt:
             exchange?.lastAttempt ??
             (progress.isEmpty ? null : progress.first.lastExchange),

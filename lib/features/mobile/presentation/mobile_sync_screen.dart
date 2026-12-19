@@ -50,7 +50,8 @@ class _SyncScreenState extends ConsumerState<_SyncScreen> {
     });
     try {
       final paired = await action();
-      if (!paired) return;
+      if (!paired || !mounted) return;
+      ref.invalidate(mobileSyncStatusProvider);
       _codeController.clear();
       await _refreshStatus();
       if (mounted) {
@@ -155,7 +156,7 @@ class _SyncScreenState extends ConsumerState<_SyncScreen> {
   @override
   Widget build(BuildContext context) {
     final status = _status;
-    final durable = ref.watch(mobileSyncStatusProvider).valueOrNull;
+    final durable = ref.watch(mobileSyncStatusProvider).asData?.value;
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
@@ -229,7 +230,14 @@ class _SyncScreenState extends ConsumerState<_SyncScreen> {
                         ),
                       ),
                     ),
-                  if (durable.needsAttention)
+                  if (durable.failed)
+                    const Padding(
+                      padding: EdgeInsets.only(top: 4),
+                      child: Text(
+                        'The last sync failed. Tap Sync now to retry.',
+                      ),
+                    )
+                  else if (durable.needsAttention)
                     const Padding(
                       padding: EdgeInsets.only(top: 4),
                       child: Text(
@@ -252,7 +260,7 @@ class _SyncScreenState extends ConsumerState<_SyncScreen> {
                         icon: const Icon(Icons.warning_amber_outlined),
                         label: Text(
                           '${durable.attention} change'
-                          '${durable.attention == 1 ? '' : 's'} need attention',
+                          '${durable.attention == 1 ? ' needs' : 's need'} attention',
                         ),
                       ),
                     ),
@@ -401,6 +409,8 @@ class _SyncScreenState extends ConsumerState<_SyncScreen> {
                   TextButton(
                     onPressed: () async {
                       await ref.read(mobileSyncClientProvider).unpair();
+                      if (!mounted) return;
+                      ref.invalidate(mobileSyncStatusProvider);
                       await _refreshStatus();
                     },
                     child: const Text('Forget pairing on this phone'),

@@ -258,9 +258,8 @@ class SyncReceiptStore {
     return [for (final row in rows) _progressFromRow(row)];
   }
 
-  /// The newest clean exchange for an exact pairing. Passing [peerId] and
-  /// [epoch] keeps a newly paired desktop from inheriting an earlier peer's
-  /// clean checkpoint.
+  /// Returns the pairing with the newest clean checkpoint. Each pairing has
+  /// one row, so its latest outcome may have changed since that checkpoint.
   Future<SyncExchangeSummary?> latestClean({
     String? peerId,
     String? epoch,
@@ -268,7 +267,7 @@ class SyncReceiptStore {
     final rows = await _db
         .customSelect(
           'SELECT * FROM sync_peer_exchange '
-          "WHERE outcome = 'clean' AND last_clean_ms IS NOT NULL "
+          'WHERE last_clean_ms IS NOT NULL '
           '${peerId != null ? 'AND peer_id = ? ' : ''}'
           '${epoch != null ? 'AND epoch = ? ' : ''}'
           'ORDER BY last_clean_ms DESC LIMIT 1',

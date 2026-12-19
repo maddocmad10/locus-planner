@@ -424,11 +424,13 @@ class _MobileHomeState extends ConsumerState<_MobileHome>
       await ref
           .read(mobileSyncClientProvider)
           .syncIfDue(minInterval: _autoSyncInterval);
-      ref.invalidate(mobileSyncStatusProvider);
     } catch (_) {
       // Quiet by design; see above.
     } finally {
-      if (mounted) setState(() => _syncing = false);
+      if (mounted) {
+        ref.invalidate(mobileSyncStatusProvider);
+        setState(() => _syncing = false);
+      }
     }
   }
 
@@ -437,7 +439,6 @@ class _MobileHomeState extends ConsumerState<_MobileHome>
     setState(() => _syncing = true);
     try {
       final result = await ref.read(mobileSyncClientProvider).syncNow();
-      ref.invalidate(mobileSyncStatusProvider);
       if (mounted) _message(result);
     } on SocketException {
       if (mounted) {
@@ -515,7 +516,7 @@ class _MobileHomeState extends ConsumerState<_MobileHome>
       (_, _) => _scheduleWidgetUpdate(),
     );
     final pages = <Widget>[
-      const _TodayScreen(),
+      _TodayScreen(onSync: _syncing ? null : _syncNow),
       const _TasksScreen(),
       const _DiaryScreen(),
       _SyncScreen(

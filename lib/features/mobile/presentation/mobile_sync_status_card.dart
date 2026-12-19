@@ -1,11 +1,13 @@
 part of '../mobile_app.dart';
 
 class _MobileSyncStatusCard extends ConsumerWidget {
-  const _MobileSyncStatusCard();
+  const _MobileSyncStatusCard({required this.onSync});
+
+  final VoidCallback? onSync;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final status = ref.watch(mobileSyncStatusProvider).valueOrNull;
+    final status = ref.watch(mobileSyncStatusProvider).asData?.value;
     if (status == null) return const SizedBox.shrink();
     final theme = Theme.of(context);
     final pending = status.pendingEdits;
@@ -32,12 +34,16 @@ class _MobileSyncStatusCard extends ConsumerWidget {
             title: Text(
               status.reconciliation > 0
                   ? '${status.reconciliation} local item'
-                        '${status.reconciliation == 1 ? '' : 's'} need review'
+                        '${status.reconciliation == 1 ? ' needs' : 's need'} review'
+                  : status.attention > 0
+                  ? '${status.attention} change'
+                        '${status.attention == 1 ? ' needs' : 's need'} attention'
                   : status.isPartial
                   ? 'Sync partial — more to transfer'
+                  : status.failed
+                  ? 'Last sync failed'
                   : status.needsAttention
-                  ? '${status.attention} change'
-                        '${status.attention == 1 ? '' : 's'} need attention'
+                  ? 'Sync incomplete'
                   : 'Saved on this device',
             ),
             subtitle: Text(
@@ -73,12 +79,15 @@ class _MobileSyncStatusCard extends ConsumerWidget {
                     onPressed: () => _openReconciliation(context, ref, status),
                     child: const Text('Review'),
                   )
+                : status.attention > 0
+                ? TextButton(
+                    onPressed: () => _openReview(context, ref),
+                    child: const Text('Review'),
+                  )
                 : status.needsAttention || status.isPartial
                 ? TextButton(
-                    onPressed: () => status.isPartial && !status.needsAttention
-                        ? _syncNow(context, ref)
-                        : _openReview(context, ref),
-                    child: Text(status.isPartial ? 'Sync' : 'Review'),
+                    onPressed: onSync,
+                    child: Text(status.isPartial ? 'Sync' : 'Retry'),
                   )
                 : null,
           ),
@@ -125,25 +134,6 @@ class _MobileSyncStatusCard extends ConsumerWidget {
       ),
     );
     ref.invalidate(mobileSyncStatusProvider);
-  }
-
-  Future<void> _syncNow(BuildContext context, WidgetRef ref) async {
-    try {
-      final message = await ref.read(mobileSyncClientProvider).syncNow();
-      if (context.mounted) {
-        ScaffoldMessenger.of(context)
-          ..hideCurrentSnackBar()
-          ..showSnackBar(SnackBar(content: Text(message)));
-      }
-    } catch (error) {
-      if (context.mounted) {
-        ScaffoldMessenger.of(context)
-          ..hideCurrentSnackBar()
-          ..showSnackBar(SnackBar(content: Text('$error')));
-      }
-    } finally {
-      ref.invalidate(mobileSyncStatusProvider);
-    }
   }
 }
 

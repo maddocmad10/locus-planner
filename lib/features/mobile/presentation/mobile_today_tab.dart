@@ -1,7 +1,9 @@
 part of '../mobile_app.dart';
 
 class _TodayScreen extends ConsumerStatefulWidget {
-  const _TodayScreen();
+  const _TodayScreen({required this.onSync});
+
+  final VoidCallback? onSync;
 
   @override
   ConsumerState<_TodayScreen> createState() => _TodayScreenState();
@@ -301,7 +303,7 @@ class _TodayScreenState extends ConsumerState<_TodayScreen> {
           const SizedBox(height: 6),
           _dayStrip(today),
           const SizedBox(height: 12),
-          const _MobileSyncStatusCard(),
+          _MobileSyncStatusCard(onSync: widget.onSync),
           const SizedBox(height: 12),
           Text(
             _isToday
@@ -475,39 +477,6 @@ class _TodayScreenState extends ConsumerState<_TodayScreen> {
                       },
                     ),
                   ),
-                const SizedBox(height: 8),
-                FutureBuilder<MobileSyncStatus>(
-                  future: ref.read(mobileSyncClientProvider).status(),
-                  builder: (context, snapshot) {
-                    final status = snapshot.data;
-                    final label =
-                        snapshot.connectionState == ConnectionState.waiting
-                        ? 'Checking sync status…'
-                        : status == null || !status.paired
-                        ? 'Not paired with a desktop yet'
-                        : status.lastSync == null
-                        ? 'Paired · no sync yet'
-                        : 'Last sync ${DateFormat('d MMM, HH:mm').format(status.lastSync!)}';
-                    return Row(
-                      children: [
-                        Icon(
-                          status?.paired == true
-                              ? Icons.cloud_done_outlined
-                              : Icons.cloud_off_outlined,
-                          size: 16,
-                          color: Theme.of(context).colorScheme.outline,
-                        ),
-                        const SizedBox(width: 6),
-                        Expanded(
-                          child: Text(
-                            label,
-                            style: Theme.of(context).textTheme.bodySmall,
-                          ),
-                        ),
-                      ],
-                    );
-                  },
-                ),
                 if (plan.items.isNotEmpty)
                   Align(
                     alignment: Alignment.centerLeft,
