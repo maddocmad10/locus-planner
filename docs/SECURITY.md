@@ -178,3 +178,11 @@ events are ordinary planner rows; the source `.ics` file is not retained.
 PBKDF2/AES-GCM come from PointyCastle and the shared key-derivation helper.
 Passphrase normalization uses `unorm_dart`; timezone resolution uses `timezone`.
 Both are pinned exactly in `pubspec.yaml` and recorded in `docs/DEPENDENCIES.md`.
+
+## Windows release smoke profile
+
+The 1.6.2 candidate uses Drift schema 33. For Windows CI, the optional
+`LOCUS_SMOKE_READY_FILE` marker enables an isolated profile in an existing
+subdirectory of the system temp directory. Use a fresh `.ready` file inside
+that directory. The app checks the resolved parent before using it for data
+storage or writing the marker.

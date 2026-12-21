@@ -35,6 +35,12 @@ It helps you manage events, projects, tasks, habits, focus sessions, and your da
 - Personal to-do list, separate from a project's checklist
 - Priority, tags, notes, start/due dates, subtasks, project link and recurrence
 - Optional exact-time reminders; the phone schedules them natively
+
+New local events and task reminders created in 1.6.2 keep their wall-clock time
+when your device changes time zone. Earlier entries keep their original instant
+and may display at a different local time. ICS exports use local wall-clock
+times for timed recurring series, including older series. A one-off timed event
+with a fixed instant exports in UTC.
 - Completion history for recurring tasks
 - Quick add, edit, and dialog support
 - Mark complete / delete
@@ -148,7 +154,7 @@ it before analysis, tests and packaging.
 ### Test
 
 ```bash
-flutter analyze
+dart tool/check_catches.dart --analyze
 flutter test
 ```
 

@@ -1524,11 +1524,12 @@ class SyncChangeApplier {
       }
     }
 
-    final floating = _floatingColumns(type);
-    if (localRow != null &&
-        floating != null &&
-        (updates.containsKey(floating.epoch) ||
-            updates.containsKey(floating.civil))) {
+    for (final floating in _floatingColumns(type)) {
+      if (localRow == null ||
+          (!updates.containsKey(floating.epoch) &&
+              !updates.containsKey(floating.civil))) {
+        continue;
+      }
       final epoch = updates.containsKey(floating.epoch)
           ? updates[floating.epoch]
           : localRow[floating.epoch];
@@ -1537,10 +1538,19 @@ class SyncChangeApplier {
           : localRow[floating.civil];
       if (civil != null && !FloatingTime.belongsTo(epoch, civil)) {
         updates[floating.civil] = null;
-        winning[floating.civil] =
-            winning[floating.epoch] ??
-            winning[floating.civil] ??
-            _LocalVersion(incomingVersion, incomingCounter, incomingDevice);
+        final epochVersion =
+            winning[floating.epoch] ?? localFields[floating.epoch];
+        final civilVersion =
+            winning[floating.civil] ?? localFields[floating.civil];
+        winning[floating.civil] = epochVersion != null && civilVersion != null
+            ? _latestVersion(epochVersion, civilVersion)
+            : epochVersion ??
+                  civilVersion ??
+                  _LocalVersion(
+                    incomingVersion,
+                    incomingCounter,
+                    incomingDevice,
+                  );
       }
     }
 
@@ -2395,7 +2405,11 @@ class SyncChangeApplier {
       }
     }
 
-    _sanitizeFloatingValues(type, schema.columns, values);
+    final clearedFloating = _sanitizeFloatingValues(
+      type,
+      schema.columns,
+      values,
+    );
     await _upsertRow(schema.table, schema.columns, values);
     await _recordVersion(
       type,
@@ -2406,28 +2420,45 @@ class SyncChangeApplier {
       incomingCounter: incomingCounter,
       deleted: false,
     );
+    if (clampedVersion != null) {
+      final version = _LocalVersion(
+        clampedVersion,
+        incomingCounter,
+        incomingOrigin,
+      );
+      for (final field in clearedFloating) {
+        await _writeFieldVersion(type, id, field, version);
+      }
+    }
     return true;
   }
 
-  static ({String epoch, String civil})? _floatingColumns(String type) =>
+  static List<({String epoch, String civil})> _floatingColumns(String type) =>
       switch (type) {
-        'event' => (epoch: 'start_time', civil: 'floating_start'),
-        'todo' => (epoch: 'reminder_at', civil: 'floating_reminder'),
-        _ => null,
+        'event' => const [
+          (epoch: 'start_time', civil: 'floating_start'),
+          (epoch: 'recurrence_end', civil: 'floating_recurrence_end'),
+        ],
+        'todo' => const [(epoch: 'reminder_at', civil: 'floating_reminder')],
+        _ => const [],
       };
 
-  static void _sanitizeFloatingValues(
+  static List<String> _sanitizeFloatingValues(
     String type,
     List<String> columns,
     List<Object?> values,
   ) {
-    final floating = _floatingColumns(type);
-    if (floating == null) return;
-    final epoch = columns.indexOf(floating.epoch);
-    final civil = columns.indexOf(floating.civil);
-    if (!FloatingTime.belongsTo(values[epoch], values[civil])) {
-      values[civil] = null;
+    final cleared = <String>[];
+    for (final floating in _floatingColumns(type)) {
+      final epoch = columns.indexOf(floating.epoch);
+      final civil = columns.indexOf(floating.civil);
+      if (values[civil] != null &&
+          !FloatingTime.belongsTo(values[epoch], values[civil])) {
+        values[civil] = null;
+        cleared.add(floating.civil);
+      }
     }
+    return cleared;
   }
 
   Future<void> _upsertRow(

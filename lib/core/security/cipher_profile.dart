@@ -156,13 +156,14 @@ abstract final class SqliteCipherRuntime {
     try {
       final pragma = db.select('PRAGMA cipher');
       if (pragma.isNotEmpty) return true;
-    } catch (_) {
+    } on sqlite3.SqliteException {
       // Fall through to the function probe.
     }
     try {
       final version = db.select('SELECT sqlite3mc_version() AS version');
       return version.isNotEmpty;
-    } catch (_) {
+    } on sqlite3.SqliteException {
+      // If neither probe is supported, treat the loaded runtime as plaintext.
       return false;
     }
   }

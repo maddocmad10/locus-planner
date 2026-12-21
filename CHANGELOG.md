@@ -4,7 +4,8 @@ All notable changes to Locus Planner are recorded here.
 
 ## [1.6.2] - unreleased
 
-- Keep new local event and task reminders at their selected wall-clock time when the device changes zones. Schema 32 stores their time setting alongside the existing timestamp.
+- New local events and task reminders keep their selected wall-clock time when the device changes zones. Older entries keep their stored instant and may show a different local time. Schema 33 includes the original wall-clock values introduced in schema 32 and adds the local end of a recurring series.
+- Export recurring timed events to ICS as local wall-clock series. One-off timed events keep their stored instant in UTC unless they were created with wall-clock time.
 - Refill the Android reminder queue in a background job and preserve delivered reminders across clock changes.
 - Test sync against delayed edits, tombstone replay, concurrent recurring completions and a restarted phone.
 

@@ -423,6 +423,7 @@ abstract final class DatabaseClassifier {
         applicationTableCount: applicationTables,
       );
     } catch (_) {
+      // A failed probe cannot classify the database as a recognized format.
       return null;
     } finally {
       db?.dispose();

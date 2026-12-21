@@ -193,6 +193,70 @@ void main() {
     },
   );
 
+  test(
+    'sync validates recurrence end on insert and after a legacy edit',
+    () async {
+      final source = AppDatabase.forTesting(NativeDatabase.memory());
+      final target = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(source.close);
+      addTearDown(target.close);
+      final start = DateTime(2027, 1, 12, 9);
+      final end = DateTime(2027, 2, 12, 9);
+      for (final id in ['matching', 'stale']) {
+        await source
+            .into(source.events)
+            .insert(
+              EventsCompanion.insert(
+                id: id,
+                title: id,
+                startTime: start,
+                recurrenceRule: const Value('daily'),
+                recurrenceEnd: Value(end),
+                floatingRecurrenceEnd: Value(
+                  FloatingTime.capture(id == 'matching' ? end : start),
+                ),
+              ),
+            );
+      }
+      final snapshot = await SyncChangeApplier.readFullState(source);
+      final applier = SyncChangeApplier(target);
+      await applier.apply(snapshot);
+      Future<Event> event(String id) => (target.select(
+        target.events,
+      )..where((row) => row.id.equals(id))).getSingle();
+      expect((await event('stale')).floatingRecurrenceEnd, isNull);
+      expect(
+        (await event('matching')).floatingRecurrenceEnd,
+        FloatingTime.capture(end),
+      );
+
+      final message = snapshot.singleWhere(
+        (row) => row['entityId'] == 'matching',
+      );
+      final payload = Map<String, dynamic>.from(message['payload'] as Map)
+        ..remove('floating_recurrence_end')
+        ..remove('fv');
+      final newer = (payload['updated_at'] as int) + 1000;
+      payload['updated_at'] = newer;
+      payload['recurrence_end'] = end.millisecondsSinceEpoch ~/ 1000 + 3600;
+      await applier.apply([
+        {
+          ...message,
+          'deviceId': 'legacy',
+          'originDeviceId': 'legacy',
+          'payload': payload,
+        },
+      ]);
+      expect((await event('matching')).floatingRecurrenceEnd, isNull);
+      final version = await target
+          .customSelect(
+            "SELECT * FROM sync_field_versions WHERE entity_type='event' AND entity_id='matching' AND field='floating_recurrence_end'",
+          )
+          .getSingle();
+      expect(version.read<String>('device_id'), 'legacy');
+    },
+  );
+
   test('a legacy edit of the instant invalidates an earlier local value', () {
     final before = DateTime(2027, 1, 12, 9);
     final after = before.add(const Duration(hours: 1));

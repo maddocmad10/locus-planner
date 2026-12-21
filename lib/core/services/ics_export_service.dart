@@ -81,16 +81,25 @@ class IcsExportService {
       final civil = event.allDay
           ? null
           : FloatingTime.civilFor(event.startTime, event.floatingStart);
-      final scheduled = civil == null
-          ? event
-          : event.copyWith(startTime: DateTime.parse('${civil}Z'));
+      final specRule = RecurrenceSpec.tryParse(event.recurrenceSpec)?.toRRule();
+      final rrule = specRule ?? Recurrence.toRRule(event.recurrenceRule);
+      final legacyRecurring = !event.allDay && civil == null && rrule != null;
+      final scheduled = civil != null
+          ? event.copyWith(startTime: DateTime.parse('${civil}Z'))
+          : legacyRecurring
+          ? event.copyWith(startTime: event.startTime.toLocal())
+          : event;
       final start = _icsStart(scheduled);
       final until = civil == null
           ? event.recurrenceEnd
           : Recurrence.floatingEnd(event, civil);
       String format(DateTime value) {
         if (event.allDay) return DateFormat('yyyyMMdd').format(value);
-        if (civil != null) return DateFormat("yyyyMMdd'T'HHmmss").format(value);
+        if (civil != null || legacyRecurring) {
+          return DateFormat(
+            "yyyyMMdd'T'HHmmss",
+          ).format(legacyRecurring ? value.toLocal() : value);
+        }
         return _formatDateTime(value);
       }
 
@@ -107,8 +116,6 @@ class IcsExportService {
         );
       }
       lines.add('SUMMARY:${_escapeIcsText(event.title)}');
-      final specRule = RecurrenceSpec.tryParse(event.recurrenceSpec)?.toRRule();
-      final rrule = specRule ?? Recurrence.toRRule(event.recurrenceRule);
       if (rrule != null) {
         lines.add(
           until == null

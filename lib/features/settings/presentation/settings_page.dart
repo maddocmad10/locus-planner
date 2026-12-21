@@ -2187,6 +2187,17 @@ Get-NetFirewallRule -DisplayName 'Locus Planner LAN sync TCP','Locus Planner LAN
                             ),
                             SizedBox(height: 12),
                             Text(
+                              'Times after travelling',
+                              style: TextStyle(fontWeight: FontWeight.bold),
+                            ),
+                            SizedBox(height: 4),
+                            Text(
+                              'New local events and task reminders keep their wall-clock time. '
+                              'Older entries keep their original instant and may show a different '
+                              'local time. ICS exports use wall-clock time for recurring timed series.',
+                            ),
+                            SizedBox(height: 12),
+                            Text(
                               'Attachments',
                               style: TextStyle(fontWeight: FontWeight.bold),
                             ),

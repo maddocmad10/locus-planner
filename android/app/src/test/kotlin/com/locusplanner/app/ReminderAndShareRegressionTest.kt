@@ -1,0 +1,284 @@
+package com.locusplanner.app
+
+import android.app.job.JobParameters
+import android.app.job.JobScheduler
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Looper
+import android.text.SpannableString
+import android.text.style.StyleSpan
+import io.flutter.plugin.common.MethodCall
+import io.flutter.plugin.common.MethodChannel
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.util.ReflectionHelpers
+import java.time.Duration
+import java.time.ZoneId
+import java.util.TimeZone
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class ReminderAndShareRegressionTest {
+    private val context: Context get() = RuntimeEnvironment.getApplication()
+    private val prefs get() = context.getSharedPreferences("locus_reminders", Context.MODE_PRIVATE)
+    private val scheduler get() = context.getSystemService(JobScheduler::class.java)
+    private val now get() = System.currentTimeMillis()
+
+    private fun reminder(id: String, at: Long) =
+        Reminder(id = id, kind = "event", at = at, title = "Reminder", body = "", entityId = id)
+
+    private fun reminders(vararg values: Reminder) = Reminders.replaceAll(context, values.toList())
+    private fun delivered() = JSONObject(prefs.getString("delivered", "{}")!!)
+    private fun seedDelivered(value: JSONObject) =
+        prefs.edit().putString("delivered", value.toString()).commit()
+
+    @After
+    fun resetForeground() {
+        ReminderRefillJob.foreground = false
+    }
+
+    @Test
+    fun twoThousandEntryQueueSurvivesFiringItsHead() {
+        val start = now
+        val expected = (0 until 2000).map { reminder("r-$it", start + (it + 1) * 60_000L) }
+        Reminders.replaceAll(context, expected)
+        assertEquals(expected, Reminders.load(context))
+        Reminders.fireDue(context, now = expected.first().at)
+        val remaining = Reminders.load(context)
+        assertEquals(1999, remaining.size)
+        assertTrue(expected.drop(1) == remaining)
+        assertTrue(delivered().has("r-0"))
+    }
+
+    @Test
+    fun fireDoesNotRewriteQueueWhenNothingIsDue() {
+        reminders(reminder("future", now + 60_000L))
+        val stored = prefs.getString("items", null)
+        Reminders.fireDue(context)
+        assertEquals(stored, prefs.getString("items", null))
+        assertEquals(0, delivered().length())
+    }
+
+    @Test
+    fun fireSuppressesAnAlreadyDeliveredId() {
+        val due = now + 60_000L
+        reminders(reminder("done", due))
+        seedDelivered(JSONObject().put("done", now))
+        Reminders.fireDue(context, now = due)
+        assertTrue(Reminders.load(context).isEmpty())
+        assertFalse(Reminders.stats(context).any { it["outcome"] == "fired" })
+    }
+
+    @Test
+    fun firePrunesAnExpiredDeliveryRecord() {
+        val due = now + 60_000L
+        reminders(reminder("due", due))
+        seedDelivered(JSONObject().put("old", now - Duration.ofDays(15).toMillis()))
+        Reminders.fireDue(context, now = due)
+        assertFalse(delivered().has("old"))
+        assertTrue(delivered().has("due"))
+    }
+
+    @Test
+    fun fireKeepsOnlyThe1500NewestDeliveryRecords() {
+        val due = now + 60_000L
+        reminders(reminder("due", due))
+        val history = JSONObject()
+        repeat(1500) { history.put("previous-$it", now - 1500 + it) }
+        seedDelivered(history)
+        Reminders.fireDue(context, now = due)
+        assertEquals(1500, delivered().length())
+        assertFalse(delivered().has("previous-0"))
+        assertTrue(delivered().has("due"))
+    }
+
+    @Test
+    fun replaceDropsDeliveredIdsAndHonorsTheLatenessBoundary() {
+        seedDelivered(JSONObject().put("done", now))
+        reminders(
+            reminder("done", now + 1000L),
+            reminder("accepted", now - 14 * 60_000L),
+            reminder("expired", now - 16 * 60_000L),
+        )
+        assertEquals(listOf("accepted"), Reminders.load(context).map { it.id })
+    }
+
+    @Test
+    fun replacingForegroundPlanInvalidatesOlderBackgroundGeneration() {
+        val generation = Reminders.generation(context)
+        assertTrue(ReminderRefillJob.canPublish(context, generation))
+        reminders()
+        assertEquals(generation + 1, Reminders.generation(context))
+        assertFalse(ReminderRefillJob.canPublish(context, generation))
+    }
+
+    @Test
+    fun onClockChangedRecomputesFloatingEntriesAndKeepsFixedEntries() {
+        val original = TimeZone.getDefault()
+        try {
+            TimeZone.setDefault(TimeZone.getTimeZone("Asia/Kolkata"))
+            val fixed = reminder("fixed", now + 60_000L)
+            val floating = reminder("floating", now + 120_000L)
+                .copy(civilOccurrence = "2037-03-14T09:00:00")
+            reminders(fixed, floating)
+            Reminders.onClockChanged(context)
+            val rearmed = Reminders.load(context).associateBy { it.id }
+            assertEquals(fixed, rearmed["fixed"])
+            assertEquals(floating.inZone(ZoneId.of("Asia/Kolkata")), rearmed["floating"])
+            assertNotNull(scheduler.getPendingJob(7302))
+        } finally {
+            TimeZone.setDefault(original)
+        }
+    }
+
+    private fun assertRearmsOnClockAction(action: String) {
+        val generation = Reminders.generation(context)
+        BootReceiver().onReceive(context, Intent(action))
+        assertEquals(generation + 1, Reminders.generation(context))
+        assertNotNull(scheduler.getPendingJob(7302))
+    }
+
+    @Test fun rebootRearmsThePlan() = assertRearmsOnClockAction(Intent.ACTION_BOOT_COMPLETED)
+    @Test fun packageReplacementRearmsThePlan() = assertRearmsOnClockAction(Intent.ACTION_MY_PACKAGE_REPLACED)
+    @Test fun clockSetRearmsThePlan() = assertRearmsOnClockAction(Intent.ACTION_TIME_CHANGED)
+    @Test fun timezoneChangeRearmsThePlan() = assertRearmsOnClockAction(Intent.ACTION_TIMEZONE_CHANGED)
+
+    @Test
+    fun dateChangeFiresDueItemsWithoutChangingGeneration() {
+        reminders(reminder("due", now - 1_000L))
+        val generation = Reminders.generation(context)
+        BootReceiver().onReceive(context, Intent(Intent.ACTION_DATE_CHANGED))
+        assertEquals(generation, Reminders.generation(context))
+        assertTrue(delivered().has("due"))
+    }
+
+    @Test
+    fun engineLinkageErrorRetriesAndStopsAfterFiveFailures() {
+        val controller = Robolectric.buildService(ReminderRefillJob::class.java).create()
+        try {
+            val job = controller.get()
+            val retries = mutableListOf<Boolean>()
+            job.completeJob = { _, retry -> retries.add(retry) }
+            job.engineFactory = ReminderRefillJob.EngineFactory { _, _, ready ->
+                ready { throw UnsatisfiedLinkError("synthetic test failure") }
+            }
+            val params = ReflectionHelpers.newInstance(JobParameters::class.java)
+            repeat(5) {
+                assertTrue(job.onStartJob(params))
+                shadowOf(Looper.getMainLooper()).idle()
+            }
+            assertEquals(listOf(true, true, true, true, false), retries)
+            assertFalse(job.onStartJob(params))
+            ReminderRefillJob.resetFailures(context)
+            assertTrue(job.onStartJob(params))
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(retries.last())
+        } finally {
+            controller.destroy()
+        }
+    }
+
+    @Test
+    fun aSuccessfulPublishResetsTheRetryCountButAStalePublishDoesNot() {
+        val controller = Robolectric.buildService(ReminderRefillJob::class.java).create()
+        try {
+            val job = controller.get()
+            val completions = mutableListOf<Boolean>()
+            job.completeJob = { _, retry -> completions.add(retry) }
+            val params = ReflectionHelpers.newInstance(JobParameters::class.java)
+            val failedEngine = ReminderRefillJob.EngineFactory { _, _, ready ->
+                ready { throw UnsatisfiedLinkError("fixture") }
+            }
+            fun failAttempt() {
+                job.engineFactory = failedEngine
+                assertTrue(job.onStartJob(params))
+                shadowOf(Looper.getMainLooper()).idle()
+                assertTrue(completions.last())
+            }
+            val reply = object : MethodChannel.Result {
+                override fun success(result: Any?) = Unit
+                override fun error(code: String, message: String?, details: Any?) = error(code)
+                override fun notImplemented() = error("Unexpected channel call")
+            }
+            val deadline = now + 120_000L
+            fun publish(makeStale: Boolean) {
+                job.engineFactory = ReminderRefillJob.EngineFactory { _, _, _ -> }
+                val generation = Reminders.generation(context)
+                assertTrue(job.onStartJob(params))
+                if (makeStale) reminders(reminder("foreground", now + 60_000L))
+                job.handleRefillCall(params, generation, MethodCall("publish", mapOf(
+                    "enabled" to true,
+                    "reminders" to emptyList<Map<String, Any?>>(),
+                    "refreshBy" to deadline,
+                )), reply)
+                shadowOf(Looper.getMainLooper()).idle()
+                assertFalse(completions.last())
+            }
+
+            repeat(4) { failAttempt() }
+            publish(makeStale = true)
+            assertEquals(listOf("foreground"), Reminders.load(context).map { it.id })
+            val failures = context.getSharedPreferences("locus_reminder_refill", Context.MODE_PRIVATE)
+            assertEquals(4, failures.getInt("consecutive_failures", 0))
+            publish(makeStale = false)
+            assertEquals(0, failures.getInt("consecutive_failures", 0))
+            assertEquals(deadline, Reminders.refillDeadline(context))
+            assertTrue(Reminders.load(context).isEmpty())
+            repeat(4) { failAttempt() }
+            assertNotNull(scheduler.getPendingJob(7302))
+        } finally {
+            controller.destroy()
+        }
+    }
+
+    private fun receive(intent: Intent): Map<String, Any?> {
+        ShareIntake.handle(context, intent)
+        val deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos()
+        while (System.nanoTime() < deadline) {
+            val item = ShareIntake.take(context).singleOrNull()
+            if (item != null) return item
+            Thread.sleep(10)
+        }
+        error("No share manifest was staged")
+    }
+
+    private fun rejection(uri: Uri): String? {
+        val item = receive(Intent(Intent.ACTION_SEND).setType("text/plain")
+            .putExtra(Intent.EXTRA_STREAM, uri))
+        val rejected = (item["rejected"] as List<*>).single() as Map<*, *>
+        return rejected["reasonCode"] as String?
+    }
+
+    @Test fun fileShareIsRejectedWithReason() =
+        assertEquals("unsupported_uri", rejection(Uri.parse("file:///synthetic.txt")))
+
+    @Test fun ownProviderShareIsRejectedWithReason() =
+        assertEquals("unsupported_uri", rejection(Uri.parse("content://${context.packageName}.fileprovider/item")))
+
+    @Test
+    fun spansDoNotPreventSharedTextFromBeingStaged() {
+        val text = SpannableString("Line one\nLine two")
+        text.setSpan(StyleSpan(1), 0, 4, 0)
+        val item = receive(Intent(Intent.ACTION_SEND).setType("text/plain")
+            .putExtra(Intent.EXTRA_TEXT, text as CharSequence))
+        assertEquals("Line one\nLine two", item["text"])
+    }
+
+    @Test
+    fun twentyFirstFileIsRejectedWithoutReadingIt() {
+        val uris = ArrayList((0..20).map { Uri.parse("file:///example-$it.txt") })
+        val item = receive(Intent(Intent.ACTION_SEND_MULTIPLE).setType("text/plain")
+            .putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris))
+        val rejected = item["rejected"] as List<*>
+        assertEquals("too_many_files", (rejected.last() as Map<*, *>)["reasonCode"])
+    }
+}

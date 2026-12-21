@@ -94,6 +94,12 @@ and a cap on simultaneous pairing requests.
 
 ## Tests
 
+Unauthenticated health and pairing calls share a global limit of 16, with at
+most four active calls from any one remote address. Pairing backoff starts
+after five invalid codes from the same address. The delays are 30, 60 and up to
+120 seconds. The address counts are cleared when the five-minute code expires
+or is regenerated. After 100 failed attempts on one code, a new code is needed.
+
 - `test/sync_hlc_test.dart` — two devices edit different fields offline and
   converge; a far-future version is clamped.
 - `test/sync_versioning_test.dart` — existing row-level version tests still

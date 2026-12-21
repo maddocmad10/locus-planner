@@ -164,9 +164,23 @@ Future<MobileReminderPlan?> buildMobileReminderPlan(AppDatabase db) async {
         now: now,
       ),
   ];
-  // Android arms one alarm for the queue. Capping the queue can drop a
-  // simultaneous reminder because refills keep selecting the same first items.
-  final reminders = ReminderPlanner.plan(sources, now: now, totalLimit: null);
+  final planned = ReminderPlanner.plan(sources, now: now, totalLimit: null);
+  const queueLimit = 2000;
+  if (planned.length > queueLimit) {
+    final cutoff = planned[queueLimit - 1].fireAt;
+    final firstOmitted = planned.indexWhere(
+      (r) => r.fireAt.isAfter(cutoff),
+      queueLimit,
+    );
+    if (firstOmitted != -1) {
+      final halfSpan = cutoff.difference(now) ~/ 2;
+      const maxLead = Duration(days: 7);
+      return (
+        reminders: planned.sublist(0, firstOmitted),
+        refreshBy: cutoff.subtract(halfSpan < maxLead ? halfSpan : maxLead),
+      );
+    }
+  }
   final beyondWindow = eventRows.any((event) {
     if (!event.hasReminder) return false;
     final start = FloatingTime.resolve(event.startTime, event.floatingStart);
@@ -183,7 +197,7 @@ Future<MobileReminderPlan?> buildMobileReminderPlan(AppDatabase db) async {
             (endLocal?.subtract(lead).isAfter(horizon) ?? true));
   });
   return (
-    reminders: reminders,
+    reminders: planned,
     refreshBy: beyondWindow ? horizon.subtract(const Duration(days: 7)) : null,
   );
 }

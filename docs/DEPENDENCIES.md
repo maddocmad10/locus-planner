@@ -70,7 +70,7 @@ flutter pub outdated
 flutter pub upgrade <package>
 dart run build_runner build --delete-conflicting-outputs   # if schema/codegen changed
 dart format lib test
-flutter analyze --fatal-infos
+dart tool/check_catches.dart --analyze
 flutter test
 flutter build windows --release
 flutter build apk --release

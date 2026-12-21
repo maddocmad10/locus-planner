@@ -29,7 +29,7 @@ jobs:
       - name: Verify Dart formatting
         run: dart format --output=none --set-exit-if-changed lib test
       - name: Analyze with strict diagnostics
-        run: flutter analyze --fatal-infos
+        run: dart tool/check_catches.dart --analyze
       - run: flutter test --coverage
 
   release:
@@ -135,19 +135,7 @@ jobs:
         env:
           LOCUS_WINDOWS_PUBLISHER: ${{ vars.LOCUS_WINDOWS_PUBLISHER }}
         shell: pwsh
-        run: |
-          if (-not $env:LOCUS_WINDOWS_PUBLISHER) { throw 'Configure LOCUS_WINDOWS_PUBLISHER in repository variables.' }
-          $setup = Join-Path $env:RUNNER_TEMP 'innosetup-6.7.4.exe'
-          Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe' -OutFile $setup
-          $sig = Get-AuthenticodeSignature -FilePath $setup
-          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.GetNameInfo('SimpleName', $false) -ne 'Pyrsys B.V.') {
-            throw 'Inno Setup publisher signature verification failed.'
-          }
-          $compilerDir = Join-Path $env:RUNNER_TEMP 'inno-compiler'
-          $install = Start-Process -FilePath $setup -WindowStyle Hidden -ArgumentList @('/CURRENTUSER', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/NOICONS', "/DIR=`"$compilerDir`"") -Wait -PassThru
-          if ($install.ExitCode -ne 0) { throw 'Inno Setup installation failed.' }
-          & (Join-Path $compilerDir 'ISCC.exe') 'installer/LocusPlanner.iss'
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        run: ./tool/compile_windows_installer.ps1
       - name: Sign installer
         env:
           WINDOWS_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
@@ -207,7 +195,10 @@ jobs:
           $env:APPDATA = Join-Path $env:RUNNER_TEMP 'locus-installer-appdata'
           $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'locus-installer-localappdata'
           New-Item -ItemType Directory -Force -Path $env:APPDATA, $env:LOCALAPPDATA | Out-Null
-          $env:LOCUS_SMOKE_READY_FILE = Join-Path $env:LOCALAPPDATA 'planner.ready'
+          $env:TEMP = $env:RUNNER_TEMP
+          $env:TMP = $env:RUNNER_TEMP
+          $profile = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP "locus-installed-$([Guid]::NewGuid())")
+          $env:LOCUS_SMOKE_READY_FILE = Join-Path $profile.FullName 'planner.ready'
           $app = Start-Process -FilePath $installedExe -WindowStyle Hidden -PassThru
           try {
             $deadline = [DateTime]::UtcNow.AddSeconds(60)

@@ -6,6 +6,7 @@ import 'package:drift/drift.dart' hide isNull;
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:locus_planner/core/db/app_database.dart';
+import 'package:locus_planner/core/reminders/floating_time.dart';
 import 'package:locus_planner/core/services/undo_service.dart';
 import 'package:locus_planner/features/tasks/data/task_repository.dart';
 import 'package:locus_planner/core/services/sync_change_applier.dart';
@@ -256,6 +257,183 @@ void main() {
       );
     }
   }, timeout: const Timeout(Duration(minutes: 20)));
+
+  test(
+    'three replicas converge after floating event edits and legacy relay',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'locus-event-relay-',
+      );
+      addTearDown(() => directory.delete(recursive: true));
+      final desktop = await _db('desktop-event');
+      final phone = await _db('phone-event');
+      final file = File(
+        '${directory.path}${Platform.pathSeparator}legacy.sqlite',
+      );
+      var legacy = AppDatabase.forTesting(NativeDatabase(file));
+      await legacy.setSetting(
+        AppDatabase.syncDeviceIdSettingKey,
+        'legacy-event',
+      );
+      addTearDown(() async {
+        await legacy.close();
+        await phone.close();
+        await desktop.close();
+      });
+      const seeds = int.fromEnvironment('LOCUS_SYNC_SEEDS', defaultValue: 200);
+      Map<String, dynamic> legacyWire(Map<String, dynamic> message) {
+        final payload = Map<String, dynamic>.of(
+          message['payload'] as Map<String, dynamic>,
+        );
+        final versions = Map<String, dynamic>.of(
+          payload['fv'] as Map<String, dynamic>,
+        );
+        for (final key in ['floating_start', 'floating_recurrence_end']) {
+          payload.remove(key);
+          versions.remove(key);
+        }
+        return {
+          ...message,
+          'payload': {...payload, 'fv': versions},
+        };
+      }
+
+      for (var seed = 0; seed < seeds; seed++) {
+        final random = Random(seed);
+        final reason = 'event seed $seed';
+        final id = 'event-$seed';
+        final start = DateTime(2027, 1, 4, 9);
+        final until = DateTime(2027, 2, 1, 9);
+        await desktop
+            .into(desktop.events)
+            .insert(
+              EventsCompanion.insert(
+                id: id,
+                title: 'Daily event',
+                startTime: start,
+                floatingStart: Value(FloatingTime.capture(start)),
+                recurrenceRule: const Value('daily'),
+                recurrenceEnd: Value(until),
+                floatingRecurrenceEnd: Value(FloatingTime.capture(until)),
+              ),
+            );
+        final baseline = (await _pending(desktop, id)).last;
+        await SyncChangeApplier(phone).apply([baseline]);
+        await SyncChangeApplier(legacy).apply([legacyWire(baseline)]);
+        final moved = start.add(Duration(minutes: 1 + random.nextInt(120)));
+        final newEnd = until.add(Duration(days: 1 + random.nextInt(20)));
+        final legacyMovesStart = random.nextBool();
+        final minutes = random.nextInt(120);
+        final exceptions = jsonEncode(['2027-01-${10 + random.nextInt(10)}']);
+        Future<void> edit(AppDatabase db, EventsCompanion change) => (db.update(
+          db.events,
+        )..where((row) => row.id.equals(id))).write(change);
+        await edit(
+          phone,
+          EventsCompanion(
+            startTime: legacyMovesStart ? const Value.absent() : Value(moved),
+            floatingStart: legacyMovesStart
+                ? const Value.absent()
+                : Value(FloatingTime.capture(moved)),
+            endTime: Value(moved.add(const Duration(hours: 1))),
+            recurrenceEnd: legacyMovesStart
+                ? Value(newEnd)
+                : const Value.absent(),
+            floatingRecurrenceEnd: legacyMovesStart
+                ? Value(FloatingTime.capture(newEnd))
+                : const Value.absent(),
+          ),
+        );
+        await edit(
+          legacy,
+          legacyMovesStart
+              ? EventsCompanion(startTime: Value(moved))
+              : EventsCompanion(recurrenceEnd: Value(newEnd)),
+        );
+        await edit(
+          desktop,
+          EventsCompanion(
+            recurrenceExceptions: Value(exceptions),
+            reminderMinutes: Value(minutes),
+          ),
+        );
+        if (seed % 25 == 0) {
+          await legacy.close();
+          legacy = AppDatabase.forTesting(NativeDatabase(file));
+        }
+        final oldEdit = legacyWire((await _pending(legacy, id)).last);
+        final phoneEdit = (await _pending(phone, id)).last;
+        final desktopEdit = (await _pending(desktop, id)).last;
+        final relay = [oldEdit, phoneEdit, if (random.nextBool()) oldEdit]
+          ..shuffle(random);
+        await SyncChangeApplier(desktop).apply(relay);
+        final delivery = [desktopEdit, oldEdit, phoneEdit, phoneEdit]
+          ..shuffle(random);
+        final delivered = seed % 25 == 0
+            ? [
+                (await SyncChangeApplier.readFullState(
+                  desktop,
+                )).singleWhere((change) => change['entityId'] == id),
+              ]
+            : delivery;
+        await SyncChangeApplier(phone).apply(delivered);
+        await SyncChangeApplier(
+          legacy,
+        ).apply(delivered.map(legacyWire).toList());
+        for (final peer in [desktop, phone, legacy]) {
+          final row = await (peer.select(
+            peer.events,
+          )..where((row) => row.id.equals(id))).getSingle();
+          expect(row.startTime, moved, reason: reason);
+          expect(
+            row.floatingStart,
+            identical(peer, legacy) || legacyMovesStart
+                ? isNull
+                : FloatingTime.capture(moved),
+            reason: reason,
+          );
+          expect(
+            row.endTime,
+            moved.add(const Duration(hours: 1)),
+            reason: reason,
+          );
+          expect(row.recurrenceEnd, newEnd, reason: reason);
+          expect(
+            row.floatingRecurrenceEnd,
+            identical(peer, legacy) || !legacyMovesStart
+                ? isNull
+                : FloatingTime.capture(newEnd),
+            reason: reason,
+          );
+          expect(row.reminderMinutes, minutes, reason: reason);
+          expect(row.recurrenceExceptions, exceptions, reason: reason);
+        }
+        if (random.nextBool()) {
+          await (desktop.delete(
+            desktop.events,
+          )..where((row) => row.id.equals(id))).go();
+          final tombstone = (await _pending(desktop, id)).last;
+          for (final replica in [desktop, phone, legacy]) {
+            await SyncChangeApplier(replica).apply([tombstone, ...delivery]);
+            expect(
+              await (replica.select(
+                replica.events,
+              )..where((row) => row.id.equals(id))).getSingleOrNull(),
+              isNull,
+              reason: reason,
+            );
+          }
+        }
+      }
+      for (final db in [desktop, phone, legacy]) {
+        expect(
+          await db.customSelect('PRAGMA foreign_key_check').get(),
+          isEmpty,
+        );
+      }
+    },
+    timeout: const Timeout(Duration(minutes: 20)),
+  );
 
   test(
     'three replicas converge after offline completion, relay and restart',

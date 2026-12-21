@@ -297,13 +297,16 @@ Future<void> _applyLandingPage(
 /// Optional CI handshake: write a marker after the first planner frame has
 /// rendered. Startup-error UI intentionally does not emit this marker.
 void _signalSmokeReadyAfterFirstFrame() {
-  final readyPath = Platform.environment['LOCUS_SMOKE_READY_FILE'];
-  if (readyPath == null || readyPath.isEmpty) return;
+  if (!Platform.isWindows) return;
+  final readyFile = DatabaseSecurity.smokeReadyFile(
+    Platform.environment['LOCUS_SMOKE_READY_FILE'],
+  );
+  if (readyFile == null) return;
 
   WidgetsBinding.instance.addPostFrameCallback((_) {
     unawaited(() async {
       try {
-        await File(readyPath).writeAsString('ready');
+        await readyFile.writeAsString('ready');
       } catch (error, stack) {
         await _logGlobalError(error, stack);
       }

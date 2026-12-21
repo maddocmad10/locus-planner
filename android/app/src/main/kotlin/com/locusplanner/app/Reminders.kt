@@ -152,6 +152,9 @@ object Reminders {
             now - it.at <= MAX_LATENESS_MS && !delivered.has(it.id)
         }.sortedBy { it.at }
         save(context, kept, refreshBy ?: 0L)
+        if ((context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            android.util.Log.d("LocusReminders", "Queue size: ${kept.size}")
+        }
         recordStat(
             context,
             kind = "batch",
@@ -193,36 +196,28 @@ object Reminders {
      * late), removes them from the list and arms the alarm for the next one.
      * Also the way back after a reboot or an app update, when alarms are gone.
      */
-    fun fireDue(context: Context, notifyRefresh: Boolean = true) {
-        val now = System.currentTimeMillis()
+    internal fun fireDue(
+        context: Context,
+        notifyRefresh: Boolean = true,
+        now: Long = System.currentTimeMillis(),
+    ) {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val delivered = delivered(context, now)
         val (due, upcoming) = load(context).partition { it.at <= now }
         if (due.isNotEmpty()) save(context, upcoming)
         val alarmType = if (exactRemindersEnabled(context)) "exact" else "approximate"
+        val stats = ArrayDeque<JSONObject>()
         for (reminder in due) {
             val lateness = now - reminder.at
             val minutesLate = (lateness / 60_000L).toInt().coerceAtLeast(0)
             if (delivered.has(reminder.id)) continue
-            if (lateness <= MAX_LATENESS_MS) {
+            val fired = lateness <= MAX_LATENESS_MS
+            if (fired) {
                 show(context, reminder)
                 delivered.put(reminder.id, now)
-                recordStat(
-                    context,
-                    kind = reminder.kind,
-                    outcome = "fired",
-                    minutesLate = minutesLate,
-                    alarmType = alarmType,
-                )
-            } else {
-                recordStat(
-                    context,
-                    kind = reminder.kind,
-                    outcome = "skipped_late",
-                    minutesLate = minutesLate,
-                    alarmType = alarmType,
-                )
             }
+            if (stats.size == MAX_STATS) stats.removeFirst()
+            stats.addLast(stat(reminder.kind, if (fired) "fired" else "skipped_late", minutesLate, alarmType))
         }
         if (due.isNotEmpty()) {
             val newest = delivered.keys().asSequence().sortedByDescending { delivered.getLong(it) }
@@ -230,6 +225,7 @@ object Reminders {
             val bounded = JSONObject()
             newest.forEach { bounded.put(it, delivered.getLong(it)) }
             prefs.edit().putString(KEY_DELIVERED, bounded.toString()).commit()
+            recordStats(context, stats)
         }
         if (notifyRefresh && needsRefresh(context) &&
             !prefs.getBoolean(KEY_REFRESH_NOTICE_SENT, false)
@@ -295,21 +291,30 @@ object Reminders {
         minutesLate: Int,
         alarmType: String,
         count: Int = 1,
-    ) {
+    ) = recordStats(context, listOf(stat(kind, outcome, minutesLate, alarmType, count)))
+
+    private fun stat(
+        kind: String,
+        outcome: String,
+        minutesLate: Int,
+        alarmType: String,
+        count: Int = 1,
+    ): JSONObject = JSONObject()
+        .put("at", System.currentTimeMillis())
+        .put("kind", kind)
+        .put("outcome", outcome)
+        .put("minutesLate", minutesLate)
+        .put("alarmType", alarmType)
+        .put("count", count)
+
+    private fun recordStats(context: Context, stats: Collection<JSONObject>) {
+        if (stats.isEmpty()) return
         try {
             val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             val raw = prefs.getString(KEY_STATS, null)
             val array = if (raw == null) JSONArray() else JSONArray(raw)
-            while (array.length() >= MAX_STATS) array.remove(0)
-            array.put(
-                JSONObject()
-                    .put("at", System.currentTimeMillis())
-                    .put("kind", kind)
-                    .put("outcome", outcome)
-                    .put("minutesLate", minutesLate)
-                    .put("alarmType", alarmType)
-                    .put("count", count),
-            )
+            while (array.length() + stats.size > MAX_STATS) array.remove(0)
+            stats.forEach { array.put(it) }
             prefs.edit().putString(KEY_STATS, array.toString()).commit()
         } catch (_: Exception) {
             // Diagnostics must never break reminder delivery.

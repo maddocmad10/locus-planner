@@ -10,16 +10,22 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:locus_planner/core/db/app_database.dart';
 import 'package:locus_planner/core/providers/database_provider.dart';
 import 'package:locus_planner/core/providers/service_providers.dart';
+import 'package:locus_planner/core/reminders/floating_time.dart';
+import 'package:locus_planner/core/security/database_security_options.dart';
 import 'package:locus_planner/core/services/attachments/attachment_service.dart';
 import 'package:locus_planner/core/services/attachments/attachment_store.dart';
+import 'package:locus_planner/core/services/backup_encryption_service.dart';
 import 'package:locus_planner/core/services/notification_service.dart';
 import 'package:locus_planner/core/services/sync_receipt_store.dart';
 import 'package:locus_planner/core/utils/app_clock.dart';
+import 'package:locus_planner/core/utils/recurrence_spec.dart';
 import 'package:locus_planner/features/diary/data/diary_repository.dart';
 import 'package:locus_planner/core/widgets/quick_add_preview.dart';
 import 'package:locus_planner/features/mobile/data/mobile_reminder_service.dart';
 import 'package:locus_planner/features/mobile/data/mobile_sync_client.dart';
+import 'package:locus_planner/features/mobile/data/mobile_sync_status.dart';
 import 'package:locus_planner/features/mobile/mobile_app.dart';
+import 'package:locus_planner/features/onboarding/presentation/backup_setup_card.dart';
 
 import 'helpers/fake_reminder_platform.dart';
 import 'helpers/memory_app_lock_store.dart';
@@ -35,12 +41,30 @@ class _FakeMobileSyncClient extends MobileSyncClient {
     this.pairing = const MobileSyncStatus(paired: false),
   ]);
   final MobileSyncStatus pairing;
+  String? submittedCode;
+
+  @override
+  Future<String> fetchDesktopFingerprint(String host) async => 'a' * 64;
+
+  @override
+  Future<void> pair({
+    required String host,
+    required String code,
+    required String fingerprint,
+  }) async {
+    submittedCode = code;
+  }
 
   @override
   Future<String> syncNow() async => 'Sync complete';
 
   @override
   Future<MobileSyncStatus> status() async => pairing;
+}
+
+class _UnconfiguredBackup extends Fake implements BackupEncryptionService {
+  @override
+  Future<bool> get isEnabled async => false;
 }
 
 void main() {
@@ -149,6 +173,213 @@ void main() {
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 1));
         await db.close();
+      }
+    },
+  );
+
+  Future<void> closeMobile(WidgetTester tester) async {
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 1));
+    await db.close();
+  }
+
+  Future<void> openMobile(
+    WidgetTester tester, {
+    _FakeMobileSyncClient? client,
+    MobileSyncStatusSnapshot? snapshot,
+  }) async {
+    tester.view.physicalSize = const Size(460, 1400);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          databaseProvider.overrideWithValue(db),
+          appLockServiceProvider.overrideWithValue(testAppLockService()),
+          reminderPlatformProvider.overrideWithValue(FakeReminderPlatform()),
+          attachmentServiceProvider.overrideWith(
+            (_) async => AttachmentService(db, _FakeAttachmentStore()),
+          ),
+          mobileSyncClientProvider.overrideWithValue(
+            client ?? _FakeMobileSyncClient(db),
+          ),
+          if (snapshot != null)
+            mobileSyncStatusProvider.overrideWith((_) async => snapshot),
+        ],
+        child: const LocusMobileApp(),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+  }
+
+  for (final scenario in [
+    (SyncExchangeOutcome.clean, 0, false, 'Saved on this device', null),
+    (
+      SyncExchangeOutcome.partial,
+      0,
+      false,
+      'Sync partial — more to transfer',
+      'Sync',
+    ),
+    (
+      SyncExchangeOutcome.attention,
+      1,
+      false,
+      '1 change needs attention',
+      'Review',
+    ),
+    (SyncExchangeOutcome.failed, 0, false, 'Last sync failed', 'Retry'),
+    (null, 0, true, 'Pairing needs repair', null),
+  ]) {
+    testWidgets('Today shows ${scenario.$4}', (tester) async {
+      try {
+        await openMobile(
+          tester,
+          snapshot: MobileSyncStatusSnapshot(
+            paired: !scenario.$3,
+            host: 'desktop',
+            pendingEdits: 2,
+            attention: scenario.$2,
+            lastClean: scenario.$3 ? null : DateTime(2027, 1, 1, 9),
+            lastAttempt: null,
+            errorCode: null,
+            exchangeOutcome: scenario.$1,
+            continuationCursor: null,
+            needsRepair: scenario.$3,
+            peerUpdateNeeded: false,
+            reconciliation: 0,
+          ),
+        );
+        expect(find.textContaining(scenario.$4), findsOneWidget);
+        if (scenario.$5 != null) {
+          expect(find.widgetWithText(TextButton, scenario.$5!), findsOneWidget);
+        }
+      } finally {
+        await closeMobile(tester);
+      }
+    });
+  }
+
+  testWidgets(
+    'manual pairing waits for confirmation before submitting the code',
+    (tester) async {
+      final client = _FakeMobileSyncClient(db);
+      try {
+        await openMobile(tester, client: client);
+        await tester.tap(find.text('Sync'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 250));
+        final fields = find.byType(TextField);
+        await tester.enterText(fields.at(0), 'desktop.local');
+        await tester.enterText(fields.at(1), '1234567890');
+        final submit = find.text('Pair with entered details');
+        await tester.ensureVisible(submit);
+        await tester.tap(submit);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(client.submittedCode, isNull);
+        expect(find.text('Is this your desktop?'), findsOneWidget);
+        await tester.tap(find.text('They match'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(client.submittedCode, '1234567890');
+      } finally {
+        await closeMobile(tester);
+      }
+    },
+  );
+
+  testWidgets('deferring first-run backups leaves a setup action', (
+    tester,
+  ) async {
+    DatabaseSecurity.setRuntimeEncryption(true);
+    addTearDown(DatabaseSecurity.reset);
+    try {
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            databaseProvider.overrideWithValue(db),
+            backupEncryptionServiceProvider.overrideWithValue(
+              _UnconfiguredBackup(),
+            ),
+          ],
+          child: const MaterialApp(home: Scaffold(body: BackupSetupCard())),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Set up backups'), findsWidgets);
+      await tester.tap(find.text('Later'));
+      await tester.pumpAndSettle();
+      expect(find.text('Backup setup needed'), findsOneWidget);
+      expect(await db.getSetting(AppDatabase.backupSetupLaterKey), '1');
+    } finally {
+      await closeMobile(tester);
+    }
+  });
+
+  testWidgets('the event editor keeps an imported monthly weekday rule', (
+    tester,
+  ) async {
+    final originalClock = AppClock.now;
+    AppClock.now = () => DateTime(2027, 1, 4, 8);
+    addTearDown(() => AppClock.now = originalClock);
+    final spec = RecurrenceSpec.encodeMonthlyWeekday(
+      ordinal: 1,
+      weekday: DateTime.monday,
+    );
+    try {
+      await db
+          .into(db.events)
+          .insert(
+            EventsCompanion.insert(
+              id: 'monthly',
+              title: 'First Monday',
+              startTime: DateTime(2027, 1, 4, 9),
+              recurrenceRule: const Value('monthly'),
+              recurrenceSpec: Value(spec),
+            ),
+          );
+      await openMobile(tester);
+      await tester.tap(find.text('First Monday'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.byType(AlertDialog), findsOneWidget);
+      await tester.tap(find.text('Save'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect((await db.select(db.events).getSingle()).recurrenceSpec, spec);
+    } finally {
+      await closeMobile(tester);
+    }
+  });
+
+  testWidgets(
+    'Today follows the saved civil day when an instant maps to yesterday',
+    (tester) async {
+      final originalClock = AppClock.now;
+      AppClock.now = () => DateTime(2027, 1, 4, 8);
+      addTearDown(() => AppClock.now = originalClock);
+      final stored = DateTime(2027, 1, 3, 23);
+      try {
+        await db
+            .into(db.events)
+            .insert(
+              EventsCompanion.insert(
+                id: 'floating',
+                title: 'Morning call',
+                startTime: stored,
+                floatingStart: Value(
+                  '${stored.millisecondsSinceEpoch ~/ 1000}|${FloatingTime.civil(DateTime(2027, 1, 4, 9))}',
+                ),
+              ),
+            );
+        await openMobile(tester);
+        expect(find.text('Morning call'), findsOneWidget);
+        expect(find.textContaining('9:00'), findsWidgets);
+      } finally {
+        await closeMobile(tester);
       }
     },
   );

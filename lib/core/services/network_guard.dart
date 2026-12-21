@@ -1,4 +1,36 @@
 import 'dart:io';
+import 'dart:math';
+
+/// Failed pairing attempts for the current one-time code.
+final class PairingAttemptBudget {
+  static const maxFailures = 100;
+  final _failures = <String, ({int count, DateTime retryAt})>{};
+  int _total = 0;
+
+  void recordFailure(String address, DateTime now) {
+    final count = (_failures[address]?.count ?? 0) + 1;
+    final delay = count < 5 ? 0 : min(120, 30 << min(2, count - 5));
+    _failures[address] = (
+      count: count,
+      retryAt: now.add(Duration(seconds: delay)),
+    );
+    _total++;
+  }
+
+  int? retryAfter(String address, DateTime now, DateTime? expiresAt) {
+    if (expiresAt == null || !expiresAt.isAfter(now)) return null;
+    final retryAt = _total >= maxFailures
+        ? expiresAt
+        : _failures[address]?.retryAt;
+    if (retryAt == null || !retryAt.isAfter(now)) return null;
+    return (retryAt.difference(now).inMilliseconds / 1000).ceil();
+  }
+
+  void reset() {
+    _failures.clear();
+    _total = 0;
+  }
+}
 
 /// Private-network guard for the LAN sync listener.
 ///
@@ -26,5 +58,32 @@ abstract final class NetworkGuard {
       if ((bytes[0] & 0xfe) == 0xfc) return true;
     }
     return false;
+  }
+}
+
+/// Bounds active unauthenticated work across the server and per address.
+final class UnauthenticatedRequestLimit {
+  UnauthenticatedRequestLimit({required this.total, required this.perAddress});
+
+  final int total;
+  final int perAddress;
+  final _byAddress = <String, int>{};
+  int _active = 0;
+
+  /// Returns the matching release callback, or null when the request is busy.
+  void Function()? acquire(String address) {
+    final activeForAddress = _byAddress[address] ?? 0;
+    if (_active >= total || activeForAddress >= perAddress) return null;
+    _active++;
+    _byAddress[address] = activeForAddress + 1;
+    return () {
+      _active--;
+      final remaining = _byAddress[address]! - 1;
+      if (remaining == 0) {
+        _byAddress.remove(address);
+      } else {
+        _byAddress[address] = remaining;
+      }
+    };
   }
 }

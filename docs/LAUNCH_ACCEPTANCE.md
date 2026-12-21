@@ -7,7 +7,7 @@ Attach the files/links named below to the release record.
 
 | Field | Value |
 | --- | --- |
-| Version / build | 1.6.2+7 candidate |
+| Version / build | 1.6.2+9 candidate |
 | Commit / tag | |
 | Windows installer | path, SHA-256, signer subject, signature status |
 | Android AAB / splits | path, SHA-256, signer, Play test-track version |
@@ -37,8 +37,14 @@ test track distributes binaries only. Record hashes for the exact binaries teste
 | Re-arm Android reminders after clock changes with the app closed | Unverified | |
 | Advance the Android refill job with Locus in the background and confirm the queue is rebuilt from an encrypted profile | Unverified | |
 | Change time zones with fixed and floating reminders queued, including a daylight-saving transition | Unverified | |
-| Windows standard-user install and opt-in elevated firewall setup and removal | Unverified | |
+| Windows standard-user install and default elevated firewall setup and removal | Unverified | |
 | Run on 4 KB and 16 KB Android environments | Unverified | |
+| Legacy timed series ICS round trip across DST | Unverified | |
+| 300 recurring reminders on a low-end phone | Unverified | |
+| Background refill engine failure and retry limit on device | Unverified | |
+| Elevated installer continues when firewall setup fails | Unverified | |
+| Minified Android emulator and physical-device smoke checks | Unverified | |
+| Older peer updates an event and clears stale wall-clock metadata | Unverified | |
 
 Run mixed-version sync on Android 1.6.0 and 1.6.1 with Windows 1.6.2,
 Android 1.6.2 with Windows 1.6.1, and both platforms on 1.6.2. Ordinary

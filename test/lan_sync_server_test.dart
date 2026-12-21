@@ -5,6 +5,7 @@ import 'package:drift/drift.dart' hide isNull, isNotNull;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:locus_planner/core/db/app_database.dart';
 import 'package:locus_planner/core/services/lan_sync_server.dart';
+import 'package:locus_planner/core/services/network_guard.dart';
 import 'package:locus_planner/core/services/sync_change_applier.dart';
 import 'package:locus_planner/core/services/sync_tls.dart';
 import 'package:locus_planner/core/utils/app_clock.dart';
@@ -54,6 +55,7 @@ void main() {
     final text = await response.transform(utf8.decoder).join();
     return {
       'status': response.statusCode,
+      'retryAfter': response.headers.value('Retry-After'),
       'body': text.isEmpty ? <String, dynamic>{} : jsonDecode(text),
     };
   }
@@ -959,6 +961,229 @@ void main() {
       expect((await status(original))['status'], 401);
     },
   );
+
+  test(
+    'pairing backoff is scoped to the address and increases across retries',
+    () async {
+      await server.stop();
+      server = LanSyncServer(
+        database,
+        identityLoader: () async => testTlsIdentity,
+        remoteAddressForTesting: (request) => InternetAddress(
+          request.headers.value('X-Test-Address') ?? '127.0.0.1',
+        ),
+      );
+      // Run these synthetic requests through the real handler on loopback.
+      await server.start();
+      var now = AppClock.now();
+      AppClock.now = () => now;
+      Future<Map<String, dynamic>> pair(String address, String code) => request(
+        'POST',
+        '/api/v1/pairing/exchange',
+        headers: {'X-Test-Address': address},
+        body: {'code': code, 'deviceId': address, 'name': 'Phone'},
+      );
+      for (var i = 0; i < 5; i++) {
+        expect((await pair('192.168.1.2', 'incorrect'))['status'], 403);
+      }
+      for (final seconds in [30, 60, 120]) {
+        final blocked = await pair('192.168.1.2', server.pairingCode!);
+        expect(blocked['status'], 429);
+        expect(blocked['retryAfter'], '$seconds');
+        now = now.add(Duration(seconds: seconds));
+        expect((await pair('192.168.1.2', 'incorrect'))['status'], 403);
+      }
+      expect((await pair('192.168.1.3', server.pairingCode!))['status'], 200);
+    },
+  );
+
+  test(
+    'authenticated sync stays available when a health slot is occupied',
+    () async {
+      await server.stop();
+      final limit = UnauthenticatedRequestLimit(total: 1, perAddress: 1);
+      server = LanSyncServer(
+        database,
+        identityLoader: () async => testTlsIdentity,
+        requestLimitForTesting: limit,
+      );
+      await server.start();
+      final token = await pairForTest('signed-in-phone');
+      final release = limit.acquire('127.0.0.1')!;
+      try {
+        expect((await request('GET', '/api/v1/health'))['status'], 503);
+        final result = await request(
+          'GET',
+          '/api/v1/status',
+          headers: {HttpHeaders.authorizationHeader: 'Bearer $token'},
+        );
+        expect(result['status'], 200);
+      } finally {
+        release();
+      }
+      expect((await request('GET', '/api/v1/health'))['status'], 200);
+    },
+  );
+
+  test('a non-private address cannot consume a valid pairing code', () async {
+    await server.stop();
+    var source = InternetAddress('192.0.2.18');
+    server = LanSyncServer(
+      database,
+      identityLoader: () async => testTlsIdentity,
+      remoteAddressForTesting: (_) => source,
+    );
+    await server.start();
+    final code = server.pairingCode!;
+    final rejected = await request(
+      'POST',
+      '/api/v1/pairing/exchange',
+      body: {'code': code, 'deviceId': 'phone', 'name': 'Phone'},
+    );
+    expect(rejected['status'], 403);
+    expect(rejected['body']['error'], 'network_not_allowed');
+    expect(await server.pairedDevices(), isEmpty);
+    expect(server.pairingCode, code);
+    source = InternetAddress.loopbackIPv4;
+    await pairForTest('phone');
+    expect(await server.pairedDevices(), hasLength(1));
+  });
+
+  test(
+    'two first uses of a pending token succeed with one promotion',
+    () async {
+      var now = AppClock.now();
+      AppClock.now = () => now;
+      final original = await pairForTest('parallel-phone');
+      Map<String, String> headers(String token) => {
+        HttpHeaders.authorizationHeader: 'Bearer $token',
+        LanSyncServer.featuresHeader: LanSyncServer.featureTokenConfirm,
+      };
+      Future<Map<String, dynamic>> rotate(String token) =>
+          request('POST', '/api/v1/token/rotate', headers: headers(token));
+      Future<Map<String, dynamic>> status(String token) =>
+          request('GET', '/api/v1/status', headers: headers(token));
+      final legacy = await request(
+        'POST',
+        '/api/v1/token/rotate',
+        headers: {HttpHeaders.authorizationHeader: 'Bearer $original'},
+      );
+      expect(legacy['status'], 200);
+      final current = legacy['body']['token'] as String;
+      final issued = await rotate(current);
+      final pending = issued['body']['token'] as String;
+      expect((await rotate(pending))['status'], 401);
+      Future<Map<String, dynamic>> saved() async {
+        final stored = await database.getSetting(
+          AppDatabase.syncServerPairedClientsSettingKey,
+        );
+        return (jsonDecode(stored!) as List).single as Map<String, dynamic>;
+      }
+
+      final before = await saved();
+      final pendingHash = before['pendingTokenHash'];
+      expect(pendingHash, isA<String>());
+      expect(before['tokenHash'], isNot(pendingHash));
+      expect(before['previousTokenHash'], isA<String>());
+      expect(before['previousValidUntil'], isA<String>());
+      now = now.add(const Duration(days: 2));
+      var tick = 0;
+      AppClock.now = () => now.add(Duration(milliseconds: tick++));
+      final replies = await Future.wait([status(pending), status(pending)]);
+      final promotedAt = DateTime.parse(
+        replies.first['body']['tokenIssuedAt'] as String,
+      );
+      expect(promotedAt.isBefore(now.toUtc()), isFalse);
+      expect(
+        promotedAt.isAfter(now.toUtc().add(Duration(milliseconds: tick))),
+        isFalse,
+      );
+      for (final reply in replies) {
+        expect(reply['status'], 200);
+        expect(
+          DateTime.parse(reply['body']['tokenIssuedAt'] as String),
+          promotedAt,
+        );
+        expect(
+          DateTime.parse(reply['body']['tokenExpiresAt'] as String),
+          promotedAt.add(LanSyncServer.tokenLifetime),
+        );
+      }
+      final after = await saved();
+      expect(after['tokenHash'], pendingHash);
+      expect(DateTime.parse(after['tokenIssuedAt'] as String), promotedAt);
+      expect(
+        DateTime.parse(after['tokenExpiresAt'] as String),
+        promotedAt.add(LanSyncServer.tokenLifetime),
+      );
+      for (final key in [
+        'pendingTokenHash',
+        'pendingValidUntil',
+        'previousTokenHash',
+        'previousValidUntil',
+      ]) {
+        expect(after.containsKey(key), isFalse, reason: key);
+      }
+      expect((await status(original))['status'], 401);
+      expect((await status(current))['status'], 401);
+      now = promotedAt.add(LanSyncServer.tokenLifetime);
+      AppClock.now = () => now;
+      expect((await status(pending))['status'], 401);
+    },
+  );
+
+  test(
+    'legacy rotation retries keep the original previous-token deadline',
+    () async {
+      var now = AppClock.now();
+      AppClock.now = () => now;
+      final prior = await pairForTest('legacy-phone');
+      final headers = {HttpHeaders.authorizationHeader: 'Bearer $prior'};
+      Future<Map<String, dynamic>> rotate() =>
+          request('POST', '/api/v1/token/rotate', headers: headers);
+      final first = await rotate();
+      expect(first['status'], 200);
+      now = now.add(const Duration(minutes: 4));
+      final retry = await rotate();
+      expect(retry['status'], 200);
+      expect(
+        (await request('GET', '/api/v1/status', headers: headers))['status'],
+        200,
+      );
+      now = now.add(const Duration(minutes: 1));
+      expect((await rotate())['status'], 401);
+      final current = {
+        HttpHeaders.authorizationHeader: "Bearer ${retry['body']['token']}",
+      };
+      expect(
+        (await request('GET', '/api/v1/status', headers: current))['status'],
+        200,
+      );
+    },
+  );
+
+  test('an unconfirmed credential expires with the existing grant', () async {
+    var now = AppClock.now();
+    AppClock.now = () => now;
+    final original = await pairForTest('expiring-phone');
+    final rotation = await request(
+      'POST',
+      '/api/v1/token/rotate',
+      headers: {
+        HttpHeaders.authorizationHeader: 'Bearer $original',
+        LanSyncServer.featuresHeader: LanSyncServer.featureTokenConfirm,
+      },
+    );
+    expect(rotation['status'], 200);
+    final token = rotation['body']['token'] as String;
+    now = DateTime.parse(rotation['body']['tokenExpiresAt'] as String);
+    final status = await request(
+      'GET',
+      '/api/v1/status',
+      headers: {HttpHeaders.authorizationHeader: 'Bearer $token'},
+    );
+    expect(status['status'], 401);
+  });
 
   test('pairing again replaces the old token of the same device', () async {
     final oldToken = await pairForTest('returning-phone');

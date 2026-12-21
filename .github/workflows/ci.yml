@@ -38,7 +38,7 @@ jobs:
       - name: Verify Dart formatting
         run: dart format --output=none --set-exit-if-changed lib test
       - name: Analyze with strict diagnostics
-        run: flutter analyze --fatal-infos
+        run: dart tool/check_catches.dart --analyze
       - run: flutter test --coverage
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
@@ -83,7 +83,21 @@ jobs:
         working-directory: android
         run: |
           bash gradlew :app:testDebugUnitTest
-          test -n "$(find ../build/app -path '*/test-results/testDebugUnitTest/TEST-*.xml' -print)"
+          python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          results = Path('../build/app/test-results/testDebugUnitTest')
+          executed = sum(
+              int(suite.attrib['tests']) - int(suite.attrib.get('skipped', 0))
+              for result in results.glob('TEST-*.xml')
+              for suite in [ET.parse(result).getroot()]
+          )
+          minimum = 20
+          if executed < minimum:
+              raise SystemExit(f'Expected at least {minimum} Android JVM tests, ran {executed}')
+          print(f'Executed {executed} Android JVM tests')
+          PY
       - name: Run tagged release build script (unsigned)
         env:
           LOCUS_SUPPORT_EMAIL: locus-ci@example.org
@@ -95,6 +109,27 @@ jobs:
           dart tool/verify_release_bundle.dart --platform=android --path=build/app/outputs/bundle/release/app-release.aab
           zipalign="$(find "$ANDROID_HOME/build-tools" -name zipalign | sort -V | tail -1)"
           "$zipalign" -c -P 16 4 build/app/outputs/flutter-apk/app-release.apk
+      - name: Exercise reminder refill on the minified Android bundle
+        timeout-minutes: 12
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-locus-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          image='system-images;android-34;google_apis;x86_64'
+          sdkmanager 'emulator' "$image"
+          echo no | avdmanager create avd --name locus-refill --package "$image" --device pixel_6
+          emulator -avd locus-refill -no-window -no-audio -no-snapshot -no-boot-anim -gpu swiftshader_indirect > "$RUNNER_TEMP/locus-emulator.log" 2>&1 &
+          emulator_pid=$!
+          trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
+          timeout 180 adb wait-for-device
+          timeout 180 bash -c 'until [[ "$(adb shell getprop sys.boot_completed | tr -d "\r")" == 1 ]]; do sleep 3; done'
+          adb shell wm size 720x1600
+          adb shell wm density 280
+          curl --fail --location --retry 3 -o "$RUNNER_TEMP/locus-bundletool.jar" https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar
+          echo "a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29  $RUNNER_TEMP/locus-bundletool.jar" | sha256sum --check
+          java -jar "$RUNNER_TEMP/locus-bundletool.jar" build-apks --connected-device --bundle=build/app/outputs/bundle/release/app-release.aab --output="$RUNNER_TEMP/locus-smoke.apks"
+          java -jar "$RUNNER_TEMP/locus-bundletool.jar" install-apks --apks="$RUNNER_TEMP/locus-smoke.apks"
+          python3 tool/smoke_android_refill.py
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: locus-android-apk
@@ -126,3 +161,13 @@ jobs:
       - name: Verify Windows bundle and encryption on first launch
         shell: pwsh
         run: ./tool/build_windows_release.ps1 -SmokeOnly
+      - name: Compile the Windows installer
+        env:
+          LOCUS_WINDOWS_PUBLISHER: Locus CI
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path pubspec.yaml -Pattern '^version:\s*(\d+\.\d+\.\d+)').Matches[0].Groups[1].Value
+          $env:LOCUS_VERSION = $version
+          New-Item -ItemType Directory -Force -Path dist/LocusPlanner | Out-Null
+          Copy-Item 'build/windows/x64/runner/Release/*' 'dist/LocusPlanner/' -Recurse -Force
+          ./tool/compile_windows_installer.ps1

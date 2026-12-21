@@ -29,6 +29,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onStart() {
         ReminderRefillJob.foreground = true
+        ReminderRefillJob.resetFailures(applicationContext)
         super.onStart()
     }
 

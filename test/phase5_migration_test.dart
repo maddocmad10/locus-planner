@@ -10,6 +10,35 @@ import 'generated_migrations/schema.dart';
 void main() {
   final verifier = SchemaVerifier(GeneratedHelper());
 
+  for (final from in [31, 32]) {
+    test('schema $from upgrades populated event series to 33', () async {
+      final schema = await verifier.schemaAt(from);
+      final raw = schema.rawDatabase;
+      raw.execute(
+        "INSERT INTO events(id,title,start_time,recurrence_rule,recurrence_end) "
+        "VALUES ('weekly','Standing meeting',1760000000,'weekly',1760604800)",
+      );
+      if (from == 32) {
+        raw.execute(
+          "UPDATE events SET floating_start='1760000000|2025-10-09T09:00:00.000'",
+        );
+      }
+      final db = AppDatabase.forTesting(schema.newConnection());
+      addTearDown(db.close);
+      await verifier.migrateAndValidate(db, 33);
+      final row = await db.select(db.events).getSingle();
+      expect(row.id, 'weekly');
+      expect(row.recurrenceRule, 'weekly');
+      expect(row.startTime.millisecondsSinceEpoch, 1760000000000);
+      expect(row.recurrenceEnd?.millisecondsSinceEpoch, 1760604800000);
+      expect(
+        row.floatingStart,
+        from == 32 ? '1760000000|2025-10-09T09:00:00.000' : isNull,
+      );
+      expect(row.floatingRecurrenceEnd, isNull);
+    });
+  }
+
   void seedLegacyRows(dynamic raw) {
     raw.execute('''
       CREATE TABLE IF NOT EXISTS sync_row_versions (

@@ -363,7 +363,7 @@ class DataExportService {
 
   /// Used when package info is unavailable (tests, or a failed plugin lookup).
   /// Kept in sync with `version:` in pubspec.yaml.
-  static const fallbackAppVersion = '1.6.2+7';
+  static const fallbackAppVersion = '1.6.2+9';
 
   final AppDatabase db;
   final Directory? backupDirectory;

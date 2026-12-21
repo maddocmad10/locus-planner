@@ -4,6 +4,48 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:locus_planner/core/services/network_guard.dart';
 
 void main() {
+  test(
+    'the per-code failure ceiling stays in force until expiry or regeneration',
+    () {
+      final budget = PairingAttemptBudget();
+      final now = DateTime.utc(2027);
+      final expiry = now.add(const Duration(minutes: 5));
+      for (var i = 0; i < 99; i++) {
+        budget.recordFailure('fixture', now);
+      }
+      expect(budget.retryAfter('independent', now, expiry), isNull);
+      budget.recordFailure('fixture', now);
+      expect(budget.retryAfter('independent', now, expiry), 300);
+      expect(budget.retryAfter('independent', expiry, expiry), isNull);
+      budget.reset();
+      expect(budget.retryAfter('fixture', now, expiry), isNull);
+    },
+  );
+
+  test(
+    'unauthenticated slots enforce both ceilings and release independently',
+    () {
+      final limit = UnauthenticatedRequestLimit(total: 16, perAddress: 4);
+      final firstAddress = List.generate(4, (_) => limit.acquire('first')!);
+      expect(limit.acquire('first'), isNull);
+
+      final otherAddresses = [
+        for (var address = 2; address <= 4; address++)
+          for (var slot = 0; slot < 4; slot++)
+            limit.acquire('address-$address')!,
+      ];
+      expect(limit.acquire('fifth'), isNull);
+      firstAddress.removeLast()();
+      final independent = limit.acquire('fifth');
+      expect(independent, isNotNull);
+      independent!();
+      for (final release in [...firstAddress, ...otherAddresses]) {
+        release();
+      }
+      expect(limit.acquire('first'), isNotNull);
+    },
+  );
+
   test('allows private, loopback and link-local addresses', () {
     for (final address in [
       '127.0.0.1',

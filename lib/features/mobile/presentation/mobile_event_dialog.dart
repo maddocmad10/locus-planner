@@ -154,6 +154,17 @@ class _EventEditDialogState extends State<_EventEditDialog> {
               }
             }),
           ),
+          if (!_allDay)
+            Text(
+              FloatingTime.civilFor(
+                        widget.event.startTime,
+                        widget.event.floatingStart,
+                      ) !=
+                      null
+                  ? 'This event keeps its local time when your device changes time zone.'
+                  : 'This event has a fixed instant. Editing its start time switches it to local time.',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
           const SizedBox(height: 8),
           DropdownButtonFormField<String>(
             initialValue: _recurrenceRule,

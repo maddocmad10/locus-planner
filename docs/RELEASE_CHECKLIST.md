@@ -8,10 +8,15 @@
 - [ ] Android 16 KB evidence: record `getconf PAGE_SIZE`, ELF `p_align` for every 64-bit `.so`, generated APK splits, `zipalign -c -P 16 -v 4` output, and encrypted open/pair/sync/reminder results.
 
 ## Before release
+
+The 1.6.2 candidate is frozen at Drift schema 33. Schema 32 introduced
+wall-clock event starts and task reminders. Schema 33 adds wall-clock series
+end dates. Increment the build number before changing any build that has
+already been installed on a device or uploaded.
 - [ ] `flutter pub get`
 - [ ] `dart tool/check_encoding.dart`
 - [ ] `dart run build_runner build --delete-conflicting-outputs`
-- [ ] `flutter analyze`
+- [ ] `dart tool/check_catches.dart --analyze`
 - [ ] `flutter test`
 - [ ] `flutter build windows --release --dart-define=LOCUS_DB_ENCRYPTION=true --obfuscate --split-debug-info=build/symbols/windows`
 - [ ] `flutter build appbundle --release --dart-define=LOCUS_DB_ENCRYPTION=true --obfuscate --split-debug-info=build/symbols/android`
@@ -54,7 +59,7 @@
 - [ ] Schema 31 status: clean A, add an A repair, pair B with no history; Today/Sync must show B with no prior clean and zero A repairs. A review on B must persist `snapshot_review` and keep the last clean; a socket failure must record failed.
 - [ ] Schema 31 features/receipts: pair a receipts-capable desktop without completion-slot support; the warning must be specific. Retry an old unsupported receipt after a capability bump exactly once; mismatched hash still quarantines.
 - [ ] Schema 31 recurrence: the R7 Kolkata/UTC civil day, timed midnight, DST, overdue, undated replay, monthly and legacy cases produce one history row and the same successor on both devices.
-- [ ] Schema 32 reminders: upgrade a paired profile from schema 31 without shifting any existing reminder. Sync a new wall-clock reminder, change zones, and verify its time alongside a fixed UTC reminder. Edit the reminder time once from a schema 31 peer and confirm the older wall-clock value is discarded.
+- [ ] Schema 33 reminders: upgrade paired profiles from schemas 31 and 32 without shifting their reminders. Sync a new wall-clock reminder, change zones, and verify its time alongside a fixed UTC reminder. Edit the reminder time once from a schema 31 peer and confirm the stale wall-clock value is discarded.
 - [ ] Android background reminders: on a minified build, queue a daily reminder, background Locus, run the scheduled job and confirm it replenishes the queue from the encrypted database. Recheck exact-alarm fallback, reboot, QR scanning, widget rendering and attachment sharing.
 - [ ] Schema 30 recovery: recover a project with a milestone, progress entry and focus session; recover an attachment and a plan item/block with a replacement owner and with no owner (actionable error, no partial mutation). Confirm an unrelated event and task sharing a literal id do not move each other's references.
 - [ ] Schema 30 completion slots: complete the same Kolkata/UTC occurrence offline on both devices; exactly one canonical completion and the same next due slot. Complete a date-only task, a timed midnight task and an undated after-completion series; reopen after travel and confirm the slot keys stay stable. Delete an alias/completion id and confirm the canonical row follows.

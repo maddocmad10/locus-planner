@@ -7,6 +7,13 @@ list, the Section B attachments/UI list, and the Phase C recovery list. They are
 product/operations decisions, not implementation status. Update this file when a
 decision changes.
 
+## 1.6.2 schema and time behavior
+
+Recorded 2026-12-21. Freeze 1.6.2 at Drift schema 33. Defer additional schema
+changes to 1.6.3. Keep older entries at their stored instant and export timed
+recurring events as local wall-clock series for calendar compatibility. Elevated
+Windows installs select the private-network firewall task by default.
+
 ## 1. Live database encryption rollout
 
 **Decision: new installs only.**

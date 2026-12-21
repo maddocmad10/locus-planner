@@ -30,7 +30,7 @@ fi
 
 flutter pub get --enforce-lockfile
 dart run build_runner build --delete-conflicting-outputs
-flutter analyze --fatal-infos
+dart tool/check_catches.dart --analyze
 flutter test
 
 # Refresh the plugin registrant for release after pub get and tests have

@@ -154,7 +154,7 @@ abstract final class Sqlite3mcLoader {
       var cipherPragma = false;
       try {
         cipherPragma = db.select('PRAGMA cipher').isNotEmpty;
-      } catch (_) {
+      } on sqlite3.SqliteException {
         // Report as unsupported below.
       }
       if (!cipherPragma) {
@@ -243,7 +243,8 @@ abstract final class Sqlite3mcLoader {
       final probe = SqliteRuntime.open(file.path);
       try {
         SqliteCipherRuntime.applyKey(probe, profile, wrongKey);
-      } catch (_) {
+      } on sqlite3.SqliteException {
+        // Only a native database rejection establishes that a wrong key fails.
         wrongRejected = true;
       } finally {
         probe.dispose();

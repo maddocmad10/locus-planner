@@ -297,6 +297,7 @@ abstract final class DatabaseRotationService {
       SqliteCipherRuntime.applyKey(db, profile, key.bytes);
       return true;
     } catch (_) {
+      // A failed probe cannot confirm that the replacement key works.
       return false;
     } finally {
       db.dispose();

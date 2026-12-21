@@ -14,6 +14,7 @@ import '../utils/app_clock.dart';
 import 'attachments/attachment_crypto.dart';
 import 'attachments/attachment_store.dart';
 import 'attachments/attachment_types.dart';
+import 'error_log_service.dart';
 import 'network_guard.dart';
 import 'sync_change_applier.dart';
 import 'sync_receipt_store.dart';
@@ -49,6 +50,9 @@ class LanSyncServer {
     this.maxConcurrentBlobUploads = 2,
     this.maxConcurrentBlobDownloads = 2,
     this.maxConcurrentUnauthenticatedRequests = 16,
+    this.maxConcurrentUnauthenticatedPerAddress = 4,
+    this.remoteAddressForTesting,
+    this.requestLimitForTesting,
     this.advertisedFeatures = features,
   });
 
@@ -112,10 +116,18 @@ class LanSyncServer {
   final int maxConcurrentBlobUploads;
   final int maxConcurrentBlobDownloads;
   final int maxConcurrentUnauthenticatedRequests;
+  final int maxConcurrentUnauthenticatedPerAddress;
+  final InternetAddress? Function(HttpRequest)? remoteAddressForTesting;
+  final UnauthenticatedRequestLimit? requestLimitForTesting;
   Future<AttachmentStore?>? _blobStoreFuture;
   int _activeBlobUploads = 0;
   int _activeBlobDownloads = 0;
-  int _activeUnauthenticatedRequests = 0;
+  late final _unauthenticatedLimit =
+      requestLimitForTesting ??
+      UnauthenticatedRequestLimit(
+        total: maxConcurrentUnauthenticatedRequests,
+        perAddress: maxConcurrentUnauthenticatedPerAddress,
+      );
 
   /// How long a client may take to finish sending a request body.
   final Duration requestReadTimeout;
@@ -147,9 +159,8 @@ class LanSyncServer {
   HttpServer? _server;
   String? _pairingCode;
   DateTime? _pairingExpiresAt;
-  final _pairingFailures = <String, ({int count, DateTime retryAt})>{};
-  static const _maxPairingFailures = 100;
-  int _failedPairAttempts = 0;
+  final _pairingBudget = PairingAttemptBudget();
+  Timer? _pairingCleanup;
   bool _pairingInProgress = false;
 
   /// Tail of the queue that serialises every read-modify-write of the paired
@@ -235,8 +246,16 @@ class LanSyncServer {
     if (_server == null) return;
     _pairingCode = _newPairingCode();
     _pairingExpiresAt = AppClock.now().add(const Duration(minutes: 5));
-    _failedPairAttempts = 0;
-    _pairingFailures.clear();
+    _pairingBudget.reset();
+    _pairingCleanup?.cancel();
+    // Keep each address's count until the code expires so waiting out one
+    // backoff does not reset the next backoff.
+    _pairingCleanup = Timer(const Duration(minutes: 5), () {
+      // Expire the code together with its budget, even if the clock moved back.
+      _pairingCode = null;
+      _pairingExpiresAt = null;
+      _pairingBudget.reset();
+    });
   }
 
   Future<void> stop() async {
@@ -244,7 +263,9 @@ class LanSyncServer {
     _server = null;
     _pairingCode = null;
     _pairingExpiresAt = null;
-    _pairingFailures.clear();
+    _pairingCleanup?.cancel();
+    _pairingCleanup = null;
+    _pairingBudget.reset();
     _identity = null;
     _discovery?.stop();
     _discovery = null;
@@ -284,7 +305,8 @@ class LanSyncServer {
             },
           )
           .toList(growable: false);
-    } catch (_) {
+    } on FormatException {
+      // Corrupt saved pairing metadata cannot represent an active device.
       return [];
     }
   }
@@ -466,8 +488,9 @@ class LanSyncServer {
         try {
           await sink.flush();
           await sink.close();
-        } catch (_) {
-          // A broken socket or a full disk is reported below.
+        } on FileSystemException catch (error, stack) {
+          // Let the upload's size and integrity checks report the outcome.
+          await ErrorLogService.log(error, stack);
         }
       }
       if (received != declaredLength) {
@@ -494,8 +517,9 @@ class LanSyncServer {
       if (temporary != null) {
         try {
           if (await temporary.exists()) await temporary.delete();
-        } catch (_) {
-          // The import sweep removes a file left behind by a crash.
+        } on FileSystemException catch (error, stack) {
+          // The import sweep can remove a file that could not be deleted.
+          await ErrorLogService.log(error, stack);
         }
       }
     }
@@ -658,7 +682,10 @@ class LanSyncServer {
         await request.response.close();
         return;
       }
-      final remote = request.connectionInfo?.remoteAddress;
+      final overrideAddress = remoteAddressForTesting;
+      final remote = overrideAddress == null
+          ? request.connectionInfo?.remoteAddress
+          : overrideAddress(request);
       final allowCgnat =
           await _db.getSetting(AppDatabase.syncAllowCgnatSettingKey) == '1';
       if (remote == null ||
@@ -671,13 +698,13 @@ class LanSyncServer {
       final pairing =
           request.method == 'POST' && path == '/api/v1/pairing/exchange';
       if (health || pairing) {
-        if (_activeUnauthenticatedRequests >=
-            maxConcurrentUnauthenticatedRequests) {
+        final address = remote.address;
+        final release = _unauthenticatedLimit.acquire(address);
+        if (release == null) {
           request.response.persistentConnection = false;
           await _json(request, 503, {'error': 'sync_busy'});
           return;
         }
-        _activeUnauthenticatedRequests++;
         try {
           if (pairing) {
             await _pair(request, remote.address);
@@ -692,7 +719,7 @@ class LanSyncServer {
             });
           }
         } finally {
-          _activeUnauthenticatedRequests--;
+          release();
         }
         return;
       }
@@ -1030,14 +1057,8 @@ class LanSyncServer {
     }
   }
 
-  int? _pairingRetryAfter(String address) {
-    final now = AppClock.now();
-    final retryAt = _failedPairAttempts >= _maxPairingFailures
-        ? _pairingExpiresAt
-        : _pairingFailures[address]?.retryAt;
-    if (retryAt == null || !retryAt.isAfter(now)) return null;
-    return (retryAt.difference(now).inMilliseconds / 1000).ceil();
-  }
+  int? _pairingRetryAfter(String address) =>
+      _pairingBudget.retryAfter(address, AppClock.now(), _pairingExpiresAt);
 
   Future<void> _rejectPairingRateLimit(HttpRequest request, int seconds) async {
     request.response.headers.set('Retry-After', max(1, seconds));
@@ -1076,14 +1097,7 @@ class LanSyncServer {
     final activeCode = pairingCode;
     if (activeCode == null || !_constantTimeEquals(code, activeCode)) {
       if (activeCode != null) {
-        final now = AppClock.now();
-        final count = (_pairingFailures[address]?.count ?? 0) + 1;
-        final delay = count < 5 ? 0 : min(120, 30 << min(2, count - 5));
-        _pairingFailures[address] = (
-          count: count,
-          retryAt: now.add(Duration(seconds: delay)),
-        );
-        _failedPairAttempts++;
+        _pairingBudget.recordFailure(address, AppClock.now());
       }
       await _json(request, 403, {'error': 'invalid_or_expired_pairing_code'});
       return;
@@ -1118,7 +1132,7 @@ class LanSyncServer {
       if (_pairingCode == activeCode) {
         _pairingCode = null;
         _pairingExpiresAt = null;
-        _pairingFailures.clear();
+        _pairingBudget.reset();
       }
       await _json(request, 200, {
         'apiVersion': 1,
@@ -1418,7 +1432,7 @@ class LanSyncServer {
       if (type is! String || id is! String || id.isEmpty) return null;
       if (!SyncChangeApplier.isSnapshotEntityType(type)) return null;
       return _SnapshotKey(SyncChangeApplier.snapshotTypeRank(type), id);
-    } catch (_) {
+    } on FormatException {
       return null;
     }
   }
@@ -1431,7 +1445,8 @@ class LanSyncServer {
           .whereType<Map<String, dynamic>>()
           .map((entry) => Map<String, dynamic>.from(entry))
           .toList();
-    } catch (_) {
+    } on FormatException {
+      // Malformed stored pairing JSON cannot authorize a client.
       return [];
     }
   }

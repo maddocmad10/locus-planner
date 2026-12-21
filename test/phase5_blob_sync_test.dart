@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -13,9 +14,35 @@ import 'package:locus_planner/core/services/sync_tls.dart';
 
 import 'helpers/test_tls_identity.dart';
 
+class _ControlledReads extends AttachmentStore {
+  _ControlledReads({required super.root, required super.crypto});
+
+  final firstRead = Completer<void>();
+  final secondRead = Completer<void>();
+  final firstResult = Completer<Uint8List>();
+  final secondResult = Completer<Uint8List>();
+  bool controlled = false;
+  int _readCount = 0;
+
+  @override
+  Future<Uint8List> readBytes(String sha256Hex) {
+    if (!controlled) return super.readBytes(sha256Hex);
+    switch (++_readCount) {
+      case 1:
+        firstRead.complete();
+        return firstResult.future;
+      case 2:
+        secondRead.complete();
+        return secondResult.future;
+      default:
+        return super.readBytes(sha256Hex);
+    }
+  }
+}
+
 void main() {
   late AppDatabase database;
-  late AttachmentStore store;
+  late _ControlledReads store;
   late Directory root;
   late LanSyncServer server;
   late HttpClient client;
@@ -25,7 +52,7 @@ void main() {
   setUp(() async {
     database = AppDatabase.forTesting(NativeDatabase.memory());
     root = await Directory.systemTemp.createTemp('locus-blob-server-');
-    store = AttachmentStore(
+    store = _ControlledReads(
       root: root,
       crypto: AttachmentCrypto(
         Uint8List.fromList(List.generate(32, (index) => index + 1)),
@@ -168,6 +195,76 @@ void main() {
     );
     expect(response['status'], HttpStatus.unauthorized);
   });
+
+  test('a failed attachment response releases its download slot', () async {
+    store.controlled = true;
+    // JSON also makes the successful fixture readable by the shared request helper.
+    final payload = Uint8List.fromList(utf8.encode('{"fixture":true}'));
+    final blob = await store.putBytes(payload);
+    final target = base.resolve('/api/v1/blobs/$blob');
+    Future<Map<String, dynamic>> download() =>
+        _jsonRequest(client, target, 'GET', token: token);
+    final first = download();
+    final second = download();
+    try {
+      await Future.wait([store.firstRead.future, store.secondRead.future]);
+      final busy = await download();
+      expect(busy['status'], HttpStatus.tooManyRequests);
+      expect(busy['body']['error'], 'too_many_downloads');
+      store.firstResult.completeError(
+        const SocketException('fixture disconnect'),
+      );
+      expect(
+        (await Future.any([first, second]))['status'],
+        HttpStatus.internalServerError,
+      );
+      expect((await download())['status'], HttpStatus.ok);
+    } finally {
+      if (!store.firstResult.isCompleted) store.firstResult.complete(payload);
+      store.secondResult.complete(payload);
+      await Future.wait([first, second]);
+    }
+  });
+
+  test(
+    'cancelling an attachment download leaves room for another download',
+    () async {
+      store.controlled = true;
+      final payload = Uint8List.fromList(utf8.encode('{"fixture":true}'));
+      final hash = await store.putBytes(payload);
+      final url = base.resolve('/api/v1/blobs/$hash');
+      final cancellingClient = pinnedSyncHttpClient(testTlsFingerprint);
+      addTearDown(() => cancellingClient.close(force: true));
+      final first = _jsonRequest(cancellingClient, url, 'GET', token: token);
+      final cancellation = expectLater(
+        first,
+        throwsA(anyOf(isA<HttpException>(), isA<SocketException>())),
+      );
+      Future<Map<String, dynamic>> download() =>
+          _jsonRequest(client, url, 'GET', token: token);
+      final second = download();
+      try {
+        await Future.wait([store.firstRead.future, store.secondRead.future]);
+        cancellingClient.close(force: true);
+        await cancellation;
+        store.firstResult.complete(payload);
+
+        // The other transfer still owns its slot. Give the cancelled response
+        // time to finish its server-side cleanup before checking availability.
+        var next = await download();
+        for (var i = 0; i < 20 && next['status'] == 429; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+          next = await download();
+        }
+        expect(next['status'], HttpStatus.ok);
+        expect(next['body']['fixture'], isTrue);
+      } finally {
+        if (!store.firstResult.isCompleted) store.firstResult.complete(payload);
+        store.secondResult.complete(payload);
+        await second;
+      }
+    },
+  );
 }
 
 Future<Map<String, dynamic>> _jsonRequest(

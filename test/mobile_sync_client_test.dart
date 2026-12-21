@@ -110,6 +110,48 @@ void main() {
     expect((await client.status()).paired, isTrue);
   });
 
+  test(
+    'the phone skips renewal without the token confirmation feature',
+    () async {
+      advertisedFeatures.remove(LanSyncServer.featureTokenConfirm);
+      final originalClock = AppClock.now;
+      var now = DateTime.utc(2026, 12, 14);
+      AppClock.now = () => now;
+      addTearDown(() => AppClock.now = originalClock);
+      await pair();
+      final oldToken = tokens.token;
+      now = now.add(const Duration(days: 61));
+      await client.syncNow();
+      expect(tokens.token, oldToken);
+      expect((await client.status()).rotationWarning, isNull);
+    },
+  );
+
+  test(
+    'a revoked credential requests re-pairing and keeps local edits',
+    () async {
+      await pair();
+      await client.syncNow();
+      await phone.addTodoItem('Offline unsynced edit', null, id: 'retained');
+      await desktop.setSetting(
+        AppDatabase.syncServerPairedClientsSettingKey,
+        '[]',
+      );
+      await expectLater(client.syncNow(), throwsA(isA<Exception>()));
+      final status = await client.status();
+      expect(status.paired, isFalse);
+      expect(status.needsRepair, isTrue);
+      expect(
+        (await phone.getTodoItem('retained'))?.title,
+        'Offline unsynced edit',
+      );
+      final pending = await (phone.select(
+        phone.syncOutbox,
+      )..where((row) => row.entityId.equals('retained'))).get();
+      expect(pending, isNotEmpty);
+    },
+  );
+
   test('a stalled JSON response releases sync for the next attempt', () async {
     await pair();
     final stalled = await HttpServer.bindSecure(

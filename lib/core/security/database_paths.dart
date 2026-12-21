@@ -177,6 +177,7 @@ abstract final class DatabasePathsResolver {
     try {
       return await getApplicationSupportDirectory();
     } catch (_) {
+      // Some hosts have no support-directory plugin. Use the portable fallback.
       return Directory.current;
     }
   }
@@ -185,6 +186,7 @@ abstract final class DatabasePathsResolver {
     try {
       return await getApplicationDocumentsDirectory();
     } catch (_) {
+      // Some hosts have no documents-directory plugin. Use the portable fallback.
       return Directory.current;
     }
   }

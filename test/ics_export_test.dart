@@ -2,6 +2,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:locus_planner/core/db/app_database.dart';
 import 'package:locus_planner/core/services/data_export_service.dart';
 import 'package:locus_planner/core/services/ics_import.dart';
+import 'package:intl/intl.dart';
+import 'package:timezone/data/latest.dart' as timezone_data;
+import 'package:timezone/timezone.dart' as tz;
 
 Event _event({
   String id = 'e1',
@@ -101,14 +104,11 @@ void main() {
     'adds RDATEs for month-end occurrences that RRULE would otherwise skip',
     () {
       final ics = DataExportService.buildIcsCalendar([
-        _event(
-          start: DateTime.utc(2026, 1, 31, 16, 30),
-          recurrenceRule: 'monthly',
-        ),
+        _event(start: DateTime(2026, 1, 31, 16, 30), recurrenceRule: 'monthly'),
       ], now: now);
       expect(ics, contains('RRULE:FREQ=MONTHLY\r\n'));
-      expect(ics, contains('RDATE:20260228T163000Z'));
-      expect(ics, contains(',20260430T163000Z'));
+      expect(ics, contains('RDATE:20260228T163000,'));
+      expect(ics, contains(',20260430T163000'));
     },
   );
 
@@ -126,10 +126,7 @@ void main() {
     'weekday recurrence starting on weekend exports first real occurrence',
     () {
       final ics = DataExportService.buildIcsCalendar([
-        _event(
-          start: DateTime.utc(2026, 10, 10, 9),
-          recurrenceRule: 'weekdays',
-        ),
+        _event(start: DateTime(2026, 10, 10, 9), recurrenceRule: 'weekdays'),
       ], now: now);
       expect(ics, contains('DTSTART:20261012T090000'));
     },
@@ -138,40 +135,89 @@ void main() {
   test('writes UNTIL and EXDATE for a bounded series', () {
     final ics = DataExportService.buildIcsCalendar([
       _event(
-        start: DateTime.utc(2026, 10, 5, 9),
+        start: DateTime(2026, 10, 5, 9),
         recurrenceRule: 'daily',
-        recurrenceEnd: DateTime.utc(2026, 12, 28, 9),
+        recurrenceEnd: DateTime(2026, 12, 28, 9),
         recurrenceExceptions: '["2026-10-07","2026-10-08"]',
       ),
     ], now: now);
 
-    expect(ics, contains('RRULE:FREQ=DAILY;UNTIL=20261228T090000Z'));
-    expect(ics, contains('EXDATE:20261007T090000Z,20261008T090000Z'));
-    expect(IcsParser.parse(ics).events.single.floatingStart, isFalse);
+    expect(ics, contains('RRULE:FREQ=DAILY;UNTIL=20261228T090000\r\n'));
+    expect(ics, contains('EXDATE:20261007T090000,20261008T090000\r\n'));
+    expect(IcsParser.parse(ics).events.single.floatingStart, isTrue);
+  });
+
+  test('a legacy series crossing spring DST round trips at 9 AM', () {
+    final ics = DataExportService.buildIcsCalendar([
+      _event(
+        start: DateTime(2027, 3, 13, 9),
+        end: DateTime(2027, 3, 13, 10),
+        recurrenceRule: 'daily',
+        recurrenceEnd: DateTime(2027, 3, 15, 9),
+        recurrenceExceptions: '["2027-03-14"]',
+      ),
+    ], now: now);
+    expect(ics, contains('DTSTART:20270313T090000\r\n'));
+    expect(ics, contains('DTEND:20270313T100000\r\n'));
+    final event = IcsParser.parse(ics).events.single;
+    expect(event.floatingStart, isTrue);
+    expect(event.start, DateTime(2027, 3, 13, 9));
+    expect(event.recurrenceEnd, DateTime(2027, 3, 15, 9));
+
+    timezone_data.initializeTimeZones();
+    final newYork = tz.getLocation('America/New_York');
+    tz.TZDateTime inNewYork(DateTime value) =>
+        tz.TZDateTime(newYork, value.year, value.month, value.day, value.hour);
+    final first = inNewYork(event.start);
+    final last = inNewYork(event.recurrenceEnd!);
+    expect(last.difference(first), const Duration(hours: 47));
+    expect([first.hour, last.hour], [9, 9]);
+  });
+
+  test('a UTC DateTime input for a legacy series uses the local calendar', () {
+    final start = DateTime.utc(2027, 1, 15, 12);
+    final until = DateTime.utc(2027, 3, 15, 12);
+    final local = DateFormat("yyyyMMdd'T'HHmmss");
+    final ics = DataExportService.buildIcsCalendar([
+      _event(start: start, recurrenceRule: 'monthly', recurrenceEnd: until),
+    ], now: now);
+    expect(ics, contains('DTSTART:${local.format(start.toLocal())}\r\n'));
+    expect(ics, contains('UNTIL=${local.format(until.toLocal())}\r\n'));
+  });
+
+  test('an imported legacy weekly 9 AM series keeps both DST time slots', () {
+    final ics = DataExportService.buildIcsCalendar([
+      _event(
+        start: DateTime(2027, 3, 7, 9),
+        recurrenceRule: 'weekly',
+        recurrenceEnd: DateTime(2027, 3, 14, 9),
+      ),
+    ], now: now);
+    final parsed = IcsParser.parse(ics).events.single;
+    expect(parsed.floatingStart, isTrue);
+    expect(parsed.recurrenceRule, 'weekly');
+    expect(parsed.start, DateTime(2027, 3, 7, 9));
+    expect(parsed.recurrenceEnd, DateTime(2027, 3, 14, 9));
   });
 
   test('supplemental monthly and yearly dates respect the recurrence end', () {
     final ics = DataExportService.buildIcsCalendar([
       _event(
         id: 'monthly',
-        start: DateTime.utc(2027, 1, 31, 9),
+        start: DateTime(2027, 1, 31, 9),
         recurrenceRule: 'monthly',
-        recurrenceEnd: DateTime.utc(2027, 3, 31, 9),
+        recurrenceEnd: DateTime(2027, 3, 31, 9),
       ),
       _event(
         id: 'yearly',
-        start: DateTime.utc(2028, 2, 29, 9),
+        start: DateTime(2028, 2, 29, 9),
         recurrenceRule: 'yearly',
-        recurrenceEnd: DateTime.utc(2029, 2, 28, 9),
+        recurrenceEnd: DateTime(2029, 2, 28, 9),
       ),
     ], now: now);
     final events = IcsParser.parse(ics).events;
-    expect(events.first.rdates.map((date) => date.toUtc()), [
-      DateTime.utc(2027, 2, 28, 9),
-    ]);
-    expect(events.last.rdates.map((date) => date.toUtc()), [
-      DateTime.utc(2029, 2, 28, 9),
-    ]);
+    expect(events.first.rdates, [DateTime(2027, 2, 28, 9)]);
+    expect(events.last.rdates, [DateTime(2029, 2, 28, 9)]);
   });
 
   test('writes VALUE=DATE and omits reminders for all-day events', () {

@@ -42,7 +42,7 @@ Root: HKA; Subkey: "Software\Classes\locus\shell\open\command"; ValueType: strin
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional icons:"; Flags: unchecked
-Name: "privatefirewall"; Description: "Allow device sync on private local networks"; Flags: unchecked; Check: IsAdminInstallMode
+Name: "privatefirewall"; Description: "Allow device sync on private local networks"; Check: IsAdminInstallMode
 
 [Run]
 Filename: "{app}\locus_planner.exe"; Description: "Launch Locus Planner"; Flags: postinstall nowait skipifsilent
@@ -78,7 +78,9 @@ begin
     if not (TcpAdded and UdpAdded) then begin
       UpdateFirewall('TCP', '43821', False);
       UpdateFirewall('UDP', '43822', False);
-      RaiseException('The private-network firewall rules could not be configured.');
+      Log('Warning: the optional private-network firewall rules could not be configured.');
+      if not WizardSilent then
+        MsgBox('The private-network firewall rules could not be configured. See Device Sync in Locus Settings for help.', mbInformation, MB_OK);
     end;
   end;
 end;

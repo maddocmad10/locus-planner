@@ -74,6 +74,28 @@ void main() {
     expect(plan.reminders.map((r) => r.entityId).toSet(), hasLength(501));
   });
 
+  test('queue cut keeps all 300 reminders sharing the cutoff', () async {
+    final start = DateTime(2026, 10, 28, 9);
+    await db.customStatement(
+      'WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<300) '
+      'INSERT INTO events(id,title,start_time,has_reminder,reminder_minutes,recurrence_rule) '
+      "SELECT 'daily'||i,'Daily example',?,1,0,'daily' FROM seq",
+      [start.millisecondsSinceEpoch ~/ 1000],
+    );
+    final plan = (await buildMobileReminderPlan(db))!;
+    final cutoff = start.add(const Duration(days: 6));
+    expect(plan.reminders, hasLength(2100));
+    expect(plan.reminders.where((r) => r.fireAt == cutoff), hasLength(300));
+    expect(
+      plan.refreshBy,
+      cutoff.subtract(cutoff.difference(AppClock.now()) ~/ 2),
+    );
+    AppClock.now = () => cutoff.add(const Duration(minutes: 1));
+    final refill = (await buildMobileReminderPlan(db))!;
+    expect(refill.reminders.first.fireAt, start.add(const Duration(days: 7)));
+    expect(refill.reminders.last.fireAt.isAfter(cutoff), isTrue);
+  });
+
   test('an event added later is picked up by the watcher', () async {
     service.start();
     await until(() => platform.replaced.isNotEmpty);
