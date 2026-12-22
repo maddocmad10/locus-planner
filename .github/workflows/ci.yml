@@ -131,7 +131,13 @@ jobs:
           adb shell wm density 280
           curl --fail --location --retry 3 -o "$RUNNER_TEMP/locus-bundletool.jar" https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar
           echo "a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29  $RUNNER_TEMP/locus-bundletool.jar" | sha256sum --check
-          java -jar "$RUNNER_TEMP/locus-bundletool.jar" build-apks --connected-device --bundle=build/app/outputs/bundle/release/app-release.aab --output="$RUNNER_TEMP/locus-smoke.apks"
+          smoke_keystore="$RUNNER_TEMP/locus-smoke.p12"
+          keytool -genkeypair -noprompt -storetype PKCS12 -keystore "$smoke_keystore" \
+            -storepass android -alias locus-smoke -keyalg RSA -keysize 2048 -validity 7 \
+            -dname 'CN=Locus CI Android smoke'
+          java -jar "$RUNNER_TEMP/locus-bundletool.jar" build-apks --connected-device \
+            --bundle=build/app/outputs/bundle/release/app-release.aab --output="$RUNNER_TEMP/locus-smoke.apks" \
+            --ks="$smoke_keystore" --ks-pass=pass:android --ks-key-alias=locus-smoke
           java -jar "$RUNNER_TEMP/locus-bundletool.jar" install-apks --apks="$RUNNER_TEMP/locus-smoke.apks"
           python3 tool/smoke_android_refill.py
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
