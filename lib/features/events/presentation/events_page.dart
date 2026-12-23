@@ -405,7 +405,16 @@ class _EventsPageState extends ConsumerState<EventsPage> {
                               descriptionFormat: description.isEmpty
                                   ? 'plain'
                                   : descriptionFormat,
-                              startTime: eventDateTime,
+                              startTime:
+                                  allDay == existingEvent.allDay &&
+                                      DateUtils.isSameDay(
+                                        selectedDate,
+                                        eventStart,
+                                      ) &&
+                                      selectedTime ==
+                                          TimeOfDay.fromDateTime(eventStart)
+                                  ? existingEvent.startTime
+                                  : eventDateTime,
                               category: selectedCategory,
                               hasReminder: hasReminder,
                               reminderMinutes: reminderMinutes,

@@ -314,28 +314,42 @@ class EventRepository {
     return id;
   }
 
-  Future<void> update(Event event) async {
+  /// Set [endTimeIsProjected] when an edited end is relative to the current
+  /// floating projection of the stored start.
+  Future<void> update(Event event, {bool endTimeIsProjected = false}) async {
     _validateEvent(event.reminderMinutes, event.recurrenceRule);
     final existing = await (_db.select(
       _db.events,
     )..where((t) => t.id.equals(event.id))).getSingleOrNull();
-    final startChanged =
-        existing == null ||
-        (!existing.startTime.isAtSameMomentAs(event.startTime) &&
-            !Recurrence.projectFloatingEvent(
-              existing,
-            ).startTime.isAtSameMomentAs(event.startTime));
-    final end = event.endTime;
+    final projected = existing == null
+        ? null
+        : Recurrence.projectFloatingEvent(existing);
+    final sameStoredStart =
+        existing?.startTime.isAtSameMomentAs(event.startTime) ?? false;
+    final sameProjectedStart =
+        projected?.startTime.isAtSameMomentAs(event.startTime) ?? false;
+    final startChanged = !sameStoredStart && !sameProjectedStart;
+    var end = event.endTime;
+    if (existing != null &&
+        !sameStoredStart &&
+        sameProjectedStart &&
+        end != null) {
+      if (endTimeIsProjected) {
+        end = existing.startTime.add(end.difference(event.startTime));
+      } else if (projected?.endTime?.isAtSameMomentAs(end) == true) {
+        end = existing.endTime;
+      }
+    }
     final adjustedEnd =
         startChanged &&
             end != null &&
             existing?.endTime?.isAtSameMomentAs(end) == true
         ? event.startTime.add(end.difference(existing!.startTime))
         : end;
-    final updatedStart = startChanged ? event.startTime : existing.startTime;
+    final updatedStart = startChanged ? event.startTime : existing!.startTime;
     if (adjustedEnd != null &&
         adjustedEnd.isBefore(updatedStart) &&
-        (startChanged || adjustedEnd != existing.endTime)) {
+        (startChanged || adjustedEnd != existing?.endTime)) {
       throw ArgumentError('Event end must be at or after its start.');
     }
     final floatingStart = event.allDay

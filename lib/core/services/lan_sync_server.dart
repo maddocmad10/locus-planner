@@ -289,26 +289,17 @@ class LanSyncServer {
   }
 
   Future<List<Map<String, dynamic>>> pairedDevices() async {
-    final raw = await _db.getSetting(_pairingKey);
-    if (raw == null) return [];
-    try {
-      final decoded = jsonDecode(raw) as List<dynamic>;
-      return decoded
-          .whereType<Map<String, dynamic>>()
-          .map(
-            (entry) => {
-              'deviceId': entry['deviceId'],
-              'name': entry['name'],
-              'pairedAt': entry['pairedAt'],
-              'lastSeenAt': entry['lastSeenAt'],
-              'tokenExpiresAt': entry['tokenExpiresAt'],
-            },
-          )
-          .toList(growable: false);
-    } on FormatException {
-      // Corrupt saved pairing metadata cannot represent an active device.
-      return [];
-    }
+    return (await _readClients())
+        .map(
+          (entry) => {
+            'deviceId': entry['deviceId'],
+            'name': entry['name'],
+            'pairedAt': entry['pairedAt'],
+            'lastSeenAt': entry['lastSeenAt'],
+            'tokenExpiresAt': entry['tokenExpiresAt'],
+          },
+        )
+        .toList(growable: false);
   }
 
   Future<void> revokeDevice(String deviceId) async {
@@ -1441,7 +1432,9 @@ class LanSyncServer {
     final raw = await _db.getSetting(_pairingKey);
     if (raw == null) return [];
     try {
-      return (jsonDecode(raw) as List<dynamic>)
+      final decoded = jsonDecode(raw);
+      if (decoded is! List) return [];
+      return decoded
           .whereType<Map<String, dynamic>>()
           .map((entry) => Map<String, dynamic>.from(entry))
           .toList();

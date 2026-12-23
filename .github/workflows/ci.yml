@@ -93,7 +93,7 @@ jobs:
               for result in results.glob('TEST-*.xml')
               for suite in [ET.parse(result).getroot()]
           )
-          minimum = 20
+          minimum = 29
           if executed < minimum:
               raise SystemExit(f'Expected at least {minimum} Android JVM tests, ran {executed}')
           print(f'Executed {executed} Android JVM tests')

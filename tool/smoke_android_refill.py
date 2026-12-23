@@ -7,6 +7,7 @@ import xml.etree.ElementTree as ET
 
 
 PACKAGE = "com.locusplanner.app"
+REFILL_JOB = "7302"
 
 
 def adb(*args):
@@ -58,6 +59,39 @@ def wait_until_backgrounded():
     raise SystemExit("Android did not stop the Locus activity after pressing Home")
 
 
+def wait_for_scheduled_refill():
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        try:
+            state = adb("shell", "cmd", "jobscheduler", "get-job-state", PACKAGE, REFILL_JOB)
+        except subprocess.CalledProcessError:
+            time.sleep(1)
+            continue
+        states = set(state.split())
+        if "active" not in states and {"waiting", "pending"}.intersection(states):
+            return
+        time.sleep(1)
+    raise SystemExit("The app did not schedule the refill job")
+
+
+def process_ids():
+    return set(adb("shell", f"pidof {PACKAGE} || true").split())
+
+
+def kill_background_process():
+    original = process_ids()
+    if not original:
+        raise SystemExit("Expected a running Locus process before the cold-start check")
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        # Force-stop would also cancel the scheduled job.
+        adb("shell", "am", "kill", PACKAGE)
+        if not process_ids():
+            return original
+        time.sleep(1)
+    raise SystemExit("Could not stop the background Locus process")
+
+
 adb("shell", "wm", "dismiss-keyguard")
 adb("shell", "pm", "grant", PACKAGE, "android.permission.POST_NOTIFICATIONS")
 adb("logcat", "-c")
@@ -70,31 +104,30 @@ if adb("shell", "dumpsys input_method | grep 'mInputShown=true' || true").strip(
 tap("At start")
 tap("Save locally", wait_until_gone=True)
 
-deadline = time.monotonic() + 30
-while time.monotonic() < deadline:
-    try:
-        state = adb("shell", "cmd", "jobscheduler", "get-job-state", PACKAGE, "7302")
-    except subprocess.CalledProcessError:
-        time.sleep(1)
-        continue
-    if "waiting" in state or "pending" in state:
-        break
-    time.sleep(1)
-else:
-    raise SystemExit("The app did not schedule the refill job")
-
+wait_for_scheduled_refill()
 adb("shell", "input", "keyevent", "KEYCODE_HOME")
 wait_until_backgrounded()
-adb("shell", "cmd", "jobscheduler", "run", "-f", PACKAGE, "7302")
+original_pids = kill_background_process()
+wait_for_scheduled_refill()
+adb("logcat", "-b", "main", "-c")
+if process_ids():
+    raise SystemExit("Locus restarted before the cold refill job was forced")
+adb("shell", "cmd", "jobscheduler", "run", "-f", PACKAGE, REFILL_JOB)
 deadline = time.monotonic() + 60
 while time.monotonic() < deadline:
     crash = adb("logcat", "-b", "crash", "-d")
     if re.search(r"Process: com\.locusplanner\.app(?:[:,\s])", crash):
         raise SystemExit("Locus crashed during the minified-build smoke test")
-    job_log = adb("logcat", "-d", "-s", "ReminderRefillJob:I")
-    if "Reminder plan refreshed" in job_log:
-        print("Minified Android reminder plan refreshed")
+    job_log = adb("logcat", "-b", "main", "-d", "-v", "brief", "-s", "ReminderRefillJob:I")
+    refreshed = set(re.findall(r"ReminderRefillJob\s*\(\s*(\d+)\): Reminder plan refreshed", job_log))
+    new_pids = refreshed - original_pids
+    if new_pids:
+        wait_for_scheduled_refill()
+        print(
+            f"Cold-process Android reminder plan refreshed in PID {', '.join(sorted(new_pids))} "
+            f"after stopping PID {', '.join(sorted(original_pids))}"
+        )
         break
     time.sleep(2)
 else:
-    raise SystemExit("The minified app did not refresh its reminder plan")
+    raise SystemExit("The minified app did not refresh its reminder plan in a new process")

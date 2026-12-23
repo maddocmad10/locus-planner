@@ -115,6 +115,62 @@ void main() {
   );
 
   test(
+    'pairing metadata with the wrong JSON shape cannot authorize a phone',
+    () async {
+      final paired = await request(
+        'POST',
+        '/api/v1/pairing/exchange',
+        body: {
+          'code': server.pairingCode,
+          'deviceId': 'phone',
+          'name': 'Phone',
+        },
+      );
+      expect(paired['status'], HttpStatus.ok);
+      final token = paired['body']['token'] as String;
+      Future<Map<String, dynamic>> status() => request(
+        'GET',
+        '/api/v1/status',
+        headers: {HttpHeaders.authorizationHeader: 'Bearer $token'},
+      );
+
+      const key = AppDatabase.syncServerPairedClientsSettingKey;
+      expect((await status())['status'], HttpStatus.ok);
+      final saved = (await database.getSetting(key))!;
+      for (final raw in [
+        '{}',
+        '42',
+        'null',
+        'not json',
+        '"text"',
+        '[null, 42, "text"]',
+      ]) {
+        await database.setSetting(key, raw);
+        final response = await status();
+        expect(response['status'], HttpStatus.unauthorized, reason: raw);
+        expect(await server.pairedDevices(), isEmpty, reason: raw);
+        expect(await database.getSetting(key), raw);
+      }
+
+      final mixed = jsonEncode([null, ...(jsonDecode(saved) as List), 42]);
+      await database.setSetting(key, mixed);
+      expect((await status())['status'], HttpStatus.ok);
+      final device = (await server.pairedDevices()).single;
+      expect(device['deviceId'], 'phone');
+      expect(
+        device.keys,
+        unorderedEquals([
+          'deviceId',
+          'name',
+          'pairedAt',
+          'lastSeenAt',
+          'tokenExpiresAt',
+        ]),
+      );
+    },
+  );
+
+  test(
     'initial snapshot includes existing data and its outbox cursor',
     () async {
       final pair = await request(

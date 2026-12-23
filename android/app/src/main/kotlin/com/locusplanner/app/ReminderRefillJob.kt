@@ -154,9 +154,10 @@ class ReminderRefillJob : JobService() {
     }
 
     override fun onStopJob(params: JobParameters): Boolean {
-        if (active != params) return false
+        // JobScheduler parcels start and stop parameters in separate calls.
+        if (active?.jobId != params.jobId) return false
         release()
-        return !foreground && Reminders.refillDeadline(this) != null && recordFailure(this)
+        return !foreground && Reminders.refillDeadline(this) != null
     }
 
     companion object {

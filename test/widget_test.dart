@@ -20,6 +20,7 @@ import 'package:locus_planner/core/services/sync_receipt_store.dart';
 import 'package:locus_planner/core/utils/app_clock.dart';
 import 'package:locus_planner/core/utils/recurrence_spec.dart';
 import 'package:locus_planner/features/diary/data/diary_repository.dart';
+import 'package:locus_planner/features/events/presentation/events_page.dart';
 import 'package:locus_planner/core/widgets/quick_add_preview.dart';
 import 'package:locus_planner/features/mobile/data/mobile_reminder_service.dart';
 import 'package:locus_planner/features/mobile/data/mobile_sync_client.dart';
@@ -318,6 +319,287 @@ void main() {
       await closeMobile(tester);
     }
   });
+
+  final eventDay = DateTime(2027, 1, 4, 8);
+  final storedStart = DateTime(2027, 1, 3, 23);
+  final storedEnd = storedStart.add(const Duration(hours: 1));
+
+  void pinEventDay() {
+    final originalClock = AppClock.now;
+    AppClock.now = () => eventDay;
+    addTearDown(() => AppClock.now = originalClock);
+  }
+
+  Future<String> insertFloatingCall(DateTime displayedStart) async {
+    final floating =
+        '${storedStart.millisecondsSinceEpoch ~/ 1000}|'
+        '${FloatingTime.civil(displayedStart)}';
+    await db
+        .into(db.events)
+        .insert(
+          EventsCompanion.insert(
+            id: 'call',
+            title: 'Call',
+            startTime: storedStart,
+            endTime: Value(storedEnd),
+            floatingStart: Value(floating),
+          ),
+        );
+    return floating;
+  }
+
+  Future<void> openEventEditor(WidgetTester tester, String title) async {
+    await tester.tap(find.text(title));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.byType(AlertDialog), findsOneWidget);
+  }
+
+  for (final floating in [true, false]) {
+    testWidgets('the event editor describes time zones (floating=$floating)', (
+      tester,
+    ) async {
+      pinEventDay();
+      try {
+        if (floating) {
+          await insertFloatingCall(DateTime(2027, 1, 4, 9));
+        } else {
+          await db
+              .into(db.events)
+              .insert(
+                EventsCompanion.insert(
+                  id: 'call',
+                  title: 'Call',
+                  startTime: DateTime(2027, 1, 4, 9),
+                ),
+              );
+        }
+        await openMobile(tester);
+        await openEventEditor(tester, 'Call');
+        final localNote = find.textContaining('keeps its local time');
+        final fixedNote = find.textContaining('fixed instant');
+        void expectTimedNote() {
+          expect(localNote, floating ? findsOneWidget : findsNothing);
+          expect(fixedNote, floating ? findsNothing : findsOneWidget);
+        }
+
+        expectTimedNote();
+        await tester.tap(find.text('All day'));
+        await tester.pump();
+        expect(localNote, findsNothing);
+        expect(fixedNote, findsNothing);
+        await tester.tap(find.text('All day'));
+        await tester.pump();
+        expectTimedNote();
+      } finally {
+        await closeMobile(tester);
+      }
+    });
+  }
+
+  Future<void> expectStoredCallTimes(String floating) async {
+    final row = await db.select(db.events).getSingle();
+    expect(row.title, 'Call Sam');
+    expect(row.startTime, storedStart);
+    expect(row.endTime, storedEnd);
+    expect(row.floatingStart, floating);
+  }
+
+  testWidgets('renaming a projected mobile event preserves stored times', (
+    tester,
+  ) async {
+    pinEventDay();
+    try {
+      final floating = await insertFloatingCall(DateTime(2027, 1, 4, 9));
+      await openMobile(tester);
+      await openEventEditor(tester, 'Call');
+      final dialog = find.byType(AlertDialog);
+      final displayedTime = find.descendant(
+        of: dialog,
+        matching: find.textContaining('9:00 AM'),
+      );
+      expect(displayedTime, findsOneWidget);
+      final titleField = find.widgetWithText(TextField, 'Title');
+      await tester.enterText(titleField, 'Call Sam');
+      await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await expectStoredCallTimes(floating);
+      await openEventEditor(tester, 'Call Sam');
+      expect(displayedTime, findsOneWidget);
+    } finally {
+      await closeMobile(tester);
+    }
+  });
+
+  testWidgets('renaming a projected desktop event preserves subminute times', (
+    tester,
+  ) async {
+    pinEventDay();
+    tester.view.physicalSize = const Size(1000, 1000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    try {
+      final floating = await insertFloatingCall(DateTime(2027, 1, 4, 9, 0, 25));
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            databaseProvider.overrideWithValue(db),
+            attachmentServiceProvider.overrideWith(
+              (_) async => AttachmentService(db, _FakeAttachmentStore()),
+            ),
+          ],
+          child: const MaterialApp(home: EventsPage()),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Edit event'));
+      await tester.pumpAndSettle();
+      expect(find.text('Edit Event'), findsOneWidget);
+      final titleField = find.widgetWithText(TextField, 'Event Title*');
+      await tester.enterText(titleField, 'Call Sam');
+      await tester.tap(find.widgetWithText(FilledButton, 'Update Event'));
+      await tester.pumpAndSettle();
+      expect(find.text('Edit Event'), findsNothing);
+      await expectStoredCallTimes(floating);
+    } finally {
+      await closeMobile(tester);
+    }
+  });
+
+  MobileSyncStatusSnapshot pairedSnapshot({
+    bool capabilitiesKnown = false,
+    bool olderDesktop = false,
+    int attention = 0,
+  }) => MobileSyncStatusSnapshot(
+    paired: true,
+    host: 'desktop',
+    peerId: 'desktop',
+    epoch: 'current',
+    pendingEdits: 0,
+    attention: attention,
+    lastClean: null,
+    lastAttempt: null,
+    errorCode: null,
+    exchangeOutcome: attention > 0 ? SyncExchangeOutcome.attention : null,
+    continuationCursor: null,
+    needsRepair: false,
+    peerUpdateNeeded: olderDesktop,
+    reconciliation: 0,
+    capabilitiesKnown: capabilitiesKnown,
+    receiptsUnsupported: olderDesktop,
+    completionSlotsSupported: capabilitiesKnown ? !olderDesktop : null,
+    recurrenceSpecMissing: olderDesktop,
+  );
+
+  for (final (label, known, older) in [
+    ('older desktop', true, true),
+    ('unknown capabilities', false, false),
+    ('fully supported desktop', true, false),
+  ]) {
+    testWidgets('Today shows the correct warnings for $label', (tester) async {
+      try {
+        await openMobile(
+          tester,
+          snapshot: pairedSnapshot(
+            capabilitiesKnown: known,
+            olderDesktop: older,
+          ),
+        );
+        for (final warning in [
+          'does not confirm individual changes',
+          'does not support completion slots',
+          'Rich recurrence edits will stay on this device',
+        ]) {
+          expect(
+            find.textContaining(warning),
+            older ? findsOneWidget : findsNothing,
+          );
+        }
+        expect(
+          find.textContaining('Desktop capabilities unavailable'),
+          known ? findsNothing : findsOneWidget,
+        );
+      } finally {
+        await closeMobile(tester);
+      }
+    });
+  }
+
+  testWidgets(
+    'Review discards only the selected rejection in the current pairing',
+    (tester) async {
+      final store = SyncReceiptStore(db);
+      try {
+        await db
+            .into(db.todoItems)
+            .insert(
+              TodoItemsCompanion.insert(
+                id: 't1',
+                title: 'Keep this task',
+                createdAt: eventDay,
+              ),
+            );
+        for (final (epoch, entityId) in [
+          ('current', 't1'),
+          ('previous', 't2'),
+        ]) {
+          await store.holdForPeerUpgrade('desktop', epoch, {
+            'changeId': 'c1',
+            'entityType': 'todo',
+            'entityId': entityId,
+            'operation': 'upsert',
+          });
+        }
+        await openMobile(
+          tester,
+          client: _FakeMobileSyncClient(
+            db,
+            const MobileSyncStatus(
+              paired: true,
+              peerId: 'desktop',
+              epoch: 'current',
+            ),
+          ),
+          snapshot: pairedSnapshot(attention: 1),
+        );
+        await tester.tap(find.widgetWithText(TextButton, 'Review'));
+        await tester.pump();
+        await tester.pumpAndSettle();
+        expect(find.text('Changes needing attention'), findsOneWidget);
+        expect(find.text('todo t1'), findsOneWidget);
+        expect(find.text('todo t2'), findsNothing);
+        expect(find.textContaining('peer_upgrade'), findsOneWidget);
+        await tester.tap(find.widgetWithText(TextButton, 'Discard'));
+        await tester.pumpAndSettle();
+        expect(find.text('Nothing is waiting for review.'), findsOneWidget);
+        expect(
+          await store.openRejections(peerId: 'desktop', epoch: 'current'),
+          isEmpty,
+        );
+        expect(
+          (await store.openRejections(
+            peerId: 'desktop',
+            epoch: 'previous',
+          )).single.entityId,
+          't2',
+        );
+        final discarded = await db
+            .customSelect(
+              "SELECT resolution_kind FROM sync_rejected_changes "
+              "WHERE peer_id = 'desktop' AND epoch = 'current' AND change_id = 'c1'",
+            )
+            .getSingle();
+        expect(discarded.read<String>('resolution_kind'), 'discarded');
+        expect(
+          (await db.select(db.todoItems).getSingle()).title,
+          'Keep this task',
+        );
+      } finally {
+        await closeMobile(tester);
+      }
+    },
+  );
 
   testWidgets('the event editor keeps an imported monthly weekday rule', (
     tester,

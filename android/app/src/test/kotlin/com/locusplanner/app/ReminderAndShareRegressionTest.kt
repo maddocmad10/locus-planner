@@ -240,6 +240,92 @@ class ReminderAndShareRegressionTest {
         }
     }
 
+    private fun jobParams(id: Int = 7302): JobParameters =
+        ReflectionHelpers.newInstance(JobParameters::class.java).also {
+            ReflectionHelpers.setField(it, "jobId", id)
+        }
+
+    private fun withRefillJob(run: (ReminderRefillJob) -> Unit) {
+        val controller = Robolectric.buildService(ReminderRefillJob::class.java).create()
+        try {
+            val job = controller.get()
+            job.engineFactory = ReminderRefillJob.EngineFactory { _, _, _ -> }
+            run(job)
+        } finally {
+            controller.destroy()
+        }
+    }
+
+    @Test
+    fun repeatedPreemptionWithSeparateParametersDoesNotDisableRefill() = withRefillJob { job ->
+        val completions = mutableListOf<Boolean>()
+        job.completeJob = { _, retry -> completions.add(retry) }
+        repeat(6) {
+            assertTrue(job.onStartJob(jobParams()))
+            assertTrue(job.onStopJob(jobParams()))
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(46))
+        }
+        assertTrue(completions.isEmpty())
+        assertTrue(job.onStartJob(jobParams()))
+        assertTrue(job.onStopJob(jobParams()))
+    }
+
+    @Test
+    fun preemptionDoesNotCountTowardTheFiveFailureLimit() = withRefillJob { job ->
+        val looper = shadowOf(Looper.getMainLooper())
+        val retries = mutableListOf<Boolean>()
+        job.completeJob = { _, retry -> retries.add(retry) }
+        repeat(4) {
+            assertTrue(job.onStartJob(jobParams()))
+            looper.idleFor(Duration.ofSeconds(45))
+        }
+        assertTrue(job.onStartJob(jobParams()))
+        assertTrue(job.onStopJob(jobParams()))
+        assertTrue(job.onStartJob(jobParams()))
+        looper.idleFor(Duration.ofSeconds(45))
+        assertEquals(listOf(true, true, true, true, false), retries)
+        assertFalse(job.onStartJob(jobParams()))
+    }
+
+    @Test
+    fun stoppingAnUnrelatedJobLeavesTheCurrentTimeoutActive() = withRefillJob { job ->
+        val completions = mutableListOf<Boolean>()
+        job.completeJob = { _, retry -> completions.add(retry) }
+        assertTrue(job.onStartJob(jobParams()))
+        assertFalse(job.onStopJob(jobParams(id = 42)))
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(45))
+        assertEquals(listOf(true), completions)
+    }
+
+    @Test
+    fun lateInitializationAfterStopCannotResumeAnOldExecution() = withRefillJob { job ->
+        val callbacks = mutableListOf<() -> Unit>()
+        var created = false
+        job.engineFactory = ReminderRefillJob.EngineFactory { _, _, ready ->
+            callbacks.add { ready { created = true; error("Stopped execution created an engine") } }
+        }
+        assertTrue(job.onStartJob(jobParams()))
+        assertTrue(job.onStopJob(jobParams()))
+        assertTrue(job.onStartJob(jobParams()))
+        callbacks.first().invoke()
+        assertFalse(created)
+        assertTrue(job.onStopJob(jobParams()))
+    }
+
+    @Test
+    fun foregroundStopDoesNotRequestRetry() = withRefillJob { job ->
+        assertTrue(job.onStartJob(jobParams()))
+        ReminderRefillJob.foreground = true
+        assertFalse(job.onStopJob(jobParams()))
+    }
+
+    @Test
+    fun disablingRemindersBeforeStopDoesNotRequestRetry() = withRefillJob { job ->
+        assertTrue(job.onStartJob(jobParams()))
+        Reminders.cancelAll(context, scheduleRefill = false)
+        assertFalse(job.onStopJob(jobParams()))
+    }
+
     private fun receive(intent: Intent): Map<String, Any?> {
         ShareIntake.handle(context, intent)
         val deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos()

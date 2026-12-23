@@ -1,9 +1,10 @@
-import 'package:drift/drift.dart';
+import 'package:drift/drift.dart' hide isNull;
 import 'package:drift/native.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:locus_planner/core/db/app_database.dart';
 import 'package:locus_planner/core/models/reminder_kind.dart';
+import 'package:locus_planner/core/reminders/floating_time.dart';
 import 'package:locus_planner/core/reminders/platform_reminder_store.dart';
 import 'package:locus_planner/core/reminders/reminder_identity.dart';
 import 'package:locus_planner/core/reminders/reminder_planner.dart';
@@ -11,6 +12,7 @@ import 'package:locus_planner/core/reminders/windows_reminder_service.dart';
 import 'package:locus_planner/core/reminders/windows_toast_platform.dart';
 import 'package:locus_planner/core/services/notification_service.dart';
 import 'package:locus_planner/core/services/undo_service.dart';
+import 'package:locus_planner/core/utils/recurrence.dart';
 import 'package:locus_planner/features/events/data/event_repository.dart';
 import 'package:locus_planner/features/tasks/data/task_repository.dart';
 
@@ -404,6 +406,104 @@ void main() {
       updated.endTime!.difference(updated.startTime),
       const Duration(hours: 1),
     );
+  });
+
+  group('updating a projected floating event', () {
+    late Event stored;
+    late Event projected;
+    late EventRepository repo;
+
+    setUp(() async {
+      final start = DateTime(2027, 1, 4, 9);
+      final civil = FloatingTime.civil(
+        start.subtract(const Duration(hours: 1)),
+      );
+      await db
+          .into(db.events)
+          .insert(
+            EventsCompanion.insert(
+              id: 'floating',
+              title: 'Floating event',
+              startTime: start,
+              endTime: Value(start.add(const Duration(hours: 1))),
+              floatingStart: Value(
+                '${start.millisecondsSinceEpoch ~/ 1000}|$civil',
+              ),
+            ),
+          );
+      stored = await db.select(db.events).getSingle();
+      projected = Recurrence.projectFloatingEvent(stored);
+      expect(projected.startTime, isNot(stored.startTime));
+      repo = EventRepository(db, notifications, UndoService());
+    });
+
+    Future<Event> readEvent() => db.select(db.events).getSingle();
+
+    test(
+      'preserves stored and projected versions of the unchanged end',
+      () async {
+        for (final input in [
+          stored.copyWith(startTime: projected.startTime),
+          projected,
+        ]) {
+          await repo.update(input.copyWith(title: 'Renamed'));
+          final updated = await readEvent();
+          expect(updated.title, 'Renamed');
+          expect(updated.startTime, stored.startTime);
+          expect(updated.endTime, stored.endTime);
+          expect(updated.floatingStart, stored.floatingStart);
+        }
+      },
+    );
+
+    for (final minutes in [30, 60]) {
+      test(
+        'honors an explicit projected end extended by $minutes minutes',
+        () async {
+          final end = projected.endTime!.add(Duration(minutes: minutes));
+          await repo.update(
+            projected.copyWith(endTime: Value(end)),
+            endTimeIsProjected: true,
+          );
+          final updated = await readEvent();
+          expect(updated.startTime, stored.startTime);
+          expect(
+            updated.endTime,
+            stored.endTime!.add(Duration(minutes: minutes)),
+          );
+        },
+      );
+    }
+
+    test(
+      'can explicitly add an end to a projected event with no end',
+      () async {
+        await repo.update(stored.copyWith(endTime: const Value(null)));
+        await repo.update(projected.copyWith(endTime: const Value(null)));
+        expect((await readEvent()).endTime, isNull);
+        const duration = Duration(minutes: 45);
+        await repo.update(
+          projected.copyWith(endTime: Value(projected.startTime.add(duration))),
+          endTimeIsProjected: true,
+        );
+        expect((await readEvent()).endTime, stored.startTime.add(duration));
+      },
+    );
+
+    test('rejects a projected end that precedes the start', () async {
+      await expectLater(
+        repo.update(
+          projected.copyWith(
+            endTime: Value(
+              projected.startTime.subtract(const Duration(minutes: 1)),
+            ),
+          ),
+          endTimeIsProjected: true,
+        ),
+        throwsArgumentError,
+      );
+      expect((await readEvent()).endTime, stored.endTime);
+    });
   });
 
   test('edit, delete and complete cancel canonical and hashed keys', () async {
