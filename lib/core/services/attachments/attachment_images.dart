@@ -27,7 +27,7 @@ class ProcessedImage {
 
 /// Decodes, orients, downscales and re-encodes an image off the UI isolate.
 ///
-/// Re-encoding strips EXIF (including GPS) by construction. With
+/// Derived images have embedded metadata explicitly removed. With
 /// [keepOriginal] the original bytes are stored instead, but the thumbnail is
 /// still regenerated and the pixel limit still applies.
 Future<ProcessedImage> processImageBytes(
@@ -37,8 +37,25 @@ Future<ProcessedImage> processImageBytes(
   return Isolate.run(() => _process(original, keepOriginal));
 }
 
+/// Check the frame budget without multiplying untrusted dimensions.
+bool fitsImageBudget(int width, int height, int frames) =>
+    width > 0 &&
+    height > 0 &&
+    frames >= 0 &&
+    width <= AttachmentRules.maxImagePixels ~/ height ~/ max(1, frames);
+
 ProcessedImage _process(Uint8List original, bool keepOriginal) {
-  final decoded = img.decodeImage(original);
+  final decoder = img.findDecoderForData(original);
+  final info = decoder?.startDecode(original);
+  if (info == null || decoder == null) {
+    return const ProcessedImage(error: 'This file is not a readable image.');
+  }
+  if (!fitsImageBudget(info.width, info.height, info.numFrames)) {
+    return const ProcessedImage(
+      error: 'This image is too large to process safely.',
+    );
+  }
+  final decoded = decoder.decodeFrame(0);
   if (decoded == null) {
     return const ProcessedImage(error: 'This file is not a readable image.');
   }
@@ -48,7 +65,10 @@ ProcessedImage _process(Uint8List original, bool keepOriginal) {
     );
   }
 
-  final oriented = img.bakeOrientation(decoded);
+  final oriented = img.bakeOrientation(decoded)
+    ..exif = img.ExifData()
+    ..textData = null
+    ..iccProfile = null;
   final thumb = _resizeLongEdge(oriented, AttachmentRules.thumbnailEdge);
   final thumbBytes = _encode(thumb, AttachmentRules.thumbnailQuality);
 

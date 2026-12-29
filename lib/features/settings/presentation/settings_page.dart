@@ -2352,8 +2352,8 @@ class _AttachmentsCardState extends ConsumerState<_AttachmentsCard> {
             title: Text('Attachments'),
             subtitle: Text(
               'Files and images are stored encrypted on this device. Their '
-              'names and metadata sync to a paired desktop; the bytes do not '
-              'leave this device in this version.',
+              'names, metadata and file contents can be transferred to paired '
+              'devices over the local network.',
             ),
           ),
           const Divider(height: 1),
@@ -2467,7 +2467,22 @@ class DatabaseProtectionCard extends StatelessWidget {
     final encrypted = DatabaseSecurity.actualEncryptionEnabled;
     if (recoveryPackagesOnly) {
       if (!encrypted) return const SizedBox.shrink();
-      return Card(child: Column(children: _packageActions(context)));
+      return Card(
+        child: Column(
+          children: [
+            ListTile(
+              leading: const Icon(Icons.key_outlined),
+              title: const Text('Create recovery key'),
+              subtitle: const Text(
+                'Create a managed key to recover a damaged app PIN on this device. Keep the passphrase safe.',
+              ),
+              onTap: () => _createRecoveryKey(context),
+            ),
+            const Divider(height: 1),
+            ..._packageActions(context),
+          ],
+        ),
+      );
     }
     return Card(
       child: Column(
@@ -2643,8 +2658,18 @@ class DatabaseProtectionCard extends StatelessWidget {
           paths.recoveryEnvelopesDirectory,
         ).write(bundle, retireExisting: true);
       } catch (_) {
+        if (Platform.isAndroid) rethrow;
         // The exported file is still valid; the managed copy is an extra
         // convenience for the passphrase-change action.
+      }
+      if (Platform.isAndroid) {
+        if (context.mounted) {
+          _message(
+            context,
+            'Recovery key saved on this device. Keep your passphrase safe and create a separate recovery package for device loss.',
+          );
+        }
+        return;
       }
       final path = await FilePicker.platform.saveFile(
         dialogTitle: 'Save Locus recovery key',

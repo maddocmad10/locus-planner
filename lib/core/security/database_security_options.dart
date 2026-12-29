@@ -101,10 +101,7 @@ abstract final class DatabaseSecurity {
       _runtimeEncryptionEnabled ?? options.encryptLiveDatabase;
 
   static bool get backupsMustBeEncrypted {
-    final runtime = _runtimeEncryptionEnabled;
-    if (runtime != null) return runtime;
-    return options.encryptLiveDatabase ||
-        options.requireEncryptedAutomaticBackups;
+    return options.requireEncryptedAutomaticBackups || actualEncryptionEnabled;
   }
 
   static CipherProfile get profile => options.profile;

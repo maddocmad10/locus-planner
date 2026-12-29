@@ -80,6 +80,28 @@ void main() {
       await root.delete(recursive: true);
     });
 
+    test(
+      'OS handoff enforces the same policy for restored names and files',
+      () async {
+        final document = await store.putBytes(
+          Uint8List.fromList(utf8.encode('ordinary text')),
+        );
+        await expectLater(
+          store.materialize(document, 'blocked.exe '),
+          throwsA(isA<AttachmentImportException>()),
+        );
+        final invalid = await store.putBytes(
+          Uint8List.fromList([77, 90, 0, 0]),
+        );
+        await expectLater(
+          store.materialize(invalid, 'report.txt'),
+          throwsA(isA<AttachmentImportException>()),
+        );
+        final safe = await store.materialize(document, 'report.txt');
+        expect(await safe.readAsString(), 'ordinary text');
+      },
+    );
+
     test('deduplicates identical content', () async {
       final bytes = Uint8List.fromList(utf8.encode('same bytes'));
       final first = await store.putBytes(bytes);

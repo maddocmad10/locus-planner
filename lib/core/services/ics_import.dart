@@ -3,6 +3,51 @@ import 'package:timezone/timezone.dart' as tz;
 
 import '../utils/recurrence.dart';
 
+/// Recurrence calculations use UTC-shaped fields in the source zone. Only
+/// completed slots are converted to instants on the viewing device.
+class IcsSeriesClock {
+  const IcsSeriesClock(this.zone);
+  final tz.Location? zone;
+  DateTime civil(DateTime instant) {
+    final local = zone == null
+        ? instant.toLocal()
+        : tz.TZDateTime.from(instant, zone!);
+    return DateTime.utc(
+      local.year,
+      local.month,
+      local.day,
+      local.hour,
+      local.minute,
+      local.second,
+    );
+  }
+
+  DateTime instant(DateTime civil) {
+    final location = zone;
+    if (location == null) {
+      return DateTime(
+        civil.year,
+        civil.month,
+        civil.day,
+        civil.hour,
+        civil.minute,
+        civil.second,
+      );
+    }
+    return DateTime.fromMillisecondsSinceEpoch(
+      tz.TZDateTime(
+        location,
+        civil.year,
+        civil.month,
+        civil.day,
+        civil.hour,
+        civil.minute,
+        civil.second,
+      ).millisecondsSinceEpoch,
+    );
+  }
+}
+
 /// One VEVENT read from an iCalendar file, before it is written to the
 /// database. Times are local [DateTime] values, matching the planner's model.
 class IcsEvent {
@@ -16,6 +61,7 @@ class IcsEvent {
     this.isAllDay = false,
     this.tzid,
     this.tzResolved = true,
+    this.clock = const IcsSeriesClock(null),
     this.floatingStart = false,
     this.recurrenceId,
     this.recurrenceIdRaw,
@@ -45,6 +91,7 @@ class IcsEvent {
 
   /// False when a TZID could not be resolved and floating local time was used.
   final bool tzResolved;
+  final IcsSeriesClock clock;
   final bool floatingStart;
 
   /// Present on a modified occurrence (RECURRENCE-ID).
@@ -339,10 +386,19 @@ class IcsParser {
       }
     }
 
+    final clock = IcsSeriesClock(
+      start.isAllDay
+          ? null
+          : startProperty.value.toUpperCase().endsWith('Z')
+          ? tz.UTC
+          : tzid == null
+          ? null
+          : _locationFor(tzid),
+    );
     final rrule = _parseRule(
       _first(values, 'RRULE')?.value,
-      start.value,
-      start.isAllDay,
+      clock.civil(start.value),
+      clock,
     );
 
     return (
@@ -357,6 +413,7 @@ class IcsParser {
         category: category,
         isAllDay: start.isAllDay,
         tzid: tzid,
+        clock: clock,
         floatingStart:
             !start.isAllDay &&
             (tzid == null || tzid.isEmpty) &&
@@ -598,7 +655,7 @@ class IcsParser {
   static ({String? rule, DateTime? end, bool simplified}) _parseRule(
     String? raw,
     DateTime start,
-    bool allDay,
+    IcsSeriesClock clock,
   ) {
     if (raw == null || raw.trim().isEmpty) {
       return (rule: null, end: null, simplified: false);
@@ -666,10 +723,14 @@ class IcsParser {
     final until = parts['UNTIL'];
     if (until != null) {
       end = _parseUntil(until);
+      if (end != null && !until.endsWith('Z')) {
+        end = clock.instant(end);
+      }
     }
     final count = int.tryParse(parts['COUNT'] ?? '');
     if (count != null && count > 0) {
-      final last = Recurrence.occurrenceAt(start, rule, count - 1);
+      final slot = Recurrence.occurrenceAt(start, rule, count - 1);
+      final last = slot == null ? null : clock.instant(slot);
       if (last != null && (end == null || last.isBefore(end))) end = last;
     }
     return (rule: rule, end: end, simplified: false);

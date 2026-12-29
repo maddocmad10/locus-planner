@@ -4,9 +4,9 @@ import 'dart:isolate';
 
 import 'package:basic_utils/basic_utils.dart';
 import 'package:crypto/crypto.dart';
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import '../db/app_database.dart';
+import '../security/protected_credentials.dart';
 
 /// SHA-256 of a DER-encoded certificate as 64 lowercase hex characters. This
 /// is what a phone pins when it pairs with a desktop.
@@ -45,7 +45,7 @@ class SecureSyncSecretStore implements SyncSecretStore {
   const SecureSyncSecretStore();
 
   static const _privateKeyKey = 'locus.sync.tls_private_key';
-  static const _storage = FlutterSecureStorage();
+  static const _storage = ProtectedCredentials();
 
   @override
   Future<String?> read() => _storage.read(key: _privateKeyKey);

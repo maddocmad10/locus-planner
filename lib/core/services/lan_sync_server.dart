@@ -494,6 +494,14 @@ class LanSyncServer {
         return;
       }
       final stored = await store.putBytes(bytes);
+      // The link follows in a separate exchange. Protect this upload during
+      // the orphan grace period, including a restart between exchanges.
+      await _db.customStatement(
+        "INSERT INTO attachment_blobs (sha256,size_bytes,state,orphaned_at) "
+        "VALUES (?,?,'present',?) ON CONFLICT(sha256) DO UPDATE SET "
+        "size_bytes=excluded.size_bytes,state='present',orphaned_at=excluded.orphaned_at",
+        [stored, bytes.length, AppClock.now().millisecondsSinceEpoch],
+      );
       await _json(request, 200, {'sha256': stored, 'sizeBytes': bytes.length});
     } on _RequestTooLarge {
       await _jsonQuietly(request, HttpStatus.requestEntityTooLarge, {

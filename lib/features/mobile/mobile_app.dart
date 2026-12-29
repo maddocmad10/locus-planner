@@ -261,7 +261,16 @@ class _MobileHomeState extends ConsumerState<_MobileHome>
     }
   }
 
+  bool get _canImportShares {
+    if (!mounted) return false;
+    final lock = ref.read(appLockControllerProvider);
+    return !lock.isLoading &&
+        !lock.hasError &&
+        lock.valueOrNull?.locked == false;
+  }
+
   Future<void> _importSharedFiles() {
+    if (!_canImportShares) return Future.value();
     final running = _shareImportPass;
     if (running != null) return running;
     final pass = _runShareImport();
@@ -294,6 +303,7 @@ class _MobileHomeState extends ConsumerState<_MobileHome>
     var importedFiles = 0;
     var fresh = false;
     for (final intake in intakes) {
+      if (!_canImportShares) break;
       if (!_activeShareIntakes.add(intake.id)) continue;
       try {
         final result = await importer.importIntake(intake);
@@ -500,8 +510,12 @@ class _MobileHomeState extends ConsumerState<_MobileHome>
       final lock = next.valueOrNull;
       if (previous?.valueOrNull?.enabled != lock?.enabled) {
         unawaited(ref.read(todayWidgetServiceProvider).update());
+        unawaited(_reminders.refresh());
       }
       if (lock == null || lock.locked) return;
+      if (previous?.valueOrNull?.locked != false) {
+        unawaited(_importSharedFiles());
+      }
       final pending = _pendingTarget;
       if (pending != null) {
         _pendingTarget = null;

@@ -1,7 +1,5 @@
 import 'dart:async';
 
-import 'package:drift/drift.dart';
-
 import '../db/app_database.dart';
 import '../models/reminder_kind.dart';
 import 'floating_time.dart';
@@ -501,16 +499,12 @@ class WindowsReminderService {
 
   Future<void> _updateBadge(DateTime now) async {
     final endOfDay = DateTime(now.year, now.month, now.day + 1);
-    final countExpression = _db.todoItems.id.count();
-    final query = _db.selectOnly(_db.todoItems)
-      ..addColumns([countExpression])
-      ..where(
-        _db.todoItems.completed.equals(false) &
-            _db.todoItems.dueDate.isNotNull() &
-            _db.todoItems.dueDate.isSmallerThanValue(endOfDay),
-      );
-    final row = await query.getSingle();
-    final count = row.read(countExpression) ?? 0;
+    final open = await (_db.select(
+      _db.todoItems,
+    )..where((t) => t.completed.equals(false))).get();
+    final count = open
+        .where((t) => t.effectiveDueDate?.isBefore(endOfDay) == true)
+        .length;
     await _toast.setBadge(count);
   }
 

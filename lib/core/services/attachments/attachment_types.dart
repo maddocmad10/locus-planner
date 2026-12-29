@@ -91,7 +91,7 @@ class AttachmentRules {
   static String sanitizeDisplayName(String raw) {
     var name = raw.replaceAll(RegExp(r'[\\/:*?"<>|\x00-\x1F]'), '_');
     name = name.replaceAll(RegExp(r'\.{2,}'), '.');
-    name = name.trim();
+    name = name.trim().replaceFirst(RegExp(r'[. ]+$'), '');
     if (name.isEmpty) name = 'attachment';
 
     final dot = name.lastIndexOf('.');

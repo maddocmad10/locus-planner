@@ -438,7 +438,43 @@ void main() {
     });
 
     Future<Event> readEvent() => db.select(db.events).getSingle();
-
+    test(
+      'choosing 09 after travel when stored 09 is displayed at 08',
+      () async {
+        expect(projected.startTime.hour, 8);
+        final selected = DateTime(2027, 1, 4, 9);
+        await repo.update(
+          stored.copyWith(startTime: selected),
+          startEdited: true,
+        );
+        final row = await db.select(db.events).getSingle();
+        expect(Recurrence.projectFloatingEvent(row).startTime, selected);
+      },
+    );
+    test('task reminder projection moves from 08 to selected 09', () async {
+      final start = DateTime(2027, 1, 4, 9);
+      final id = await db.addTodoItem('task', null, reminderAt: start);
+      await db.updateTodoItem(
+        id: id,
+        title: 'task',
+        reminderAt: start,
+        floatingReminder: Value(stored.floatingStart),
+      );
+      final before = (await db.getTodoItem(id))!;
+      expect(
+        FloatingTime.optional(before.reminderAt, before.floatingReminder)!.hour,
+        8,
+      );
+      await TaskRepository(
+        db,
+        UndoService(),
+      ).update(id: id, title: 'task', reminderAt: start, reminderEdited: true);
+      final after = (await db.getTodoItem(id))!;
+      expect(
+        FloatingTime.optional(after.reminderAt, after.floatingReminder),
+        start,
+      );
+    });
     test(
       'preserves stored and projected versions of the unchanged end',
       () async {

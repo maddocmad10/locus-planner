@@ -636,4 +636,113 @@ void main() {
     expect(today.single.title, 'Today meeting');
     expect(today.single.sourceId, source.id);
   });
+  test('redirect targets must still use HTTPS', () {
+    final base = Uri.parse('https://example.com/feed.ics');
+    CalendarSubscriptionService.requireSecureFeed(base.resolve('/next.ics'));
+    expect(
+      () => CalendarSubscriptionService.requireSecureFeed(
+        base.resolve('http://example.com/feed.ics'),
+      ),
+      throwsFormatException,
+    );
+  });
+  test('feed moves an old occurrence into the current window', () async {
+    final clock = AppClock.now;
+    addTearDown(() => AppClock.now = clock);
+    AppClock.now = () => DateTime(2026, 12, 1);
+    final series = _event(
+      uid: 'shift',
+      summary: 'series',
+      start: '20261001T100000',
+      rrule: 'FREQ=WEEKLY',
+    );
+    final moved = _event(
+      uid: 'shift',
+      summary: 'moved',
+      start: '20261202T110000',
+    ).replaceFirst('SUMMARY:', 'RECURRENCE-ID:20261001T100000\nSUMMARY:');
+    next = CalendarFetchResult(
+      statusCode: 200,
+      body: _calendar(series + moved),
+    );
+    final source = await service.addSource(
+      label: 'Work',
+      url: Uri.parse('https://example.com/team.ics'),
+    );
+    expect(source.lastSuccess, isNotNull);
+    final rows = await service.occurrencesBetween(
+      DateTime(2026, 12, 2),
+      DateTime(2026, 12, 2),
+    );
+    expect(rows.map((e) => e.title), contains('moved'));
+  });
+  test(
+    'fall transition honors EXDATE in source zone and preserves UTC series',
+    () async {
+      final clock = AppClock.now;
+      addTearDown(() => AppClock.now = clock);
+      AppClock.now = () => DateTime(2026, 10, 20);
+      final local =
+          _event(
+                uid: 'zone',
+                summary: 'local',
+                start: '20261026T090000',
+                rrule: 'FREQ=WEEKLY;COUNT=3',
+              )
+              .replaceFirst('DTSTART:', 'DTSTART;TZID=America/New_York:')
+              .replaceFirst(
+                'END:VEVENT',
+                'EXDATE;TZID=America/New_York:20261102T090000\nEND:VEVENT',
+              );
+      final utc = _event(
+        uid: 'utc',
+        summary: 'utc',
+        start: '20261026T150000Z',
+        rrule: 'FREQ=WEEKLY;COUNT=3',
+      );
+      next = CalendarFetchResult(statusCode: 200, body: _calendar(local + utc));
+      final source = await service.addSource(
+        label: 'Work',
+        url: Uri.parse('https://example.com/team.ics'),
+      );
+      expect(source.lastSuccess, isNotNull);
+      final rows = await service.occurrencesBetween(
+        DateTime(2026, 10, 24),
+        DateTime(2026, 11, 18),
+      );
+      expect(
+        rows.where((e) => e.title == 'local').map((e) => e.start!.toUtc()),
+        [DateTime.utc(2026, 10, 26, 13), DateTime.utc(2026, 11, 9, 14)],
+      );
+      expect(
+        rows.where((e) => e.title == 'utc').map((e) => e.start!.toUtc().hour),
+        [15, 15, 15],
+      );
+    },
+  );
+  test('New York weekly meeting stays 09 local across DST', () async {
+    final clock = AppClock.now;
+    addTearDown(() => AppClock.now = clock);
+    AppClock.now = () => DateTime(2026, 3, 1);
+    final series = _event(
+      uid: 'zone',
+      summary: 'series',
+      start: '20260302T090000',
+      rrule: 'FREQ=WEEKLY',
+    ).replaceFirst('DTSTART:', 'DTSTART;TZID=America/New_York:');
+    next = CalendarFetchResult(statusCode: 200, body: _calendar(series));
+    final source = await service.addSource(
+      label: 'Work',
+      url: Uri.parse('https://example.com/team.ics'),
+    );
+    expect(source.lastSuccess, isNotNull);
+    final rows = await service.occurrencesBetween(
+      DateTime(2026, 3, 1),
+      DateTime(2026, 3, 10),
+    );
+    expect(rows.map((e) => e.start!.toUtc()).toList(), [
+      DateTime.utc(2026, 3, 2, 14),
+      DateTime.utc(2026, 3, 9, 13),
+    ]);
+  });
 }

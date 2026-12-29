@@ -291,7 +291,9 @@ void main() {
       );
 
       final compiled = definition.compile();
-      expect(compiled.whereSql, 'due_date >= ? AND due_date < ?');
+      expect(compiled.whereSql, contains('due_date_key'));
+      expect(compiled.whereSql, contains('>= ? AND '));
+      expect(compiled.whereSql, endsWith('< ?'));
       expect(compiled.variables.map((v) => v.value), [
         DateTime(2026, 5, 20),
         DateTime(2026, 5, 21),
@@ -314,7 +316,11 @@ void main() {
 
       expect(
         definition.compile().orderBySql,
-        ' ORDER BY due_date ASC, priority DESC',
+        allOf(
+          startsWith(' ORDER BY '),
+          contains('due_date_key'),
+          endsWith(' ASC, priority DESC'),
+        ),
       );
     });
 
@@ -375,6 +381,44 @@ void main() {
       expect(await run('100%'), ['100% done']);
       expect(await run('under_'), ['under_score']);
     });
+
+    test(
+      'smart views use civil deadlines across both directions of travel',
+      () async {
+        await db.addTodoItem(
+          'east',
+          DateTime(2026, 5, 19, 22),
+          dueKind: 'date_only',
+          dueDateKey: '2026-05-20',
+        );
+        await db.addTodoItem(
+          'west',
+          DateTime(2026, 5, 21, 1),
+          dueKind: 'date_only',
+          dueDateKey: '2026-05-20',
+        );
+        await db.addTodoItem(
+          'timed',
+          DateTime(2026, 5, 19, 23),
+          dueKind: 'instant',
+        );
+        Future<List<String>> titles(String view) async {
+          final compiled = SavedFilterDefinition.builtIn(
+            view,
+          ).compile(now: DateTime(2026, 5, 20, 12));
+          final rows = await db
+              .customSelect(
+                'SELECT title FROM todo_items WHERE ${compiled.whereSql}',
+                variables: compiled.variables,
+              )
+              .get();
+          return rows.map((row) => row.read<String>('title')).toList();
+        }
+
+        expect(await titles('today'), unorderedEquals(['east', 'west']));
+        expect(await titles('overdue'), ['timed']);
+      },
+    );
 
     test('a compiled date range uses Drift datetime parameters', () async {
       await db.addTodoItem('today', DateTime(2026, 5, 20, 9));

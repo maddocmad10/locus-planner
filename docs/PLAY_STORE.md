@@ -7,8 +7,9 @@ to feed providers chosen by the user. Export, diagnostic sharing and the
 support link let users choose where to transmit files or information.
 Verify the developer account's closed-test requirements in Play Console.
 
-This is the operational checklist for the Android companion. Locus is
-offline-only: no planner data is sent to any service, and there is no account.
+The Android companion works offline without a Locus account. Users can pair
+with a Windows computer and transfer planner records and attachments over the
+local network. They can also choose to share files with other apps.
 
 ## App identity and signing
 
@@ -73,9 +74,9 @@ public HTTPS URL before submitting:
   OS-protected store or are exported only by the user.
 - Optional update checks, if ever added, fetch version metadata only.
 
-Data safety form: no user data is collected or shared by the app with third
-parties. Declare local data handling accurately; do not claim network
-transmission that does not exist.
+Review Data safety answers against the shipped app. Include the user-selected
+LAN transfers, optional photo capture, exports and support actions in the
+privacy review. Confirm the actual declarations in Play Console.
 
 ## Store listing
 
@@ -94,7 +95,7 @@ transmission that does not exist.
 | `USE_EXACT_ALARM` | On-time local reminders for calendar/task events. |
 | `SCHEDULE_EXACT_ALARM` (≤ API 32) | Same feature on Android 12/12L. |
 | `RECEIVE_BOOT_COMPLETED` | Re-arm stored reminders after a reboot. |
-| Camera (optional) | QR pairing only; manual pairing works without it. |
+| Camera (optional) | QR pairing and taking attachment photos. Manual pairing works without it. |
 
 ## Pre-launch checks
 

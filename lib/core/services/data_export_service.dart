@@ -2,21 +2,22 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:drift/drift.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:intl/intl.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path/path.dart' as p;
-import 'package:drift/drift.dart';
 
 import '../db/app_database.dart';
 import '../domain/project_status.dart';
-import '../security/atomic_file.dart';
 import '../planning/saved_filter.dart';
+import '../security/atomic_file.dart';
 import '../security/database_bootstrap.dart';
 import '../security/database_lifecycle_lock.dart';
 import '../security/database_paths.dart';
 import '../security/database_security_options.dart';
 import '../utils/completion_slot.dart';
+import 'attachments/attachment_types.dart';
 import 'backup_encryption_service.dart';
 import 'crypto/encrypted_envelope.dart';
 import 'crypto/key_derivation.dart';
@@ -1212,6 +1213,9 @@ class DataExportService {
           name is! String ||
           name.trim().isEmpty ||
           name.length > 200 ||
+          AttachmentRules.hasBlockedExtension(
+            AttachmentRules.sanitizeDisplayName(name),
+          ) ||
           mime is! String ||
           mime.trim().isEmpty ||
           mime.length > 120 ||

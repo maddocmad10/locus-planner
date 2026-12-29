@@ -24,8 +24,13 @@ what stays in plain form.
   credential store. With a current managed recovery key, its passphrase can
   authorize a new PIN. The replacement PIN must be entered before access.
 - The background timeout also applies while a picker or QR scanner is open.
-- Android hides widget event titles while the lock is enabled, including
-  previously cached previews.
+- Android hides widget and reminder titles when app lock is enabled, including
+  queued reminders. Incoming shares remain staged until the planner unlocks.
+  Create a managed recovery key from Sync to enable damaged-PIN recovery.
+  A separate recovery package protects against losing the device.
+- Windows stores each migrated PIN and attachment credential in a separate
+  DPAPI-protected file with a presence marker. An unavailable protected record
+  blocks access. Existing sealed attachments require their original key.
 - On Android, `FLAG_SECURE` is set while the lock is enabled, so the recent-apps
   thumbnail and screenshots do not show planner content. The lock overlay is
   installed above the Navigator, so dialogs and pushed routes are covered too.
@@ -56,6 +61,10 @@ what stays in plain form.
 - Deleting old unencrypted backups only removes `auto_*`, `manual_*` and
   `pre_import_*` `.json` files; `.locusbackup` files are left alone.
 
+Automatic and pre-import recovery backups require the configured encryption
+policy even on legacy plaintext installations. Raw restore clears independent
+backup destinations and verification history. Confirm the destination again.
+
 ## Local attachments
 
 Attachment **metadata** is ordinary database rows (`attachments`): the
@@ -83,12 +92,13 @@ attachments/tmp/                partial imports and open copies
 - Android cloud backup and device transfer exclude `attachments/`, for the same
   reason as the database: the key does not travel.
 - Metadata and supported blobs sync to a paired desktop. The logical backup
-  (`format_version` 4) carries attachment metadata
+  (`format_version` 5) carries attachment metadata
   with `attachments_included: false` and never carries bytes.
 - Import treats every file as untrusted input: names are sanitized, MIME is
   sniffed from magic bytes, executable/script extensions are refused, images
-  are decoded in a worker isolate with a 50-megapixel cap, EXIF (including GPS)
-  is stripped by default, and SVG/HTML are never rendered in-app.
+  are checked against a cumulative 50-megapixel budget before frame decoding.
+  Derived previews and newly processed photos have metadata removed. Keeping
+  originals preserves embedded GPS data. Older files are not rewritten, and SVG/HTML are never rendered in-app.
 - Nothing is auto-opened. A user tap decrypts a copy into the temporary folder
   and hands it to the operating system; the copy is removed at exit and at the
   next startup. On Android the copy is exposed only through a non-exported
@@ -97,7 +107,11 @@ attachments/tmp/                partial imports and open copies
   are plaintext inside that authenticated connection; each device seals them at
   rest with its own key. Uploads require `Content-Length`, are capped at 25 MB,
   are hashed before commit and are limited in concurrency. Downloads support
-  single Range requests and are hash-verified by the receiver.
+  single Range requests and are hash-verified by the receiver. Android retries
+  use a bounded in-memory buffer. An automatic transfer failure requires attention.
+- Raw recovery includes files referenced by the database snapshot. Previous
+  attachment keys are retained in protected quarantine slots until the
+  corresponding quarantine is explicitly deleted.
 - `.locusarchive` files use a chunked AES-256-GCM envelope: PBKDF2-HMAC-SHA256
   with NFC-normalized passphrases, a random salt and nonce base, and 64 KiB
   authenticated chunks. The header, chunk counter and final-chunk flag are

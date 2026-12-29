@@ -8,9 +8,12 @@ import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:locus_planner/core/db/app_database.dart';
 import 'package:locus_planner/core/services/attachments/attachment_crypto.dart';
+import 'package:locus_planner/core/services/attachments/attachment_service.dart';
 import 'package:locus_planner/core/services/attachments/attachment_store.dart';
 import 'package:locus_planner/core/services/lan_sync_server.dart';
 import 'package:locus_planner/core/services/sync_tls.dart';
+
+import 'package:locus_planner/core/utils/app_clock.dart';
 
 import 'helpers/test_tls_identity.dart';
 
@@ -167,6 +170,36 @@ void main() {
     );
     expect(rangeBody, bytes.sublist(6, 16));
   });
+
+  test(
+    'an upload interrupted before linking survives restart then expires',
+    () async {
+      final bytes = utf8.encode('pending link');
+      final hash = sha256.convert(bytes).toString();
+      final put = await client.openUrl(
+        'PUT',
+        base.resolve('/api/v1/blobs/$hash'),
+      );
+      put.headers
+        ..contentType = ContentType.binary
+        ..contentLength = bytes.length
+        ..set(HttpHeaders.authorizationHeader, 'Bearer $token');
+      put.add(bytes);
+      final response = await put.close();
+      await response.drain<void>();
+      expect(response.statusCode, HttpStatus.ok);
+      final clock = AppClock.now;
+      addTearDown(() => AppClock.now = clock);
+      final service = AttachmentService(database, store);
+      AppClock.now = () => clock().add(const Duration(hours: 2));
+      await service.initialize();
+      expect(await store.readBytes(hash), bytes);
+      AppClock.now = () => clock().add(const Duration(days: 8));
+      await service.initialize();
+      expect(await store.hasBlob(hash), isFalse);
+      expect(await database.select(database.attachmentBlobs).get(), isEmpty);
+    },
+  );
 
   test('an upload whose hash does not match is rejected', () async {
     final bytes = Uint8List.fromList(utf8.encode('actual bytes'));

@@ -163,8 +163,9 @@ The desktop server advertises `attachments-v1` and `maxBlobBytes` through
 
 The phone client checks the capability advert before doing any file work. It
 uploads local blobs the desktop lacks, then pushes metadata, pulls metadata and
-finally downloads blobs referenced by live rows. Downloads resume from a partial
-file with a Range request, verify the plaintext hash, regenerate a 256 px
+finally downloads blobs referenced by live rows. Downloads use a bounded memory buffer and can
+resume once within a transfer using a Range request. They verify the plaintext
+hash, regenerate a 256 px
 thumbnail for images, and record `present` / `failed` in `attachment_blobs`.
 `Settings > Security > Attachments` offers **Auto** (files and images up to
 2 MB), **All** and **Manual**. A 500 MB LRU cap evicts non-pinned blobs; pinned

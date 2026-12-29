@@ -105,7 +105,7 @@ Future<void> _seedDatabase(
       'CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)',
     );
     db.execute(
-      "INSERT INTO app_settings VALUES ('sync.server.enabled','1'), ('sync.server.paired_clients','[1]'), ('sync.epoch','old')",
+      "INSERT INTO app_settings VALUES ('sync.server.enabled','1'), ('sync.server.paired_clients','[1]'), ('sync.epoch','old'), ('backup.independent_directory','synthetic-old-path')",
     );
     db.execute("CREATE TABLE sync_outbox(id INTEGER PRIMARY KEY)");
     db.execute("INSERT INTO sync_outbox VALUES (1)");
@@ -898,6 +898,82 @@ void main() {
       expect(opened.attachmentKey, attachKey);
     });
 
+    test('a package excludes unreferenced blobs retained for undo', () async {
+      if (!supported) return;
+      final db = SqliteRuntime.open(paths.databaseFile.path);
+      try {
+        SqliteCipherRuntime.applyKey(
+          db,
+          CipherProfiles.active,
+          activeKey.bytes,
+        );
+        db.execute('DELETE FROM attachments');
+      } finally {
+        db.dispose();
+      }
+      final result = await createPackage();
+      expect(result.manifest.attachmentFileCount, 0);
+    });
+
+    test(
+      'cross-install restore protects the previous attachment key and excludes temp files',
+      () async {
+        if (!supported) return;
+        final result = await createPackage();
+        final clean = await Directory.systemTemp.createTemp('locus-existing-');
+        addTearDown(() async {
+          DatabaseRuntimeContext.current = null;
+          DatabaseSecurity.reset();
+          if (await clean.exists()) await clean.delete(recursive: true);
+        });
+        final cleanKeys = InMemoryDatabaseKeyStore();
+        final cleanAttachments = InMemoryAttachmentKeyStore();
+        final cleanPaths = await _newEncryptedInstall(clean, cleanKeys);
+        final oldKey = Uint8List.fromList(List.filled(32, 99));
+        await cleanAttachments.write(oldKey);
+        await _seedDatabase(
+          cleanPaths,
+          (await cleanKeys.listVersions()).single,
+          oldKey,
+          Uint8List.fromList(utf8.encode('previous')),
+        );
+        final temp = File(
+          p.join(
+            cleanPaths.dataDirectory.path,
+            'attachments',
+            'tmp',
+            'view.txt',
+          ),
+        );
+        await temp.create(recursive: true);
+        final journal = await const RecoveryRestoreService().stage(
+          paths: cleanPaths,
+          package: result.file,
+          passphrase: _passphrase,
+          keyStore: cleanKeys,
+          attachmentKeyStore: cleanAttachments,
+        );
+        await const RecoveryRestoreService().applyStagedLocked(
+          paths: cleanPaths,
+          keyStore: cleanKeys,
+          attachmentKeyStore: cleanAttachments,
+        );
+        expect(
+          await cleanAttachments.readPreserved(
+            p.basename(journal.quarantineDirectory),
+          ),
+          oldKey,
+        );
+        expect(await cleanAttachments.read(), attachKey);
+        expect(
+          await Directory(
+            journal.quarantineDirectory,
+          ).list(recursive: true).any((f) => p.basename(f.path) == 'view.txt'),
+          isFalse,
+        );
+      },
+    );
+
     test(
       'a clean install applies the staged package and reads the blobs',
       () async {
@@ -947,6 +1023,12 @@ void main() {
           expect(db.select('SELECT value FROM probe').single['value'], 'alpha');
           final identity = DatabaseIdentityStore.read(db);
           expect(identity!.databaseId, metadata.databaseId);
+          expect(
+            db.select(
+              "SELECT value FROM app_settings WHERE key='backup.independent_directory'",
+            ),
+            isEmpty,
+          );
         } finally {
           db.dispose();
         }

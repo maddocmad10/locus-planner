@@ -19,17 +19,46 @@ import 'package:locus_planner/core/services/notification_service.dart';
 import 'package:locus_planner/core/services/sync_receipt_store.dart';
 import 'package:locus_planner/core/utils/app_clock.dart';
 import 'package:locus_planner/core/utils/recurrence_spec.dart';
+import 'package:locus_planner/features/app_lock/providers/app_lock_controller.dart';
 import 'package:locus_planner/features/diary/data/diary_repository.dart';
 import 'package:locus_planner/features/events/presentation/events_page.dart';
 import 'package:locus_planner/core/widgets/quick_add_preview.dart';
 import 'package:locus_planner/features/mobile/data/mobile_reminder_service.dart';
 import 'package:locus_planner/features/mobile/data/mobile_sync_client.dart';
 import 'package:locus_planner/features/mobile/data/mobile_sync_status.dart';
+import 'package:locus_planner/features/mobile/data/share_intake_service.dart';
 import 'package:locus_planner/features/mobile/mobile_app.dart';
 import 'package:locus_planner/features/onboarding/presentation/backup_setup_card.dart';
 
 import 'helpers/fake_reminder_platform.dart';
 import 'helpers/memory_app_lock_store.dart';
+
+class _StagedShare extends Fake implements ShareIntakeService {
+  int reads = 0;
+  final completed = <String>[];
+  @override
+  Stream<List<ShareIntake>> get pendingIntakes => const Stream.empty();
+  @override
+  Future<List<ShareIntake>> takeIntakes() async {
+    reads++;
+    return completed.isEmpty
+        ? const [
+            ShareIntake(
+              id: 'staged',
+              title: 'Shared text',
+              text: 'For later',
+              files: [],
+              rejected: [],
+            ),
+          ]
+        : const [];
+  }
+
+  @override
+  Future<void> complete(String intakeId) async {
+    completed.add(intakeId);
+  }
+}
 
 class _FakeAttachmentStore extends Fake implements AttachmentStore {
   @override
@@ -79,6 +108,56 @@ void main() {
     // Initialize the in-memory database before the widget subscribes to streams.
     await db.customSelect('SELECT 1').get();
   });
+
+  testWidgets(
+    'a locked app leaves shares staged until unlock and imports once',
+    (tester) async {
+      final lock = testAppLockService();
+      await lock.enable('2468');
+      final shares = _StagedShare();
+      try {
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              databaseProvider.overrideWithValue(db),
+              appLockServiceProvider.overrideWithValue(lock),
+              shareIntakeServiceProvider.overrideWithValue(shares),
+              attachmentServiceProvider.overrideWith(
+                (ref) async => AttachmentService(db, _FakeAttachmentStore()),
+              ),
+              mobileSyncClientProvider.overrideWith(
+                (ref) => _FakeMobileSyncClient(db),
+              ),
+            ],
+            child: const LocusMobileApp(),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        final container = ProviderScope.containerOf(
+          tester.element(find.byType(LocusMobileApp)),
+          listen: false,
+        );
+        expect(
+          container.read(appLockControllerProvider).requireValue.locked,
+          isTrue,
+        );
+        expect(shares.reads, 0);
+        expect(await db.getTodoItem('staged'), isNull);
+        await container.read(appLockControllerProvider.notifier).unlock('2468');
+        for (var i = 0; i < 8; i++) {
+          await tester.pump(const Duration(milliseconds: 50));
+        }
+        expect(shares.completed, ['staged']);
+        expect((await db.select(db.todoItems).get()).single.id, 'staged');
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 1));
+        await db.close();
+      }
+    },
+  );
 
   testWidgets('mobile app renders its shell and navigation', (tester) async {
     try {

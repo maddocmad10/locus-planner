@@ -144,6 +144,8 @@ class TaskRepository {
     String? dueKind,
     String? dueDateKey,
     String? undatedGeneration,
+    bool dueEdited = false,
+    bool reminderEdited = false,
   }) async {
     final cycle = await _db.wouldCreateTodoCycle(id, parentId);
     if (cycle) {
@@ -158,30 +160,38 @@ class TaskRepository {
         dueDateKey == null &&
         recurrenceSpec != null &&
         recurrenceSpec.isNotEmpty;
-    final kind =
-        dueKind ??
-        (keepsUndatedSeries
-            ? CompletionSlot.undated
-            : dueDate == null && recurrenceSpec == null && existing != null
-            ? existing.dueKind
-            : dueDate == null && recurrenceSpec != null
-            ? CompletionSlot.undated
-            : CompletionSlot.inferKind(dueDate));
-    final dateKey =
-        dueDateKey ??
-        (kind == CompletionSlot.dateOnly && dueDate != null
-            ? CompletionSlot.civilDateKeyFromFields(dueDate)
-            : null);
-    final storedDue = CompletionSlot.dueFor(
-      kind: kind,
-      due: dueDate,
-      dateKey: dateKey,
-    );
-    final generation =
-        undatedGeneration ??
-        (kind == CompletionSlot.undated
-            ? existing?.undatedGeneration ?? CompletionSlot.newGeneration()
-            : null);
+    final preserveDue =
+        !dueEdited &&
+        existing != null &&
+        dueKind == null &&
+        dueDateKey == null &&
+        (dueDate == existing.dueDate || dueDate == existing.effectiveDueDate) &&
+        (existing.dueKind != CompletionSlot.undated ||
+            existing.recurrenceSpec == recurrenceSpec);
+    final kind = preserveDue
+        ? existing.dueKind
+        : dueKind ??
+              (keepsUndatedSeries && !dueEdited
+                  ? CompletionSlot.undated
+                  : dueDate == null && recurrenceSpec != null
+                  ? CompletionSlot.undated
+                  : CompletionSlot.inferKind(dueDate));
+    final dateKey = preserveDue
+        ? existing.dueDateKey
+        : dueDateKey ??
+              (kind == CompletionSlot.dateOnly && dueDate != null
+                  ? CompletionSlot.civilDateKeyFromFields(dueDate)
+                  : null);
+    final storedDue = preserveDue
+        ? existing.dueDate
+        : CompletionSlot.dueFor(kind: kind, due: dueDate, dateKey: dateKey);
+    final generation = preserveDue
+        ? existing.undatedGeneration
+        : undatedGeneration ??
+              (kind == CompletionSlot.undated
+                  ? existing?.undatedGeneration ??
+                        CompletionSlot.newGeneration()
+                  : null);
     await _db.updateTodoItem(
       id: id,
       title: title,
@@ -196,6 +206,9 @@ class TaskRepository {
       parentId: parentId,
       projectId: projectId,
       reminderAt: reminderAt,
+      floatingReminder: reminderEdited
+          ? Value(FloatingTime.capture(reminderAt))
+          : const Value.absent(),
       dueKind: kind,
       dueDateKey: dateKey,
       undatedGeneration: generation,
@@ -275,7 +288,9 @@ class TaskRepository {
           : DateTime.parse(
               '${FloatingTime.civil(nextDue.toLocal())}Z',
             ).difference(
-              DateTime.parse('${FloatingTime.civil(task.dueDate!.toLocal())}Z'),
+              DateTime.parse(
+                '${FloatingTime.civil(task.effectiveDueDate!.toLocal())}Z',
+              ),
             );
       final civil = DateTime.parse('${civilReminder}Z').add(civilShift);
       reminderAt = FloatingTime.localFromCivil(FloatingTime.civil(civil));

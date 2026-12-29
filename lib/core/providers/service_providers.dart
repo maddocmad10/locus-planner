@@ -29,19 +29,21 @@ import '../services/window_service.dart';
 /// Shared by the attachment UI and the LAN sync server so blobs received over
 /// the LAN land in the same content-addressed store the UI reads.
 final attachmentStoreProvider = FutureProvider<AttachmentStore>((ref) async {
-  final key = await SecureAttachmentKeyStore().loadOrCreate();
+  final db = ref.watch(databaseProvider);
   final root =
       DatabaseRuntimeContext.current?.paths.dataDirectory ??
       await DatabasePathsResolver.secureDataDirectory();
+  final key = await SecureAttachmentKeyStore(root: root).loadOrCreate();
   final store = AttachmentStore(root: root, crypto: AttachmentCrypto(key));
-  await store.ensureLayout();
+  // Publish the store only after recovery and cleanup. An early sync must not
+  // race the startup sweep or lose an in-flight temporary file.
+  await AttachmentService(db, store).initialize();
   ref.onDispose(() {
     unawaited(store.clearOpenCopies());
   });
   return store;
 });
 
-/// Loads the attachment service. This is a [FutureProvider] because secure
 /// Attachment counts per parent, used for the paperclip badge.
 typedef AttachmentCounts = ({Map<String, int> todos, Map<String, int> events});
 
@@ -63,18 +65,16 @@ final attachmentCountsProvider = StreamProvider<AttachmentCounts>((ref) {
   });
 });
 
-/// storage is asynchronous. Only attachment-aware widgets await it.
+/// The store has already completed initialization before UI or sync access.
 final attachmentServiceProvider = FutureProvider<AttachmentService>((
   ref,
 ) async {
   final store = await ref.watch(attachmentStoreProvider.future);
-  final service = AttachmentService(
+  return AttachmentService(
     ref.watch(databaseProvider),
     store,
     undo: ref.watch(undoServiceProvider),
   );
-  await service.initialize();
-  return service;
 });
 
 /// Reads the content-free native Android reminder buffer for diagnostics.

@@ -1,11 +1,11 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:path/path.dart' as p;
 
 import 'atomic_file.dart';
 import 'database_paths.dart';
+import 'protected_credentials.dart';
 import 'windows_dpapi_store.dart';
 
 /// Where the optional automatic-backup passphrase lives.
@@ -30,7 +30,7 @@ class SecureBackupPassphraseStore implements BackupPassphraseStore {
   const SecureBackupPassphraseStore();
 
   static const _key = 'locus.backup.passphrase';
-  static const _storage = FlutterSecureStorage();
+  static const _storage = ProtectedCredentials();
 
   @override
   Future<String?> read() => _storage.read(key: _key);

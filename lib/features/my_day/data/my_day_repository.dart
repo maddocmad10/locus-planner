@@ -270,7 +270,7 @@ class MyDayRepository {
             source: PlannedTaskSource.todo,
             alreadyPlanned: plannedTodoIds.contains(task.id),
             priority: task.priority,
-            dueDate: task.dueDate,
+            dueDate: task.effectiveDueDate,
             projectId: task.projectId,
             projectName: projectNames[task.projectId],
           ),
@@ -327,7 +327,7 @@ class MyDayRepository {
           source: PlannedTaskSource.todo,
           reason: reason,
           priority: task.priority,
-          dueDate: task.dueDate,
+          dueDate: task.effectiveDueDate,
           projectId: task.projectId,
           projectName: projectNames[task.projectId],
         ),
@@ -378,7 +378,7 @@ class MyDayRepository {
           'CASE WHEN i.todo_item_id IS NOT NULL '
           'THEN t.completed ELSE pt.completed END AS completed, '
           'COALESCE(t.priority, 0) AS priority, '
-          't.due_date AS due_date, '
+          't.due_date AS due_date, t.due_kind, t.due_date_key, '
           'COALESCE(t.project_id, pt.project_id) AS project_id, '
           'EXISTS( '
           '  SELECT 1 FROM todo_completions c '
@@ -418,7 +418,11 @@ class MyDayRepository {
           sortOrder: row.read<int>('sort_order'),
           priority: row.read<int>('priority'),
           plannedMinutes: row.readNullable<int>('planned_minutes'),
-          dueDate: row.readNullable<DateTime>('due_date'),
+          dueDate: TodoDeadline.resolve(
+            row.readNullable<DateTime>('due_date'),
+            row.readNullable<String>('due_kind'),
+            row.readNullable<String>('due_date_key'),
+          ),
           projectId: projectId,
           projectName: projectNames[projectId],
         ),
@@ -428,7 +432,7 @@ class MyDayRepository {
   }
 
   SuggestedReason? _reasonForTodo(TodoItem task, DateTime day) {
-    final due = task.dueDate;
+    final due = task.effectiveDueDate;
     if (due != null) {
       final days = DayMath.calendarDaysBetween(day, due);
       if (days < 0) return SuggestedReason.overdue;

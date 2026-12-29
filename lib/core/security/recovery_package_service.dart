@@ -130,7 +130,7 @@ class RecoveryPackageService {
       final attachmentPlan = includeAttachments
           ? await _collectAttachments(
               paths: paths,
-              metadata: metadata,
+              snapshot: snapshot,
               dek: dek,
               profile: profile,
               store: attachmentKeyStore,
@@ -481,19 +481,17 @@ class RecoveryPackageService {
 
   Future<_AttachmentPlan> _collectAttachments({
     required DatabasePaths paths,
-    required DatabaseMetadata metadata,
+    required File snapshot,
     required Uint8List dek,
     required CipherProfile profile,
     required AttachmentKeyStore store,
   }) async {
-    final db = SqliteRuntime.open(paths.databaseFile.path);
+    // Keep the inventory consistent with the exact committed snapshot.
+    final db = SqliteRuntime.open(snapshot.path);
     final hashes = <String>{};
     try {
       SqliteCipherRuntime.applyKey(db, profile, dek);
-      for (final row in db.select(
-        'SELECT sha256 FROM attachments '
-        'UNION SELECT sha256 FROM attachment_blobs WHERE state = \'present\'',
-      )) {
+      for (final row in db.select('SELECT DISTINCT sha256 FROM attachments')) {
         final value = row['sha256'];
         if (value is String && RegExp(r'^[0-9a-f]{64}$').hasMatch(value)) {
           hashes.add(value);

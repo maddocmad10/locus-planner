@@ -396,6 +396,11 @@ class _EventsPageState extends ConsumerState<EventsPage> {
                       context,
                       () async {
                         if (isEditing) {
+                          final startEdited =
+                              allDay != existingEvent.allDay ||
+                              !DateUtils.isSameDay(selectedDate, eventStart) ||
+                              selectedTime !=
+                                  TimeOfDay.fromDateTime(eventStart);
                           await repo.update(
                             existingEvent.copyWith(
                               title: titleController.text.trim(),
@@ -405,16 +410,9 @@ class _EventsPageState extends ConsumerState<EventsPage> {
                               descriptionFormat: description.isEmpty
                                   ? 'plain'
                                   : descriptionFormat,
-                              startTime:
-                                  allDay == existingEvent.allDay &&
-                                      DateUtils.isSameDay(
-                                        selectedDate,
-                                        eventStart,
-                                      ) &&
-                                      selectedTime ==
-                                          TimeOfDay.fromDateTime(eventStart)
-                                  ? existingEvent.startTime
-                                  : eventDateTime,
+                              startTime: startEdited
+                                  ? eventDateTime
+                                  : existingEvent.startTime,
                               category: selectedCategory,
                               hasReminder: hasReminder,
                               reminderMinutes: reminderMinutes,
@@ -422,6 +420,7 @@ class _EventsPageState extends ConsumerState<EventsPage> {
                               recurrenceSpec: drift.Value(spec),
                               allDay: allDay,
                             ),
+                            startEdited: startEdited,
                           );
                         } else {
                           await repo.create(

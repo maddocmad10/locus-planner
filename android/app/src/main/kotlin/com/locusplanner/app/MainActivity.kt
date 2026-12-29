@@ -241,6 +241,7 @@ class MainActivity : FlutterActivity() {
                 TodayWidgetProvider.refreshAll(applicationContext)
                 if (secure) {
                     window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    Reminders.redactQueuedTitles(applicationContext)
                 } else {
                     window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
                 }

@@ -130,8 +130,8 @@ class _TasksScreen extends ConsumerWidget {
             : task.notes!,
       if (task.startDate != null)
         'Starts ${DateFormat.yMMMd().format(task.startDate!)}',
-      if (task.dueDate != null)
-        'Due ${DateFormat.yMMMd().format(task.dueDate!)}',
+      if (task.effectiveDueDate != null)
+        'Due ${DateFormat.yMMMd().format(task.effectiveDueDate!)}',
       if (!TaskSchedule.isScheduled(task)) 'Unscheduled',
       if (TaskSchedule.reminderTime(task) case final reminder?)
         'Reminder ${DateFormat('MMM d · HH:mm').format(reminder)}',

@@ -177,7 +177,7 @@ class TodayWidgetService {
     }
 
     final dueTasks = tasks.where((task) {
-      final due = task.dueDate;
+      final due = task.effectiveDueDate;
       return !task.completed &&
           due != null &&
           DayMath.calendarDaysBetween(day, due) == 0;

@@ -109,7 +109,9 @@ class _TasksPageState extends ConsumerState<TasksPage> {
     if (!mounted) return;
     final parentId = existing?.parentId ?? parent?.id;
     var startDate = existing?.startDate;
-    DateTime? dueDate = existing?.dueDate ?? initialDueDate;
+    DateTime? dueDate = existing?.effectiveDueDate ?? initialDueDate;
+    var dueEdited = false;
+    var reminderEdited = false;
     DateTime? reminderAt = existing == null
         ? null
         : TaskSchedule.reminderTime(existing);
@@ -153,6 +155,7 @@ class _TasksPageState extends ConsumerState<TasksPage> {
                 if (start) {
                   startDate = picked;
                 } else {
+                  dueEdited = true;
                   dueDate = picked;
                 }
               });
@@ -175,6 +178,7 @@ class _TasksPageState extends ConsumerState<TasksPage> {
               );
               final time = pickedTime ?? TimeOfDay.fromDateTime(initial);
               setDialogState(() {
+                reminderEdited = true;
                 reminderAt = DateTime(
                   pickedDate.year,
                   pickedDate.month,
@@ -186,6 +190,8 @@ class _TasksPageState extends ConsumerState<TasksPage> {
             }
 
             Future<bool> save() => _saveTask(
+              dueEdited: dueEdited,
+              reminderEdited: reminderEdited,
               ctx,
               existing: existing,
               title: titleController.text.trim(),
@@ -393,7 +399,10 @@ class _TasksPageState extends ConsumerState<TasksPage> {
                         label: 'Due date',
                         value: dueDate,
                         onPick: () => pickDate(start: false),
-                        onClear: () => setDialogState(() => dueDate = null),
+                        onClear: () => setDialogState(() {
+                          dueEdited = true;
+                          dueDate = null;
+                        }),
                         helper: Recurrence.isRecurring(recurrenceRule)
                             ? 'A due date is required for repeats'
                             : null,
@@ -402,7 +411,10 @@ class _TasksPageState extends ConsumerState<TasksPage> {
                       _ReminderField(
                         value: reminderAt,
                         onPick: pickReminder,
-                        onClear: () => setDialogState(() => reminderAt = null),
+                        onClear: () => setDialogState(() {
+                          reminderEdited = true;
+                          reminderAt = null;
+                        }),
                       ),
                       if (projects.isNotEmpty) ...[
                         const SizedBox(height: 8),
@@ -477,6 +489,8 @@ class _TasksPageState extends ConsumerState<TasksPage> {
     required String? parentId,
     required String? projectId,
     required DateTime? reminderAt,
+    required bool dueEdited,
+    required bool reminderEdited,
     DateTime? planForDay,
   }) async {
     if (Recurrence.isRecurring(recurrenceRule) &&
@@ -529,6 +543,8 @@ class _TasksPageState extends ConsumerState<TasksPage> {
       context,
       () => repository.update(
         id: existing.id,
+        dueEdited: dueEdited,
+        reminderEdited: reminderEdited,
         title: title,
         notes: normalizedNotes,
         notesFormat: notesFormat,
@@ -1048,9 +1064,9 @@ class _TaskCard extends StatelessWidget {
     final scheduled = TaskSchedule.isScheduled(task);
     final now = AppClock.now();
     final overdue = TaskSchedule.isOverdue(task, now);
-    final dueLabel = task.dueDate == null
+    final dueLabel = task.effectiveDueDate == null
         ? null
-        : 'Due: ${DateFormat('MMM dd, yyyy').format(task.dueDate!)}';
+        : 'Due: ${DateFormat('MMM dd, yyyy').format(task.effectiveDueDate!)}';
     final startLabel = task.startDate == null
         ? null
         : 'Starts: ${DateFormat('MMM dd, yyyy').format(task.startDate!)}';

@@ -27,6 +27,23 @@ class AttachmentService {
   /// orphaned blobs. Safe to call once at startup and in tests.
   Future<void> initialize() async {
     await _store.prepare();
+    // Repair uploads from versions which did not index desktop blobs.
+    final missing = await _db
+        .customSelect(
+          'SELECT DISTINCT a.sha256, a.size_bytes FROM attachments a '
+          'LEFT JOIN attachment_blobs b ON a.sha256=b.sha256 WHERE b.sha256 IS NULL',
+        )
+        .get();
+    for (final row in missing) {
+      final hash = row.read<String>('sha256');
+      if (await _store.hasBlob(hash)) {
+        await _db.customStatement(
+          "INSERT OR IGNORE INTO attachment_blobs (sha256,size_bytes,state) VALUES (?,?,'present')",
+          [hash, row.read<int>('size_bytes')],
+        );
+      }
+    }
+    await refreshOrphans();
     await purgeExpiredOrphans();
     await _sweepUntrackedFiles();
   }
@@ -324,24 +341,31 @@ class AttachmentService {
     final cutoff = AppClock.now()
         .subtract(AttachmentRules.orphanGrace)
         .millisecondsSinceEpoch;
+    const expired =
+        'orphaned_at IS NOT NULL AND orphaned_at < ? '
+        'AND NOT EXISTS (SELECT 1 FROM attachments a WHERE a.sha256 = attachment_blobs.sha256)';
     final rows = await _db
         .customSelect(
-          'SELECT sha256 FROM attachment_blobs '
-          'WHERE orphaned_at IS NOT NULL AND orphaned_at < ?',
+          'SELECT sha256 FROM attachment_blobs WHERE $expired',
           variables: [Variable.withInt(cutoff)],
         )
         .get();
+    var removed = 0;
     for (final row in rows) {
-      await _store.deleteBlob(row.read<String>('sha256'));
+      final hash = row.read<String>('sha256');
+      await _db.transaction(() async {
+        final claimed = await _db.customUpdate(
+          'DELETE FROM attachment_blobs WHERE sha256 = ? AND $expired',
+          variables: [Variable.withString(hash), Variable.withInt(cutoff)],
+          updates: {_db.attachmentBlobs},
+        );
+        if (claimed == 1) {
+          await _store.deleteBlob(hash);
+          removed++;
+        }
+      });
     }
-    if (rows.isNotEmpty) {
-      await _db.customStatement(
-        'DELETE FROM attachment_blobs '
-        'WHERE orphaned_at IS NOT NULL AND orphaned_at < ?',
-        [cutoff],
-      );
-    }
-    return rows.length;
+    return removed;
   }
 
   Future<bool> isOverSoftQuota() async =>
@@ -374,7 +398,11 @@ class AttachmentService {
 
   Future<void> _sweepUntrackedFiles() async {
     final rows = await _db.select(_db.attachmentBlobs).get();
-    final tracked = {for (final row in rows) _store.crypto.fileId(row.sha256)};
+    final links = await _db.select(_db.attachments).get();
+    final tracked = {
+      for (final row in rows) _store.crypto.fileId(row.sha256),
+      for (final row in links) _store.crypto.fileId(row.sha256),
+    };
     final untracked = await _store.untrackedFileIds(tracked);
     final cutoff = AppClock.now().subtract(const Duration(hours: 1));
     for (final path in untracked) {

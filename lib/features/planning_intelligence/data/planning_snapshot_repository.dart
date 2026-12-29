@@ -64,7 +64,7 @@ class PlanningSnapshotRepository {
           title: todo.title,
           completed: todo.completed,
           priority: todo.priority,
-          dueDate: todo.dueDate,
+          dueDate: todo.effectiveDueDate,
           startDate: todo.startDate,
           estimatedMinutes: todo.estimatedMinutes,
           isImportant: todo.isImportant,

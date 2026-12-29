@@ -80,6 +80,16 @@ abstract final class DatabaseBootstrap {
     final paths = await DatabasePathsResolver.resolve(options: options);
     final lock = DatabaseLifecycleLock(paths.lifecycleLockFile);
     final executor = await lock.withLock(DatabaseLockMode.exclusive, () async {
+      // Temporary imports and OS viewing copies must never enter quarantine.
+      final transient = Directory(
+        p.join(paths.dataDirectory.path, 'attachments', 'tmp'),
+      );
+      try {
+        if (await transient.exists()) await transient.delete(recursive: true);
+      } on FileSystemException {
+        // A viewer may still hold a copy. Restore and Start Fresh independently
+        // require successful cleanup before moving the attachments directory.
+      }
       final freshService = const StartFreshService();
       final startedFresh = await freshService.applyIfRequestedLocked(
         paths: paths,

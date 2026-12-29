@@ -164,4 +164,21 @@ void main() {
       expect(await unrelated.exists(), isTrue);
     },
   );
+  test('legacy startup rejects plaintext automatic backup', () async {
+    DatabaseSecurity.configure(
+      DatabaseSecurityOptions.encrypted(keyStore: InMemoryDatabaseKeyStore()),
+    );
+    DatabaseSecurity.setRuntimeEncryption(false);
+    expect(DatabaseSecurity.current.requireEncryptedAutomaticBackups, isTrue);
+    await expectLater(service().buildAutomaticBackup(), throwsStateError);
+    await expectLater(
+      service().writeAutomaticBackup(directory: dir),
+      throwsStateError,
+    );
+    await expectLater(
+      service().writeRecoveryBackup(directory: dir),
+      throwsStateError,
+    );
+    expect(await dir.list().isEmpty, isTrue);
+  });
 }

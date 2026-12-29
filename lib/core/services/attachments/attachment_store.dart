@@ -7,6 +7,7 @@ import 'package:path/path.dart' as p;
 
 import '../../utils/app_clock.dart';
 import 'attachment_crypto.dart';
+import 'attachment_types.dart';
 
 /// Content-addressed, encrypted blob storage on this device.
 ///
@@ -82,15 +83,6 @@ class AttachmentStore {
         '${AppClock.now().microsecondsSinceEpoch}-'
         '${_random.nextInt(1 << 32)}.part';
     return File(p.join(_importDirectory.path, name));
-  }
-
-  /// Stable partial-download file for [sha256Hex]. A resumed Range download
-  /// appends here; `prepare()` deletes the directory at the next startup.
-  Future<File> partialDownloadFile(String sha256Hex) async {
-    await _importDirectory.create(recursive: true);
-    return File(
-      p.join(_importDirectory.path, 'dl-${crypto.fileId(sha256Hex)}.part'),
-    );
   }
 
   File blobFile(String sha256Hex) =>
@@ -176,11 +168,17 @@ class AttachmentStore {
   /// Decrypts a blob into a per-session temporary folder so the OS handler can
   /// open it. The folder is removed at startup and at exit.
   Future<File> materialize(String sha256Hex, String displayName) async {
+    final safeName = AttachmentRules.sanitizeDisplayName(displayName);
+    final bytes = await readBytes(sha256Hex);
+    if (AttachmentMime.isDangerous(AttachmentMime.sniff(bytes), safeName)) {
+      throw const AttachmentImportException(
+        'This attachment cannot be opened safely.',
+      );
+    }
     final session = Directory(p.join(_openDirectory.path, _randomHex(8)));
     await session.create(recursive: true);
-    final safeName = _safeFileComponent(displayName);
     final target = File(p.join(session.path, safeName));
-    await target.writeAsBytes(await readBytes(sha256Hex), flush: true);
+    await target.writeAsBytes(bytes, flush: true);
     return target;
   }
 
@@ -218,12 +216,6 @@ class AttachmentStore {
       buffer.write(_random.nextInt(256).toRadixString(16).padLeft(2, '0'));
     }
     return buffer.toString();
-  }
-
-  static String _safeFileComponent(String value) {
-    final cleaned = value.replaceAll(RegExp(r'[\\/:*?"<>|\x00-\x1F]'), '_');
-    if (cleaned.isEmpty) return 'attachment';
-    return cleaned.length > 100 ? cleaned.substring(0, 100) : cleaned;
   }
 
   static Future<void> _deleteFile(File file) async {

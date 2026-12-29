@@ -3,6 +3,7 @@ import 'package:uuid/uuid.dart';
 
 import '../domain/project_status.dart';
 import '../utils/day_math.dart';
+import '../utils/completion_slot.dart';
 import '../utils/app_clock.dart';
 import '../reminders/floating_time.dart';
 import '../utils/sync_ids.dart';
@@ -19,6 +20,14 @@ export 'database_maintenance.dart'
 part 'app_database.g.dart';
 part 'tables.dart';
 part 'sync_triggers.dart';
+
+extension TodoDeadline on TodoItem {
+  DateTime? get effectiveDueDate => resolve(dueDate, dueKind, dueDateKey);
+  static DateTime? resolve(DateTime? instant, String? kind, String? key) =>
+      kind == CompletionSlot.dateOnly
+      ? CivilDate.tryParse(key)?.localMidnight ?? instant
+      : instant;
+}
 
 // ==================== DATABASE ====================
 

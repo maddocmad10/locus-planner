@@ -148,7 +148,7 @@ class SavedFilterDefinition {
     final orderBy = sort.isEmpty
         ? ''
         : ' ORDER BY ${sort.map((s) {
-            final column = _fieldSpecs(scope)[s.field]!.column;
+            final column = compiler.sortColumn(s.field);
             return s.descending ? '$column DESC' : '$column ASC';
           }).join(', ')}';
     return CompiledFilter(
@@ -442,9 +442,43 @@ class _Compiler {
     }
   }
 
+  // Drift binds Unix seconds. SQLite on some platforms omits the 'utc'
+  // modifier. For each comparison shift the civil midnight by that bound's
+  // local offset so both sides use the same calendar, even across DST.
+  String _deadline(DateTime bound, {bool sorting = false}) {
+    final offset = bound.toLocal().timeZoneOffset.inSeconds;
+    final native = sorting
+        ? "CAST(strftime('%s',due_date_key,'utc') AS INTEGER), "
+        : '';
+    return "(CASE WHEN due_kind = 'date_only' THEN COALESCE("
+        "${native}CAST(strftime('%s',due_date_key) AS INTEGER) - ($offset), due_date) "
+        "ELSE due_date END)";
+  }
+
+  String sortColumn(String field) => field == 'dueDate'
+      ? _deadline(now, sorting: true)
+      : _fieldSpecs(scope)[field]!.column;
+
   String _condition(FilterCondition condition) {
     final spec = _fieldSpecs(scope)[condition.field]!;
     final column = spec.column;
+    String dateColumn(DateTime bound) =>
+        condition.field == 'dueDate' ? _deadline(bound) : column;
+
+    String dateRange(DateTime from, DateTime to) {
+      variables
+        ..add(Variable.withDateTime(from))
+        ..add(Variable.withDateTime(to));
+      return '${dateColumn(from)} >= ? AND ${dateColumn(to)} < ?';
+    }
+
+    String compare(String op) {
+      final parameter = _addValue(spec, condition.value!);
+      final value = variables.last.value;
+      final field = value is DateTime ? dateColumn(value) : column;
+      return '$field $op $parameter';
+    }
+
     switch (condition.operator) {
       case 'isNull':
         return '$column IS NULL';
@@ -472,36 +506,28 @@ class _Compiler {
           condition.value as String,
           now,
         );
-        variables
-          ..add(Variable.withDateTime(range.start))
-          ..add(Variable.withDateTime(range.end));
-        return '$column >= ? AND $column < ?';
+        return dateRange(range.start, range.end);
       case 'before':
-        return '$column < ${_addValue(spec, condition.value!)}';
-      case 'after':
-        return '$column >= ${_addValue(spec, condition.value!)}';
-      case 'gte':
-        return '$column >= ${_addValue(spec, condition.value!)}';
-      case 'gt':
-        return '$column > ${_addValue(spec, condition.value!)}';
-      case 'lte':
-        return '$column <= ${_addValue(spec, condition.value!)}';
       case 'lt':
-        return '$column < ${_addValue(spec, condition.value!)}';
+        return compare('<');
+      case 'after':
+      case 'gte':
+        return compare('>=');
+      case 'gt':
+        return compare('>');
+      case 'lte':
+        return compare('<=');
       case 'neq':
-        return '$column != ${_addValue(spec, condition.value!)}';
+        return compare('!=');
       case 'eq':
         // A date without a time means the whole local day.
         if (spec.type == FilterValueType.date &&
             condition.value is String &&
             _isDayKey(condition.value as String)) {
           final day = DateTime.parse(condition.value as String);
-          variables
-            ..add(Variable.withDateTime(day))
-            ..add(Variable.withDateTime(DayMath.addDays(day, 1)));
-          return '$column >= ? AND $column < ?';
+          return dateRange(day, DayMath.addDays(day, 1));
         }
-        return '$column = ${_addValue(spec, condition.value!)}';
+        return compare('=');
       default:
         throw SavedFilterException(
           'Unsupported operator "${condition.operator}".',

@@ -47,6 +47,21 @@ class ReminderAndShareRegressionTest {
     }
 
     @Test
+    fun appLockRedactsExistingAndRefilledReminders() {
+        val privateItem = reminder("event", now + 60_000).copy(title = "Private title", body = "Secret")
+        reminders(privateItem)
+        context.getSharedPreferences("HomeWidgetPreferences", Context.MODE_PRIVATE)
+            .edit().putBoolean("hide_titles", true).commit()
+        Reminders.redactQueuedTitles(context)
+        assertEquals("Locus reminder", Reminders.load(context).single().title)
+        reminders(privateItem)
+        val saved = Reminders.load(context).single()
+        assertEquals("", saved.body)
+        assertEquals("Locus reminder", saved.title)
+        assertEquals(privateItem.at, saved.at)
+    }
+
+    @Test
     fun twoThousandEntryQueueSurvivesFiringItsHead() {
         val start = now
         val expected = (0 until 2000).map { reminder("r-$it", start + (it + 1) * 60_000L) }

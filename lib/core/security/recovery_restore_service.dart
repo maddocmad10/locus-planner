@@ -3,11 +3,11 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart' show Digest;
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:path/path.dart' as p;
 import 'package:uuid/uuid.dart';
 
 import '../db/app_database.dart';
-
 import '../services/attachments/attachment_crypto.dart';
 import '../services/attachments/attachment_key_store.dart';
 import '../utils/app_clock.dart';
@@ -358,6 +358,20 @@ class RecoveryRestoreService {
         }
       }
 
+      if (journal.replaceAttachmentStore &&
+          journal.stage != RestoreStage.installed &&
+          await attachments.exists() &&
+          !await oldAttachments.exists()) {
+        final previous = await attachmentKeyStore.read();
+        if (previous != null) {
+          final slot = p.basename(quarantine.path);
+          await attachmentKeyStore.preserve(slot, previous);
+          final saved = await attachmentKeyStore.readPreserved(slot);
+          if (saved == null || !listEquals(saved, previous)) {
+            throw StateError('Could not preserve the previous attachment key.');
+          }
+        }
+      }
       if (journal.stage == RestoreStage.staged) {
         await quarantine.create(recursive: true);
         final hashes = <String, String?>{};
@@ -398,6 +412,8 @@ class RecoveryRestoreService {
           if (await attachments.exists() &&
               !await oldAttachments.exists() &&
               !await absentAttachments.exists()) {
+            final temp = Directory(p.join(attachments.path, 'tmp'));
+            if (await temp.exists()) await temp.delete(recursive: true);
             await attachments.rename(oldAttachments.path);
           }
           for (final entry in entries) {
@@ -513,6 +529,24 @@ class RecoveryRestoreService {
         'sync_outbox',
       ]) {
         if (tables.contains(table)) db.execute('DELETE FROM $table');
+      }
+      // Backup destinations and health records are specific to this install.
+      for (final setting in const [
+        AppDatabase.lastAutoBackupSettingKey,
+        AppDatabase.backupIndependentDirectoryKey,
+        AppDatabase.backupIndependentVerifiedKey,
+        AppDatabase.backupIndependentPathKey,
+        AppDatabase.backupIndependentFailureKey,
+        AppDatabase.backupHealthLastAttemptKey,
+        AppDatabase.backupHealthLastFailureKey,
+        AppDatabase.backupHealthLastVerifiedKey,
+        AppDatabase.backupHealthLastVerifiedFileKey,
+        AppDatabase.backupHealthFormatKey,
+        AppDatabase.backupHealthAttachmentsKey,
+        AppDatabase.backupHealthMissingFilesKey,
+        AppDatabase.backupSetupLaterKey,
+      ]) {
+        db.execute('DELETE FROM app_settings WHERE key=?', [setting]);
       }
       db.execute('DELETE FROM app_settings WHERE key IN (?, ?, ?)', [
         AppDatabase.syncTlsPrivateKeySettingKey,

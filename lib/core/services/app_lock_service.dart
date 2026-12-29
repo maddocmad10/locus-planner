@@ -3,10 +3,9 @@ import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
 
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
-
 import '../security/database_bootstrap.dart';
 import '../security/database_security_options.dart';
+import '../security/protected_credentials.dart';
 import '../security/recovery_envelope.dart';
 import '../security/recovery_envelope_store.dart';
 import '../utils/app_clock.dart';
@@ -28,7 +27,7 @@ class SecureAppLockStore implements AppLockStore {
   const SecureAppLockStore();
 
   static const _key = 'locus.app_lock.pin';
-  static const _storage = FlutterSecureStorage();
+  static const _storage = ProtectedCredentials();
 
   @override
   Future<String?> read() => _storage.read(key: _key);

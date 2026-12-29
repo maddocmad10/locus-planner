@@ -108,9 +108,9 @@ class _WeeklyReviewDialogState extends ConsumerState<WeeklyReviewDialog> {
     final dueThisWeek = widget.todos
         .where(
           (task) =>
-              task.dueDate != null &&
-              !task.dueDate!.isBefore(thisWeekStart) &&
-              task.dueDate!.isBefore(thisWeekEnd),
+              task.effectiveDueDate != null &&
+              !task.effectiveDueDate!.isBefore(thisWeekStart) &&
+              task.effectiveDueDate!.isBefore(thisWeekEnd),
         )
         .toList();
     final completedThisWeek = dueThisWeek
@@ -120,17 +120,17 @@ class _WeeklyReviewDialogState extends ConsumerState<WeeklyReviewDialog> {
         .where(
           (task) =>
               !task.completed &&
-              task.dueDate != null &&
-              task.dueDate!.isBefore(now),
+              task.effectiveDueDate != null &&
+              task.effectiveDueDate!.isBefore(now),
         )
         .length;
     final nextWeek = widget.todos
         .where(
           (task) =>
               !task.completed &&
-              task.dueDate != null &&
-              !task.dueDate!.isBefore(nextWeekStart) &&
-              task.dueDate!.isBefore(nextWeekEnd),
+              task.effectiveDueDate != null &&
+              !task.effectiveDueDate!.isBefore(nextWeekStart) &&
+              task.effectiveDueDate!.isBefore(nextWeekEnd),
         )
         .length;
 

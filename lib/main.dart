@@ -771,6 +771,13 @@ Future<void> _shutdown({
   try {
     await container.read(lanSyncServerProvider).stop();
   } catch (_) {}
+  if (container.exists(attachmentStoreProvider)) {
+    await container
+        .read(attachmentStoreProvider)
+        .asData
+        ?.value
+        .clearOpenCopies();
+  }
   container.dispose();
   try {
     await db.close();

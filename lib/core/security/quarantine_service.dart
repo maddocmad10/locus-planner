@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
+import '../services/attachments/attachment_key_store.dart';
 import 'database_paths.dart';
 
 class QuarantineArtifact {
@@ -61,6 +62,9 @@ class QuarantineService {
     final type = await FileSystemEntity.type(target, followLinks: false);
     if (type == FileSystemEntityType.directory) {
       await Directory(target).delete(recursive: true);
+      if (name.startsWith('raw-restore-')) {
+        await SecureAttachmentKeyStore().forgetPreserved(name);
+      }
     } else if (type == FileSystemEntityType.file) {
       await File(target).delete();
     }

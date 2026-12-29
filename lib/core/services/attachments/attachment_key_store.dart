@@ -1,8 +1,13 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:path/path.dart' as p;
+
+import '../../security/database_paths.dart';
+import '../../security/protected_credentials.dart';
 
 /// Thrown when the device-local attachment key is missing or malformed.
 ///
@@ -40,15 +45,21 @@ abstract interface class AttachmentKeyStore {
   Future<Uint8List?> readStaged();
   Future<void> clearStaged();
 
+  Future<void> preserve(String slot, Uint8List key);
+  Future<Uint8List?> readPreserved(String slot);
+  Future<void> forgetPreserved(String slot);
   Future<void> delete();
 }
 
 /// Stores one 32-byte key in the platform secure store (DPAPI on Windows,
 /// Keystore on Android).
 class SecureAttachmentKeyStore implements AttachmentKeyStore {
-  SecureAttachmentKeyStore({FlutterSecureStorage? storage, Random? random})
-    : _storage = storage ?? const FlutterSecureStorage(),
-      _random = random ?? Random.secure();
+  SecureAttachmentKeyStore({
+    FlutterSecureStorage? storage,
+    Random? random,
+    this.root,
+  }) : _storage = ProtectedCredentials(delegate: storage),
+       _random = random ?? Random.secure();
 
   /// Versioned slot. A future key rotation writes a new slot and re-encrypts
   /// blobs; the old slot must never be reused for different key material.
@@ -57,7 +68,8 @@ class SecureAttachmentKeyStore implements AttachmentKeyStore {
 
   static const keyLength = 32;
 
-  final FlutterSecureStorage _storage;
+  final ProtectedCredentials _storage;
+  final Directory? root;
   final Random _random;
 
   @override
@@ -65,6 +77,16 @@ class SecureAttachmentKeyStore implements AttachmentKeyStore {
     final existing = await read();
     if (existing != null) return existing;
 
+    final dir = root ?? await DatabasePathsResolver.secureDataDirectory();
+    for (final leaf in ['ab', 'thumbs']) {
+      final files = Directory(p.join(dir.path, 'attachments', leaf));
+      if (await files.exists() &&
+          !await files.list(followLinks: false).isEmpty) {
+        throw const AttachmentKeyException(
+          'Existing attachments require their original key. Restore the recovery key before continuing.',
+        );
+      }
+    }
     final bytes = _randomKey();
     await write(bytes);
     return bytes;
@@ -93,6 +115,24 @@ class SecureAttachmentKeyStore implements AttachmentKeyStore {
 
   @override
   Future<void> delete() => _storage.delete(key: storageKey);
+
+  @override
+  Future<void> preserve(String slot, Uint8List key) async {
+    _requireKey(key);
+    if (await readPreserved(slot) == null) {
+      await _storage.write(
+        key: '$storageKey.quarantine.$slot',
+        value: base64Encode(key),
+      );
+    }
+  }
+
+  @override
+  Future<Uint8List?> readPreserved(String slot) =>
+      _readSlot('$storageKey.quarantine.$slot');
+  @override
+  Future<void> forgetPreserved(String slot) =>
+      _storage.delete(key: '$storageKey.quarantine.$slot');
 
   Future<Uint8List?> _readSlot(String slot) async {
     final existing = await _storage.read(key: slot);
@@ -132,6 +172,18 @@ class SecureAttachmentKeyStore implements AttachmentKeyStore {
 class InMemoryAttachmentKeyStore implements AttachmentKeyStore {
   Uint8List? value;
   Uint8List? staged;
+  final _preserved = <String, Uint8List>{};
+  @override
+  Future<void> preserve(String slot, Uint8List key) async {
+    _preserved.putIfAbsent(slot, () => Uint8List.fromList(key));
+  }
+
+  @override
+  Future<Uint8List?> readPreserved(String slot) async => _preserved[slot];
+  @override
+  Future<void> forgetPreserved(String slot) async {
+    _preserved.remove(slot);
+  }
 
   @override
   Future<Uint8List> loadOrCreate() async {

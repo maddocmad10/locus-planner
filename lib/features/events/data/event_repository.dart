@@ -316,7 +316,11 @@ class EventRepository {
 
   /// Set [endTimeIsProjected] when an edited end is relative to the current
   /// floating projection of the stored start.
-  Future<void> update(Event event, {bool endTimeIsProjected = false}) async {
+  Future<void> update(
+    Event event, {
+    bool endTimeIsProjected = false,
+    bool startEdited = false,
+  }) async {
     _validateEvent(event.reminderMinutes, event.recurrenceRule);
     final existing = await (_db.select(
       _db.events,
@@ -328,7 +332,8 @@ class EventRepository {
         existing?.startTime.isAtSameMomentAs(event.startTime) ?? false;
     final sameProjectedStart =
         projected?.startTime.isAtSameMomentAs(event.startTime) ?? false;
-    final startChanged = !sameStoredStart && !sameProjectedStart;
+    final startChanged =
+        startEdited || (!sameStoredStart && !sameProjectedStart);
     var end = event.endTime;
     if (existing != null &&
         !sameStoredStart &&

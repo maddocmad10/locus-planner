@@ -256,6 +256,7 @@ void main() {
         final executor = await DatabaseBootstrap.open();
         addTearDown(executor.close);
         expect(DatabaseSecurity.actualEncryptionEnabled, isFalse);
+        expect(DatabaseSecurity.backupsMustBeEncrypted, isTrue);
         expect(await paths.databaseFile.readAsBytes(), original);
         expect(await paths.metadataFile.exists(), isFalse);
         expect(await paths.migrationJournalFile.exists(), isFalse);

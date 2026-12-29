@@ -89,4 +89,30 @@ void main() {
       expect(completions.map((row) => row.occurrenceKey).toSet(), hasLength(2));
     },
   );
+  for (final kind in ['instant', 'legacy_instant', 'date_only']) {
+    test('rename preserves due kind $kind and civil day', () async {
+      final due = kind == 'date_only'
+          ? DateTime(2027, 1, 3, 19)
+          : DateTime(2027, 1, 4);
+      final id = await db.addTodoItem(
+        'task',
+        due,
+        recurrenceRule: 'daily',
+        dueKind: kind,
+        dueDateKey: kind == 'date_only' ? '2027-01-04' : null,
+      );
+      final row = (await db.getTodoItem(id))!;
+      await TaskRepository(db, UndoService()).update(
+        id: id,
+        title: 'renamed',
+        dueDate: row.dueDate,
+        recurrenceRule: row.recurrenceRule,
+      );
+      final updated = (await db.getTodoItem(id))!;
+      expect(
+        [updated.dueKind, updated.dueDateKey],
+        [row.dueKind, row.dueDateKey],
+      );
+    });
+  }
 }

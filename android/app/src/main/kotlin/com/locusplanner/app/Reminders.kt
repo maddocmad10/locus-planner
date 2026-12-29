@@ -78,6 +78,21 @@ object Reminders {
     /** Same rule as the desktop app: a reminder over 15 minutes late is skipped. */
     private const val MAX_LATENESS_MS = 15 * 60 * 1000L
 
+    private fun hideTitles(context: Context) =
+        context.getSharedPreferences("HomeWidgetPreferences", Context.MODE_PRIVATE)
+            .getBoolean("hide_titles", false)
+
+    internal fun redactQueuedTitles(context: Context) {
+        // Also cover a background refill racing the privacy change.
+        if (!hideTitles(context)) return
+        val items = load(context)
+        if (items.isNotEmpty()) save(context, items)
+        val manager = context.getSystemService(NotificationManager::class.java)
+        manager.activeNotifications.filter {
+            it.notification.category == Notification.CATEGORY_REMINDER
+        }.forEach { manager.cancel(it.tag, it.id) }
+    }
+
     fun load(context: Context): List<Reminder> {
         val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getString(KEY_ITEMS, null) ?: return emptyList()
@@ -108,14 +123,15 @@ object Reminders {
         enabled: Boolean = true,
     ) {
         val array = JSONArray()
+        val hidden = hideTitles(context)
         for (item in items) {
             array.put(
                 JSONObject()
                     .put("id", item.id)
                     .put("kind", item.kind)
                     .put("at", item.at)
-                    .put("title", item.title)
-                    .put("body", item.body)
+                    .put("title", if (hidden) "Locus reminder" else item.title)
+                    .put("body", if (hidden) "" else item.body)
                     .put("entityId", item.entityId)
                     .put("civilOccurrence", item.civilOccurrence)
                     .put("leadMinutes", item.leadMinutes),
@@ -391,10 +407,11 @@ object Reminders {
             @Suppress("DEPRECATION")
             Notification.Builder(context).setPriority(Notification.PRIORITY_HIGH)
         }
+        val hidden = hideTitles(context) && reminder.kind != "maintenance"
         builder
             .setSmallIcon(R.drawable.ic_stat_reminder)
-            .setContentTitle(reminder.title)
-            .setContentText(reminder.body)
+            .setContentTitle(if (hidden) "Locus reminder" else reminder.title)
+            .setContentText(if (hidden) "" else reminder.body)
             .setCategory(Notification.CATEGORY_REMINDER)
             .setAutoCancel(true)
         // Tapping the notification opens the app. Tasks open the Tasks tab.

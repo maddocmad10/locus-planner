@@ -7,6 +7,7 @@ import 'package:drift/drift.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import '../db/app_database.dart';
+import '../security/protected_credentials.dart';
 import '../utils/app_clock.dart';
 import '../utils/day_math.dart';
 import '../utils/recurrence.dart';
@@ -134,9 +135,7 @@ class CalendarSubscriptionService {
     required String label,
     required Uri url,
   }) async {
-    if (url.scheme != 'https') {
-      throw const FormatException('Calendar subscriptions must use HTTPS.');
-    }
+    requireSecureFeed(url);
     final trimmed = label.trim();
     if (trimmed.isEmpty || trimmed.length > 120) {
       throw const FormatException('Give the feed a short label.');
@@ -421,54 +420,75 @@ class CalendarSubscriptionService {
       if (event.cancelled) continue;
       final uid =
           event.uid ?? '${event.summary}|${event.start.toIso8601String()}';
+      final clock = event.clock;
       var exceptions = '[]';
       for (final excluded in event.exdates) {
-        exceptions = Recurrence.addException(exceptions, excluded);
+        exceptions = Recurrence.addException(exceptions, clock.civil(excluded));
       }
       final probe = Event(
         id: 'feed',
         title: event.summary,
         description: event.description,
         descriptionFormat: 'plain',
-        startTime: event.start,
-        endTime: event.end,
+        startTime: clock.civil(event.start),
+        endTime: null,
         category: 'general',
         hasReminder: false,
         reminderMinutes: 10,
         recurrenceRule: event.recurrenceRule,
         allDay: event.isAllDay,
-        recurrenceEnd: event.recurrenceEnd,
+        recurrenceEnd: event.recurrenceEnd == null
+            ? null
+            : clock.civil(event.recurrenceEnd!),
         recurrenceExceptions: exceptions,
       );
-      final occurrenceStarts = Recurrence.isRecurring(event.recurrenceRule)
-          ? [
-              for (final occurrence in Recurrence.expand(probe, from, to))
-                occurrence.startTime,
-            ]
-          : [
-              if (event.start.isAfter(from) && event.start.isBefore(to))
-                event.start,
-            ];
-      for (final occurrenceStart in occurrenceStarts) {
-        final overrideKey = '$uid|${occurrenceStart.millisecondsSinceEpoch}';
-        final override = overrides[overrideKey];
-        if (override?.cancelled == true) continue;
-        final actual = override ?? event;
-        final start = override?.start ?? occurrenceStart;
-        final occurrenceKey = override != null
-            ? '${override.recurrenceId!.millisecondsSinceEpoch}'
-            : '${occurrenceStart.millisecondsSinceEpoch}';
+      final starts = Recurrence.isRecurring(event.recurrenceRule)
+          ? Recurrence.expand(
+              probe,
+              clock.civil(from).subtract(const Duration(days: 1)),
+              clock.civil(to).add(const Duration(days: 1)),
+            ).map((item) => clock.instant(item.startTime))
+          : [event.start];
+      for (final start in starts) {
+        if (start.isBefore(from) || !start.isBefore(to)) continue;
+        final key = start.millisecondsSinceEpoch;
+        if (overrides.containsKey('$uid|$key')) continue;
         result.add(
           _row(
             sourceId: sourceId,
             uid: uid,
             recurrenceKey: uid,
-            occurrenceKey: occurrenceKey,
-            event: actual,
+            occurrenceKey: '$key',
+            event: event,
             start: start,
           ),
         );
       }
+    }
+    // A moved instance may originate outside the current cache window.
+    final cancelled = {
+      for (final e in events)
+        if (e.recurrenceId == null && e.cancelled) e.uid,
+    };
+    for (final moved in overrides.values) {
+      final uid = moved.uid;
+      if (uid == null ||
+          moved.cancelled ||
+          cancelled.contains(uid) ||
+          moved.start.isBefore(from) ||
+          !moved.start.isBefore(to)) {
+        continue;
+      }
+      result.add(
+        _row(
+          sourceId: sourceId,
+          uid: uid,
+          recurrenceKey: uid,
+          occurrenceKey: '${moved.recurrenceId!.millisecondsSinceEpoch}',
+          event: moved,
+          start: moved.start,
+        ),
+      );
     }
     return result;
   }
@@ -621,6 +641,12 @@ class CalendarSubscriptionService {
       '${value.month.toString().padLeft(2, '0')}-'
       '${value.day.toString().padLeft(2, '0')}';
 
+  static void requireSecureFeed(Uri url) {
+    if (url.scheme != 'https' || url.host.isEmpty || url.userInfo.isNotEmpty) {
+      throw const FormatException('Calendar subscriptions must use HTTPS.');
+    }
+  }
+
   static Future<CalendarFetchResult> _httpsFetch(
     Uri uri, {
     String? etag,
@@ -630,28 +656,54 @@ class CalendarSubscriptionService {
       ..connectionTimeout = const Duration(seconds: 15)
       ..idleTimeout = const Duration(seconds: 10);
     try {
-      final request = await client
-          .getUrl(uri)
-          .timeout(const Duration(seconds: 20));
-      if (etag != null) request.headers.set('If-None-Match', etag);
-      if (lastModified != null) {
-        request.headers.set('If-Modified-Since', lastModified);
+      late HttpClientResponse response;
+      final deadline = Stopwatch()..start();
+      Duration remaining() {
+        final time = const Duration(seconds: 45) - deadline.elapsed;
+        if (time <= Duration.zero) {
+          throw TimeoutException('Calendar fetch timeout');
+        }
+        return time;
       }
-      final response = await request.close().timeout(
-        const Duration(seconds: 20),
-      );
+
+      var current = uri;
+      for (var hop = 0; ; hop++) {
+        requireSecureFeed(current);
+        if (hop > 5) {
+          throw const FormatException('Too many calendar redirects.');
+        }
+        final request = await client.getUrl(current).timeout(remaining());
+        request.followRedirects = false;
+        if (current.origin == uri.origin) {
+          if (etag != null) request.headers.set('If-None-Match', etag);
+          if (lastModified != null) {
+            request.headers.set('If-Modified-Since', lastModified);
+          }
+        }
+        response = await request.close().timeout(remaining());
+        if (!response.isRedirect) break;
+        final location = response.headers.value(HttpHeaders.locationHeader);
+        if (location == null) {
+          throw const FormatException('Invalid calendar redirect.');
+        }
+        current = current.resolve(location);
+        requireSecureFeed(current);
+        await response.drain<void>().timeout(remaining());
+      }
       if (response.statusCode == 304) {
         return CalendarFetchResult(statusCode: 304, body: '');
       }
       final builder = BytesBuilder(copy: false);
       var bytes = 0;
-      await for (final chunk in response) {
-        bytes += chunk.length;
-        if (bytes > maxFeedBytes) {
-          throw const FormatException('The calendar feed is too large.');
-        }
-        builder.add(chunk);
-      }
+      await response
+          .forEach((chunk) {
+            bytes += chunk.length;
+            if (bytes > maxFeedBytes) {
+              throw const FormatException('The calendar feed is too large.');
+            }
+            builder.add(chunk);
+          })
+          .timeout(remaining());
       return CalendarFetchResult(
         statusCode: response.statusCode,
         body: utf8.decode(builder.takeBytes(), allowMalformed: false),
@@ -666,10 +718,10 @@ class CalendarSubscriptionService {
 
 class CalendarSecretStore {
   CalendarSecretStore([FlutterSecureStorage? storage])
-    : _storage = storage ?? const FlutterSecureStorage();
+    : _storage = ProtectedCredentials(delegate: storage);
 
   static const _prefix = 'locus.calendar.';
-  final FlutterSecureStorage _storage;
+  final ProtectedCredentials _storage;
 
   Future<void> write(String ref, String value) =>
       _storage.write(key: '$_prefix$ref', value: value);

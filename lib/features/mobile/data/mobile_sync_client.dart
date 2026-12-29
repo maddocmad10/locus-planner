@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -1307,8 +1308,13 @@ class MobileSyncClient {
     );
 
     var downloadedCount = 0;
+    var failedDownloads = 0;
     if (status != null && store != null) {
-      downloadedCount = await _downloadReferencedBlobs(host, status, store);
+      (downloadedCount, failedDownloads) = await _downloadReferencedBlobs(
+        host,
+        status,
+        store,
+      );
     }
 
     final openRepairs = await receiptStore.openRejectionCount(
@@ -1321,7 +1327,8 @@ class MobileSyncClient {
     // Only durable, still-actionable work blocks a clean checkpoint. A repair
     // that was rejected and then successfully retried in this same exchange no
     // longer blocks it.
-    final actionable = openRepairs > 0 || reviewCount > 0;
+    final actionable =
+        openRepairs > 0 || reviewCount > 0 || failedDownloads > 0;
     final clean = !pushPartial && !pullPartial && !actionable;
     final outcome = clean
         ? SyncExchangeOutcome.clean
@@ -1339,12 +1346,17 @@ class MobileSyncClient {
           : null,
       errorCode: clean
           ? null
+          : failedDownloads > 0
+          ? 'attachment_download_failed'
           : outcome == SyncExchangeOutcome.partial
           ? 'exchange_partial'
           : 'exchange_needs_attention',
     );
     if (_pairingStillCurrent(prefs, peerId)) {
       await prefs.setString(_lastSyncKey, AppClock.now().toIso8601String());
+    }
+    if (failedDownloads > 0) {
+      return 'Sync needs attention: $failedDownloads attachment download(s) failed. Sync again to retry.';
     }
     final attachmentNote = uploadedCount == 0 && downloadedCount == 0
         ? ''
@@ -2170,20 +2182,21 @@ class MobileSyncClient {
     }
   }
 
-  Future<int> _downloadReferencedBlobs(
+  Future<(int, int)> _downloadReferencedBlobs(
     Uri host,
     Map<String, dynamic> status,
     AttachmentStore store,
   ) async {
-    if (!_supportsAttachments(status)) return 0;
+    if (!_supportsAttachments(status)) return (0, 0);
     final policy = await _downloadPolicy();
-    if (policy == AttachmentRules.downloadPolicyManual) return 0;
+    if (policy == AttachmentRules.downloadPolicyManual) return (0, 0);
     final rows = await _db
         .customSelect(
           'SELECT DISTINCT sha256, kind, size_bytes FROM attachments',
         )
         .get();
     var downloaded = 0;
+    var failed = 0;
     for (final row in rows) {
       final hash = row.read<String>('sha256');
       if (await store.hasBlob(hash)) {
@@ -2197,10 +2210,14 @@ class MobileSyncClient {
           size > AttachmentRules.autoDownloadMaxImageBytes) {
         continue;
       }
-      if (await _downloadBlob(host, store, hash, kind)) downloaded++;
+      if (await _downloadBlob(host, store, hash, kind)) {
+        downloaded++;
+      } else {
+        failed++;
+      }
     }
     await _evictCache(store);
-    return downloaded;
+    return (downloaded, failed);
   }
 
   Future<String> _downloadPolicy() async {
@@ -2225,13 +2242,12 @@ class MobileSyncClient {
     final pin = prefs.getString(_pinKey);
     final token = await _tokenStore.read();
     if (pin == null || token == null || token.isEmpty) return false;
-    final temporary = await store.partialDownloadFile(hash);
+    // Resume within this transfer only. Never persist plaintext partial files.
+    final received = BytesBuilder(copy: false);
     for (var attempt = 0; attempt < 2; attempt++) {
       HttpClient? client;
       try {
-        final existing = await temporary.exists()
-            ? await temporary.length()
-            : 0;
+        final existing = received.length;
         client = pinnedSyncHttpClient(pin);
         final request = await client
             .openUrl('GET', host.resolve('/api/v1/blobs/$hash'))
@@ -2248,9 +2264,14 @@ class MobileSyncClient {
           const Duration(seconds: 30),
         );
         if (response.statusCode == HttpStatus.ok) {
-          if (existing > 0) await temporary.writeAsBytes(const []);
+          received.clear();
         } else if (response.statusCode == HttpStatus.partialContent) {
-          if (existing == 0) await temporary.writeAsBytes(const []);
+          if (existing == 0 ||
+              !(response.headers.value(HttpHeaders.contentRangeHeader) ?? '')
+                  .startsWith('bytes $existing-')) {
+            received.clear();
+            throw const FormatException('Invalid download range.');
+          }
         } else if (response.statusCode !=
             HttpStatus.requestedRangeNotSatisfiable) {
           throw HttpException(
@@ -2259,19 +2280,25 @@ class MobileSyncClient {
           );
         }
         if (response.statusCode != HttpStatus.requestedRangeNotSatisfiable) {
-          final sink = temporary.openWrite(mode: FileMode.append);
-          try {
-            await for (final chunk in response.timeout(
-              const Duration(seconds: 30),
-            )) {
-              sink.add(chunk);
+          final limit = AttachmentRules.maxFileBytes;
+          if (response.contentLength > limit - received.length) {
+            throw const FormatException(
+              'Attachment exceeds the download limit.',
+            );
+          }
+          await for (final chunk in response.timeout(
+            const Duration(seconds: 30),
+          )) {
+            if (chunk.length > limit - received.length) {
+              received.clear();
+              throw const FormatException(
+                'Attachment exceeds the download limit.',
+              );
             }
-          } finally {
-            await sink.flush();
-            await sink.close();
+            received.add(chunk);
           }
         }
-        final bytes = await temporary.readAsBytes();
+        final bytes = received.takeBytes();
         if (bytes.isEmpty || sha256.convert(bytes).toString() != hash) {
           throw const FormatException('Downloaded attachment hash mismatch.');
         }
@@ -2280,7 +2307,6 @@ class MobileSyncClient {
             ? await _makeThumbnail(store, hash, bytes)
             : false;
         await _recordBlobPresent(hash, bytes.length, hasThumb: hasThumb);
-        await temporary.delete();
         return true;
       } on Object catch (_) {
         if (attempt == 1) {

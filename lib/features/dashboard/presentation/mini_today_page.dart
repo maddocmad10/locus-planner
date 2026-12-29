@@ -40,8 +40,8 @@ class MiniTodayPage extends ConsumerWidget {
         .where(
           (task) =>
               !task.completed &&
-              task.dueDate != null &&
-              DayMath.calendarDaysBetween(today, task.dueDate!) == 0,
+              task.effectiveDueDate != null &&
+              DayMath.calendarDaysBetween(today, task.effectiveDueDate!) == 0,
         )
         .take(4)
         .toList();

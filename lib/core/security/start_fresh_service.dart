@@ -246,6 +246,8 @@ class StartFreshService {
       p.join(quarantine.path, 'attachments'),
     );
     if (await attachments.exists() && !await quarantinedAttachments.exists()) {
+      final temp = Directory(p.join(attachments.path, 'tmp'));
+      if (await temp.exists()) await temp.delete(recursive: true);
       await attachments.rename(quarantinedAttachments.path);
     }
 

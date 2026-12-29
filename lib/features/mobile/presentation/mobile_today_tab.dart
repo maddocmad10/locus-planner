@@ -891,6 +891,11 @@ class _TodayScreenState extends ConsumerState<_TodayScreen> {
             recurrenceRule: Value(result.recurrenceRule),
             recurrenceSpec: Value(result.recurrenceSpec),
           ),
+          startEdited:
+              result.allDay != event.allDay ||
+              (result.start != null &&
+                  result.start !=
+                      Recurrence.projectFloatingEvent(event).startTime),
         );
   }
 }

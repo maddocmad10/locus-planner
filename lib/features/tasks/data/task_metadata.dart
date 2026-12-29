@@ -568,10 +568,10 @@ class TaskSchedule {
   const TaskSchedule._();
 
   static bool isScheduled(TodoItem task) =>
-      task.startDate != null || task.dueDate != null;
+      task.startDate != null || task.effectiveDueDate != null;
 
   static bool isOverdue(TodoItem task, DateTime now) {
-    final due = task.dueDate;
+    final due = task.effectiveDueDate;
     if (task.completed || due == null) return false;
     return DayMath.calendarDaysBetween(now, due) < 0;
   }
@@ -579,7 +579,7 @@ class TaskSchedule {
   static bool isToday(TodoItem task, DateTime now) {
     if (task.completed) return false;
     final start = task.startDate;
-    final due = task.dueDate;
+    final due = task.effectiveDueDate;
     return (start != null && DayMath.calendarDaysBetween(start, now) == 0) ||
         (due != null && DayMath.calendarDaysBetween(due, now) == 0);
   }
@@ -587,7 +587,7 @@ class TaskSchedule {
   /// Later this week, not counting today and never for an overdue task.
   static bool isUpcoming(TodoItem task, DateTime now) {
     if (task.completed) return false;
-    final due = task.dueDate;
+    final due = task.effectiveDueDate;
     if (due != null) {
       final days = DayMath.calendarDaysBetween(now, due);
       return days >= 1 && days <= 7;

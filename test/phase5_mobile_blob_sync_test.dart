@@ -8,6 +8,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:locus_planner/core/db/app_database.dart';
 import 'package:locus_planner/core/services/attachments/attachment_crypto.dart';
 import 'package:locus_planner/core/services/attachments/attachment_store.dart';
+import 'package:locus_planner/core/services/attachments/attachment_service.dart';
+import 'package:locus_planner/core/utils/app_clock.dart';
+import 'package:locus_planner/features/tasks/data/task_metadata.dart';
 import 'package:locus_planner/core/services/lan_sync_server.dart';
 import 'package:locus_planner/features/mobile/data/mobile_sync_client.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -167,12 +170,140 @@ void main() {
       'do not download yet',
     );
 
-    await client.syncNow();
+    expect(await client.syncNow(), startsWith('Sync complete'));
 
     expect(await phoneStore.hasBlob(desktopHash), isFalse);
     expect(
       (await phone.select(phone.attachments).get()).single.displayName,
       'manual.txt',
+    );
+  });
+  test(
+    'desktop still reads a synced phone file after next initialization',
+    () async {
+      final id = await phone.addTodoItem('phone task', null);
+      final file = await AttachmentService(phone, phoneStore).importBytes(
+        todoId: id,
+        fileName: 'fromphone.txt',
+        bytes: Uint8List.fromList(utf8.encode('from the phone')),
+      );
+      final summary = await client.syncNow();
+      expect(summary, contains('1 files uploaded'));
+      final linked = await desktop.select(desktop.attachments).getSingle();
+      expect(
+        (await desktop.select(desktop.attachmentBlobs).getSingle()).sha256,
+        linked.sha256,
+      );
+      // Simulate an upgrade from a version that never indexed this upload.
+      await desktop.delete(desktop.attachmentBlobs).go();
+      expect(linked.sha256, file.sha256);
+      expect(
+        utf8.decode(await desktopStore.readBytes(linked.sha256)),
+        'from the phone',
+      );
+      final realNow = AppClock.now;
+      addTearDown(() => AppClock.now = realNow);
+      AppClock.now = () => realNow().add(const Duration(hours: 2));
+      final desktopService = AttachmentService(desktop, desktopStore);
+      await desktopService.initialize();
+      final repaired = await desktop
+          .select(desktop.attachmentBlobs)
+          .getSingle();
+      expect(repaired.sha256, linked.sha256);
+      expect(repaired.orphanedAt, isNull);
+      expect(
+        await desktopStore.readBytes(linked.sha256),
+        utf8.encode('from the phone'),
+      );
+      expect(
+        (await desktop.select(desktop.attachments).getSingle()).sha256,
+        linked.sha256,
+      );
+      expect(
+        await desktopStore.hasBlob(linked.sha256),
+        isTrue,
+        reason: 'the linked phone file must survive startup cleanup',
+      );
+    },
+  );
+  test(
+    'a restored reference protects an attachment from the orphan sweep',
+    () async {
+      final id = await desktop.addTodoItem('desktop task', null);
+      final service = AttachmentService(desktop, desktopStore);
+      final file = await service.importBytes(
+        todoId: id,
+        fileName: 'red.txt',
+        bytes: Uint8List.fromList(utf8.encode('red')),
+      );
+      await service.remove(file.id);
+      expect(await desktopStore.hasBlob(file.sha256), isTrue);
+      final other = await phone.addTodoItem('other task', null);
+      await AttachmentService(phone, phoneStore).importBytes(
+        todoId: other,
+        fileName: 'red.txt',
+        bytes: Uint8List.fromList(utf8.encode('red')),
+      );
+      await client.syncNow();
+      expect(
+        (await desktop.select(desktop.attachments).getSingle()).sha256,
+        file.sha256,
+      );
+      final realNow = AppClock.now;
+      addTearDown(() => AppClock.now = realNow);
+      AppClock.now = () => realNow().add(const Duration(days: 8));
+      await service.initialize();
+      expect(
+        await desktopStore.hasBlob(file.sha256),
+        isTrue,
+        reason: 'live reference should supersede the old orphan mark',
+      );
+    },
+  );
+  test(
+    'a failed automatic file download should be visible in the result',
+    () async {
+      final id = await desktop.addTodoItem('Desktop task', null);
+      final hash = await attach(
+        desktop,
+        desktopStore,
+        id,
+        'file.txt',
+        'test content',
+      );
+      await desktopStore.deleteBlob(hash);
+      final summary = await client.syncNow();
+      final state = await phone.select(phone.attachmentBlobs).getSingle();
+      expect(state.state, 'failed');
+      expect(await phoneStore.hasBlob(hash), isFalse);
+      expect(
+        summary.toLowerCase(),
+        anyOf(
+          contains('failed'),
+          contains('partial'),
+          contains('needs attention'),
+          contains('missing'),
+        ),
+      );
+    },
+  );
+  test('synced date-only task uses civil day in filters', () async {
+    final id = await desktop.addTodoItem(
+      'Desktop task',
+      DateTime(2027, 1, 3, 19),
+      dueKind: 'date_only',
+      dueDateKey: '2027-01-04',
+    );
+    await client.syncNow();
+    final received = (await phone.getTodoItem(id))!;
+    expect(received.dueDateKey, '2027-01-04');
+    final day = DateTime(2027, 1, 4, 9);
+    expect(
+      [
+        TaskSchedule.isToday(received, day),
+        TaskSchedule.isOverdue(received, day),
+      ],
+      [true, false],
     );
   });
 }

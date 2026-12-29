@@ -1,5 +1,4 @@
 import 'dart:convert';
-import '../reminders/floating_time.dart';
 import 'dart:developer' as developer;
 
 import 'package:crypto/crypto.dart';
@@ -8,8 +7,10 @@ import 'package:sqlite3/sqlite3.dart' show SqliteException;
 
 import '../db/app_database.dart';
 import '../domain/project_status.dart';
+import '../reminders/floating_time.dart';
 import '../utils/app_clock.dart';
 import '../utils/diary_merge.dart';
+import 'attachments/attachment_types.dart';
 import 'sync_receipt_store.dart';
 
 /// A row that an inbound change actually modified.
@@ -1973,7 +1974,12 @@ class SyncChangeApplier {
         throw const FormatException('Invalid attachment size');
       }
       final name = payload['display_name'];
-      if (name is! String || name.trim().isEmpty || name.length > 200) {
+      if (name is! String ||
+          name.trim().isEmpty ||
+          name.length > 200 ||
+          AttachmentRules.hasBlockedExtension(
+            AttachmentRules.sanitizeDisplayName(name),
+          )) {
         throw const FormatException('Invalid attachment name');
       }
       final mime = payload['mime_type'];
