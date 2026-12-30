@@ -146,6 +146,13 @@ class WindowsReminderService {
       if (target == null) return;
       final kind = target.reminderKind;
       if (!await _enabledFor(kind)) return;
+      if (kind == ReminderKind.task &&
+          !matchesTaskReminder(
+            await _db.getTodoItem(target.entityId),
+            target.occurrenceStart,
+          )) {
+        return;
+      }
 
       final occurrence = target.occurrence;
       final fireAt = AppClock.now().add(Duration(minutes: minutes));
@@ -284,7 +291,11 @@ class WindowsReminderService {
       if (kind == ReminderKind.event && !events.containsKey(snooze.entityId)) {
         continue;
       }
-      if (kind == ReminderKind.task && !tasks.containsKey(snooze.entityId)) {
+      if (kind == ReminderKind.task &&
+          !matchesTaskReminder(
+            tasks[snooze.entityId],
+            snooze.occurrenceStart,
+          )) {
         continue;
       }
       final planned = PlannedReminder(

@@ -42,6 +42,7 @@ class _PhoneStore extends AttachmentStore {
 }
 
 void main() {
+  late List<String> features;
   late bool unavailable;
   late bool desktopUnavailable;
   late AppDatabase desktop;
@@ -79,8 +80,10 @@ void main() {
     await desktopStore.ensureLayout();
     await phoneStore.ensureLayout();
 
+    features = [...LanSyncServer.features];
     server = LanSyncServer(
       desktop,
+      advertisedFeatures: features,
       listenPort: 0,
       discoveryPort: null,
       identityLoader: () async => testTlsIdentity,
@@ -400,6 +403,24 @@ void main() {
     expect(await phoneStore.readBytes(hash), utf8.encode('retry'));
   });
 
+  test(
+    'an older peer cannot authorize eviction with an inventory hint',
+    () async {
+      features.remove(LanSyncServer.featureBlobVerification);
+      final task = await desktop.addTodoItem('Desktop', null);
+      final hash = await attach(
+        desktop,
+        desktopStore,
+        task,
+        'legacy.txt',
+        'keep',
+      );
+      await client.syncNow();
+      phoneStore.over = true;
+      await client.syncNow();
+      expect(await phoneStore.readBytes(hash), utf8.encode('keep'));
+    },
+  );
   test('cached files should not outrank freshly downloaded bytes', () async {
     final task = await desktop.addTodoItem('desktop', null);
     final old = await attach(desktop, desktopStore, task, 'old.txt', 'past');
@@ -437,5 +458,47 @@ void main() {
     );
     expect(await desktopStore.hasBlob(a.sha256), false);
     expect(await phoneStore.hasBlob(a.sha256), true);
+  });
+
+  test(
+    'a remote corrupt copy cannot justify deleting healthy phone bytes',
+    () async {
+      final task = await desktop.addTodoItem('desktop', null);
+      final hash = await attach(
+        desktop,
+        desktopStore,
+        task,
+        'only.txt',
+        'good',
+      );
+      await client.syncNow();
+      expect(await phoneStore.readBytes(hash), utf8.encode('good'));
+      await desktopStore.blobFile(hash).writeAsBytes([1, 2, 3]);
+      await expectLater(desktopStore.readBytes(hash), throwsA(anything));
+      phoneStore.over = true;
+      expect(await client.syncNow(), contains('1 files uploaded'));
+      expect(await phoneStore.readBytes(hash), utf8.encode('good'));
+      expect(await desktopStore.readBytes(hash), utf8.encode('good'));
+      await client.syncNow();
+      expect(await phoneStore.hasBlob(hash), isFalse);
+    },
+  );
+
+  test('repeat import repairs unreadable bytes', () async {
+    final svc = AttachmentService(phone, phoneStore);
+    final task = await phone.addTodoItem('task', null);
+    final original = await svc.importBytes(
+      bytes: utf8.encode('hello'),
+      fileName: 'hello.txt',
+      todoId: task,
+    );
+    await phoneStore.blobFile(original.sha256).writeAsBytes([1, 2, 3]);
+    final task2 = await phone.addTodoItem('task 2', null);
+    final copy = await svc.importBytes(
+      bytes: utf8.encode('hello'),
+      fileName: 'recovered.txt',
+      todoId: task2,
+    );
+    expect(await phoneStore.readBytes(copy.sha256), utf8.encode('hello'));
   });
 }

@@ -136,6 +136,22 @@ void main() {
     await putResponse.drain<void>();
     expect(putResponse.statusCode, HttpStatus.ok);
     expect(await store.hasBlob(hash), isTrue);
+    final proof = await _jsonRequest(
+      client,
+      base.resolve('/api/v1/blobs/missing'),
+      'POST',
+      body: {
+        'hashes': [hash],
+        'verifyForEviction': true,
+      },
+      token: token,
+    );
+    expect(proof['status'], HttpStatus.ok);
+    expect(
+      proof['body']['verifiedForEviction'],
+      isNull,
+      reason: 'Unlinked uploads expire',
+    );
 
     final get = await client.openUrl(
       'GET',

@@ -1079,16 +1079,16 @@ class MobileSyncClient {
     }
 
     final store = await _storeOrNull();
-    // Only pre-existing files confirmed by this peer are eviction candidates.
+    // Pre-existing remote files still require verification before eviction.
     // New imports and uploads may still be waiting for a metadata receipt.
-    final confirmedRemote = <String>{};
+    final remoteCandidates = <String>{};
     var uploadedCount = 0;
     if (status != null && store != null) {
       uploadedCount = await _uploadLocalBlobs(
         host,
         status,
         store,
-        confirmedRemote,
+        remoteCandidates,
       );
     }
 
@@ -1317,14 +1317,12 @@ class MobileSyncClient {
 
     var downloadedCount = 0;
     var failedDownloads = 0;
+    var repairedUploads = 0;
     if (status != null && store != null) {
-      (downloadedCount, failedDownloads) = await _downloadReferencedBlobs(
-        host,
-        status,
-        store,
-        confirmedRemote,
-      );
+      (downloadedCount, failedDownloads, repairedUploads) =
+          await _downloadReferencedBlobs(host, status, store, remoteCandidates);
     }
+    uploadedCount += repairedUploads;
     final storageUnavailable =
         storeLoader != null &&
         (store == null ||
@@ -2139,7 +2137,7 @@ class MobileSyncClient {
     Uri host,
     Map<String, dynamic> status,
     AttachmentStore store,
-    Set<String> confirmedRemote,
+    Set<String> remoteCandidates,
   ) async {
     if (!_supportsAttachments(status)) return 0;
     final maxBlob = status['maxBlobBytes'] is int
@@ -2170,7 +2168,7 @@ class MobileSyncClient {
         );
       }
       final pending = missing.cast<String>().toSet();
-      confirmedRemote.addAll(batch.where((hash) => !pending.contains(hash)));
+      remoteCandidates.addAll(batch.where((hash) => !pending.contains(hash)));
       for (final hash in pending) {
         final bytes = await store.readBytes(hash);
         if (bytes.length > maxBlob) continue;
@@ -2215,15 +2213,15 @@ class MobileSyncClient {
     }
   }
 
-  Future<(int, int)> _downloadReferencedBlobs(
+  Future<(int, int, int)> _downloadReferencedBlobs(
     Uri host,
     Map<String, dynamic> status,
     AttachmentStore store,
-    Set<String> confirmedRemote,
+    Set<String> remoteCandidates,
   ) async {
-    if (!_supportsAttachments(status)) return (0, 0);
+    if (!_supportsAttachments(status)) return (0, 0, 0);
     final policy = await _downloadPolicy();
-    if (policy == AttachmentRules.downloadPolicyManual) return (0, 0);
+    if (policy == AttachmentRules.downloadPolicyManual) return (0, 0, 0);
     final rows = await _db
         .customSelect(
           'SELECT DISTINCT sha256, kind, size_bytes FROM attachments',
@@ -2247,8 +2245,13 @@ class MobileSyncClient {
         failed++;
       }
     }
-    await _evictCache(store, confirmedRemote);
-    return (downloaded, failed);
+    final features = status['features'];
+    final repairs =
+        features is List &&
+            features.contains(LanSyncServer.featureBlobVerification)
+        ? await _evictCache(host, store, remoteCandidates)
+        : 0;
+    return (downloaded, failed, repairs);
   }
 
   Future<String> _downloadPolicy() async {
@@ -2401,13 +2404,15 @@ class MobileSyncClient {
     );
   }
 
-  Future<void> _evictCache(
+  Future<int> _evictCache(
+    Uri host,
     AttachmentStore store,
-    Set<String> confirmedRemote,
+    Set<String> remoteCandidates,
   ) async {
-    if (confirmedRemote.isEmpty) return;
+    if (remoteCandidates.isEmpty) return 0;
+    var repairs = 0;
     var total = await store.totalBlobBytes();
-    if (total <= AttachmentRules.phoneCacheCapBytes) return;
+    if (total <= AttachmentRules.phoneCacheCapBytes) return 0;
     const eligible =
         "pinned=0 AND state='present' AND orphaned_at IS NULL "
         "AND EXISTS (SELECT 1 FROM attachments a WHERE a.sha256=attachment_blobs.sha256)";
@@ -2421,7 +2426,28 @@ class MobileSyncClient {
     for (final row in rows) {
       if (total <= AttachmentRules.phoneCacheCapBytes) break;
       final hash = row.read<String>('sha256');
-      if (!confirmedRemote.contains(hash)) continue;
+      if (!remoteCandidates.contains(hash)) continue;
+      final proof = await _request(
+        'POST',
+        host.resolve('/api/v1/blobs/missing'),
+        body: {
+          'hashes': [hash],
+          'verifyForEviction': true,
+        },
+      );
+      final missing = proof['missing'];
+      if (missing is List && missing.contains(hash)) {
+        // Repair the desktop, retaining this copy through the next exchange.
+        await _putBlob(host, hash, await store.readBytes(hash));
+        repairs++;
+        continue;
+      }
+      // Older hosts and unlinked uploads cannot authorize eviction.
+      if (proof['verifiedForEviction'] != hash ||
+          missing is! List ||
+          missing.isNotEmpty) {
+        continue;
+      }
       await _db.transaction(() async {
         final changed = await _db.customUpdate(
           "UPDATE attachment_blobs SET state='missing',has_thumb=0 WHERE sha256=? AND $eligible",
@@ -2439,6 +2465,7 @@ class MobileSyncClient {
         total -= length ?? 0;
       });
     }
+    return repairs;
   }
 
   Future<Map<String, dynamic>> _request(

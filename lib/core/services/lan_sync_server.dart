@@ -69,6 +69,7 @@ class LanSyncServer {
 
   /// Advertised to peers through `/api/v1/status` and `/api/v1/health`.
   static const featureAttachments = 'attachments-v1';
+  static const featureBlobVerification = 'blob-eviction-proof-v1';
   static const featureHlc = 'sync-hlc-v1';
   static const featureFields = 'sync-fields-v1';
   static const featureFieldOrigins = 'field-origins-v2';
@@ -79,6 +80,7 @@ class LanSyncServer {
   static const featureTokenConfirm = 'token-confirm-v1';
   static const features = <String>[
     featureAttachments,
+    featureBlobVerification,
     featureHlc,
     featureFields,
     featureFieldOrigins,
@@ -418,6 +420,28 @@ class LanSyncServer {
         return;
       }
       hashes.add(value);
+    }
+    // Full verification is intentionally limited to a single eviction
+    // candidate. Ordinary inventory requests must not decrypt the whole store.
+    if (body['verifyForEviction'] == true) {
+      if (hashes.length != 1) {
+        await _json(request, 400, {'error': 'expected_one_blob'});
+        return;
+      }
+      final hash = hashes.single;
+      final readable = await store.hasVerifiedBlob(hash);
+      final linked =
+          readable &&
+          await (_db.select(_db.attachments)
+                    ..where((row) => row.sha256.equals(hash))
+                    ..limit(1))
+                  .getSingleOrNull() !=
+              null;
+      await _json(request, 200, {
+        'missing': [if (!readable) hash],
+        if (linked) 'verifiedForEviction': hash,
+      });
+      return;
     }
     final missing = <String>[];
     for (final hash in hashes) {

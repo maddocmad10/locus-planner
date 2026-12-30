@@ -3,7 +3,19 @@ import 'package:drift/drift.dart';
 import '../db/app_database.dart';
 import '../models/reminder_kind.dart';
 import '../utils/app_clock.dart';
+import 'floating_time.dart';
 import 'reminder_identity.dart';
+
+/// A snooze belongs to the original task reminder, even after a title edit.
+/// Moving, clearing or completing the task retires that occurrence.
+bool matchesTaskReminder(TodoItem? task, DateTime occurrence) =>
+    task != null &&
+    !task.completed &&
+    FloatingTime.optional(
+          task.reminderAt,
+          task.floatingReminder,
+        )?.millisecondsSinceEpoch ==
+        occurrence.millisecondsSinceEpoch;
 
 /// One row the scheduler wants persisted. [id] is the OS-visible stable id;
 /// [occurrenceStart] is the event start or task reminder time.

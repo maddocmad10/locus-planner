@@ -89,6 +89,30 @@ void main() {
     await db.close();
   });
 
+  test('moving a snoozed task retires only the obsolete occurrence', () async {
+    final now = DateTime.now();
+    await insertTask(db, now, id: 'moved');
+    await service.refresh();
+    final original = (await store.all()).single;
+    await service.snooze(original.id, 10);
+    await db
+        .update(db.todoItems)
+        .write(const TodoItemsCompanion(title: Value('Retitled')));
+    await service.refresh();
+    expect((await store.activeSnoozes()).single.id, original.id);
+    await db
+        .update(db.todoItems)
+        .write(
+          TodoItemsCompanion(
+            reminderAt: Value(now.add(const Duration(days: 1))),
+          ),
+        );
+    toast.scheduled.clear();
+    await service.refresh();
+    expect(await store.activeSnoozes(), isEmpty);
+    expect(toast.accepted, isNot(contains(original.id)));
+    expect(toast.scheduled, hasLength(1));
+  });
   test('stable ids derive from the occurrence, not the fire time', () {
     final start = DateTime.utc(2026, 11, 20, 9);
     final first = stableReminderId(_reminder(start));

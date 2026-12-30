@@ -149,6 +149,13 @@ void main() {
       await restoredService.store.hasBlob(largeAttachment.sha256),
       isFalse,
     );
+    // An existing filename must not conceal a damaged destination blob.
+    await restoredService.store.putBytes(large);
+    await restoredService.store.blobFile(largeAttachment.sha256).writeAsBytes([
+      1,
+      2,
+      3,
+    ]);
     final report = await LocusArchiveService().restore(
       exportService: DataExportService(restoredDb, backupDirectory: archiveDir),
       db: restoredDb,
@@ -168,6 +175,7 @@ void main() {
       'Only on this device',
     );
     expect(report.blobsWritten, 3);
+    expect(report.missingHashes, isEmpty);
     expect(report.skippedRows, 0);
     final rows = await restoredDb.select(restoredDb.attachments).get();
     expect(rows, hasLength(3));

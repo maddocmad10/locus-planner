@@ -109,6 +109,8 @@ jobs:
           dart tool/verify_release_bundle.dart --platform=android --path=build/app/outputs/bundle/release/app-release.aab
           zipalign="$(find "$ANDROID_HOME/build-tools" -name zipalign | sort -V | tail -1)"
           "$zipalign" -c -P 16 4 build/app/outputs/flutter-apk/app-release.apk
+      - name: Test Android smoke checks
+        run: python3 -m unittest discover -s tool -p 'test_smoke_android_refill.py'
       - name: Exercise reminder refill on the minified Android bundle
         timeout-minutes: 12
         run: |
@@ -139,7 +141,7 @@ jobs:
             --bundle=build/app/outputs/bundle/release/app-release.aab --output="$RUNNER_TEMP/locus-smoke.apks" \
             --ks="$smoke_keystore" --ks-pass=pass:android --ks-key-alias=locus-smoke
           java -jar "$RUNNER_TEMP/locus-bundletool.jar" install-apks --apks="$RUNNER_TEMP/locus-smoke.apks"
-          python3 tool/smoke_android_refill.py
+          python3 tool/smoke_android_refill.py --ci-emulator
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: locus-android-apk

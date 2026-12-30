@@ -72,6 +72,20 @@ that step receives the following repository secrets.
 
 `dataExtractionRules` and `fullBackupContent` keep sync pairing state (the secure-storage token, and the SharedPreferences cursors and pinned desktop certificate) out of Android backups and device transfers. The planner data itself can still be backed up. After restoring onto a new phone, pair again; pairing again replaces the old entry for that phone on the desktop.
 
+## Verifying Android reminder refill
+
+On an isolated CI emulator with the release bundle installed, run
+`python3 tool/smoke_android_refill.py --ci-emulator`. This check creates a
+recurring reminder and kills the background process. It puts the test app
+in the active standby bucket before forcing job 7302. It retries dispatch
+once only if the emulator still reports a waiting job and there is no
+evidence of a process start. A crash, a started job without publication,
+a stale process ID or failure to schedule the next refill fails the check.
+
+Test ordinary battery restrictions separately on a physical device. The
+forced dispatch check cannot establish when Android will run a job without
+intervention. Leave the standby override off outside disposable emulators.
+
 ## Play Store and exact alarms
 
 ## Release build shape

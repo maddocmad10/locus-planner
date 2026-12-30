@@ -243,7 +243,8 @@ class ReminderInboxService {
         title = event.title;
       } else {
         final task = tasksById[reminder.entityId];
-        if (task == null || task.completed || task.reminderAt == null) {
+        if (task == null ||
+            !matchesTaskReminder(task, reminder.occurrenceStart)) {
           continue;
         }
         title = task.title;
@@ -380,10 +381,10 @@ class ReminderInboxService {
         title = event.title;
       } else {
         final task = tasksById[entityId];
-        if (task == null || task.completed) continue;
-        dueAt =
-            FloatingTime.optional(task.reminderAt, task.floatingReminder) ??
-            state.occurrenceStart;
+        if (task == null || !matchesTaskReminder(task, state.occurrenceStart)) {
+          continue;
+        }
+        dueAt = state.occurrenceStart;
         reminderAt = dueAt;
         title = task.title;
       }
@@ -618,6 +619,15 @@ class ReminderInboxService {
           ? _notifications.eventRemindersEnabled
           : _notifications.taskRemindersEnabled;
       if (!enabled) continue;
+      if (entry.reminder.kind == ReminderKind.task &&
+          !matchesTaskReminder(
+            await _db.getTodoItem(entry.reminder.entityId),
+            entry.reminder.occurrenceStart,
+          )) {
+        _snoozed.remove(entry.key);
+        changed = true;
+        continue;
+      }
       if (entry.snoozeUntil.isAfter(now)) {
         await _armSnooze(entry);
       } else {

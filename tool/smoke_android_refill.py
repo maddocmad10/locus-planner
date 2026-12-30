@@ -1,5 +1,6 @@
 """Exercise the refill engine through the UI of an installed release APK."""
 
+import argparse
 import re
 import subprocess
 import time
@@ -16,29 +17,85 @@ def adb(*args):
     )
 
 
+def wait_for_launcher():
+    """A boot-complete emulator may still have an unresponsive System UI."""
+    adb("shell", "input", "keyevent", "KEYCODE_HOME")
+    deadline = time.monotonic() + 120
+    ready = False
+    while time.monotonic() < deadline:
+        try:
+            began = time.monotonic()
+            root = ui_tree()
+            # Fresh, slow emulators occasionally cover the launcher with a
+            # System UI ANR. Never dismiss a Locus crash or a permission dialog.
+            wait = root.find(".//node[@resource-id='android:id/aerr_wait']")
+            if wait is not None:
+                ready = False
+                windows = adb("shell", "dumpsys", "window")
+                if re.search(r"mCurrentFocus=.*Not Responding: com\.android\.systemui\b", windows):
+                    tap_node(wait)
+                    time.sleep(2)
+                    continue
+            # Require two responsive frames after boot or a System UI stall.
+            responsive = time.monotonic() - began < 8 and any(
+                "launcher" in n.get("package", "") for n in root.iter("node")
+            )
+            if ready and responsive:
+                return
+            ready = responsive
+        except (subprocess.CalledProcessError, ET.ParseError, subprocess.TimeoutExpired):
+            ready = False
+        time.sleep(2)
+    raise SystemExit("Emulator launcher did not become usable")
+
+
+def ui_tree():
+    path = "/sdcard/locus-smoke.xml"
+    # uiautomator can exit zero on "null root" without updating the file.
+    output = adb("shell", "uiautomator", "dump", path)
+    if path not in output:
+        raise ET.ParseError("UI hierarchy unavailable")
+    return ET.fromstring(adb("exec-out", "cat", path))
+
+
+def tap_node(node):
+    x1, y1, x2, y2 = map(int, re.findall(r"\d+", node.attrib["bounds"]))
+    adb("shell", "input", "tap", str((x1 + x2) // 2), str((y1 + y2) // 2))
+
+
 def tap(label, attribute=None, *, wait_until_gone=False):
+    print(f"Waiting for {label}", flush=True)
     deadline = time.monotonic() + 40
     tapped = False
     attrs = (attribute,) if attribute else ("text", "content-desc")
     while time.monotonic() < deadline:
         try:
-            adb("shell", "uiautomator", "dump", "/sdcard/locus-smoke.xml")
-            root = ET.fromstring(adb("exec-out", "cat", "/sdcard/locus-smoke.xml"))
+            root = ui_tree()
         except (subprocess.CalledProcessError, ET.ParseError):
+            time.sleep(1)
+            continue
+        if label == "At start" and not any(
+            n.get("text") == "RefillSmoke daily tomorrow 9am" for n in root.iter("node")
+        ):
+            time.sleep(1)
+            continue
+        if label == "At start" and adb(
+            "shell", "dumpsys input_method | grep 'mInputShown=true' || true"
+        ).strip():
+            adb("shell", "input", "keyevent", "KEYCODE_BACK")
             time.sleep(1)
             continue
         for node in root.iter("node"):
             if not any(node.attrib.get(key) == label for key in attrs):
                 continue
             if node.attrib.get("enabled") == "true":
-                x1, y1, x2, y2 = map(int, re.findall(r"\d+", node.attrib["bounds"]))
-                adb("shell", "input", "tap", str((x1 + x2) // 2), str((y1 + y2) // 2))
+                tap_node(node)
                 if not wait_until_gone:
                     return
                 tapped = True
             break
         else:
-            if tapped:
+            if tapped and any(n.get("package") == PACKAGE for n in root.iter("node")):
                 return
         time.sleep(1)
     if tapped:
@@ -92,42 +149,133 @@ def kill_background_process():
     raise SystemExit("Could not stop the background Locus process")
 
 
-adb("shell", "wm", "dismiss-keyguard")
-adb("shell", "pm", "grant", PACKAGE, "android.permission.POST_NOTIFICATIONS")
-adb("logcat", "-c")
-adb("shell", "am", "start", "-W", "-n", f"{PACKAGE}/.MainActivity")
-tap("Quick capture")
-tap("android.widget.EditText", attribute="class")
-adb("shell", "input", "text", "RefillSmoke%sdaily%stomorrow%s9am")
-if adb("shell", "dumpsys input_method | grep 'mInputShown=true' || true").strip():
-    adb("shell", "input", "keyevent", "KEYCODE_BACK")
-tap("At start")
-tap("Save locally", wait_until_gone=True)
+def active_standby():
+    # Only on a disposable emulator. A forced run can still sit waiting in
+    # NEVER. Check the scheduler's view as well as the activity manager's.
+    adb("shell", "am", "set-standby-bucket", PACKAGE, "active")
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        bucket = adb("shell", "am", "get-standby-bucket", PACKAGE).strip()
+        jobs = adb("shell", "dumpsys", "jobscheduler", PACKAGE)
+        if bucket == "10" and "Standby bucket: ACTIVE" in jobs:
+            print("Emulator standby bucket ACTIVE", flush=True)
+            return
+        time.sleep(1)
+    raise SystemExit("Android did not activate the emulator app's standby bucket")
 
-wait_for_scheduled_refill()
-adb("shell", "input", "keyevent", "KEYCODE_HOME")
-wait_until_backgrounded()
-original_pids = kill_background_process()
-wait_for_scheduled_refill()
-adb("logcat", "-b", "main", "-c")
-if process_ids():
-    raise SystemExit("Locus restarted before the cold refill job was forced")
-adb("shell", "cmd", "jobscheduler", "run", "-f", PACKAGE, REFILL_JOB)
-deadline = time.monotonic() + 60
-while time.monotonic() < deadline:
-    crash = adb("logcat", "-b", "crash", "-d")
-    if re.search(r"Process: com\.locusplanner\.app(?:[:,\s])", crash):
-        raise SystemExit("Locus crashed during the minified-build smoke test")
-    job_log = adb("logcat", "-b", "main", "-d", "-v", "brief", "-s", "ReminderRefillJob:I")
-    refreshed = set(re.findall(r"ReminderRefillJob\s*\(\s*(\d+)\): Reminder plan refreshed", job_log))
-    new_pids = refreshed - original_pids
-    if new_pids:
-        wait_for_scheduled_refill()
-        print(
-            f"Cold-process Android reminder plan refreshed in PID {', '.join(sorted(new_pids))} "
-            f"after stopping PID {', '.join(sorted(original_pids))}"
-        )
-        break
-    time.sleep(2)
-else:
-    raise SystemExit("The minified app did not refresh its reminder plan in a new process")
+
+def job_state():
+    try:
+        return set(adb("shell", "cmd", "jobscheduler", "get-job-state", PACKAGE, REFILL_JOB).split())
+    except subprocess.CalledProcessError:
+        # A job can briefly disappear between completion and rearming.
+        return set()
+
+
+def force_and_check(original_pids, emulator):
+    adb("logcat", "-b", "main", "-c")
+    if emulator:
+        adb("logcat", "-b", "events", "-c")
+    for attempt in range(2):
+        if emulator:
+            active_standby()
+        if process_ids():
+            raise SystemExit("Locus restarted before the cold refill job was forced")
+        reply = adb("shell", "cmd", "jobscheduler", "run", "-f", PACKAGE, REFILL_JOB)
+        print(f"Dispatch {attempt + 1}: {reply.strip()}", flush=True)
+        deadline = time.monotonic() + 20
+        started = False
+        while True:
+            crash = adb("logcat", "-b", "crash", "-d")
+            if re.search(r"Process: com\.locusplanner\.app(?:[:,\s])", crash):
+                raise SystemExit("Locus crashed during the minified-build smoke test")
+            log = adb("logcat", "-b", "main", "-d", "-v", "brief", "-s", "ReminderRefillJob:I")
+            refreshed = set(re.findall(r"ReminderRefillJob\s*\(\s*(\d+)\): Reminder plan refreshed", log))
+            new_pids = refreshed - original_pids
+            if new_pids:
+                wait_for_scheduled_refill()
+                print(
+                    f"Cold-process Android reminder plan refreshed in PID {', '.join(sorted(new_pids))} "
+                    f"after stopping PID {', '.join(sorted(original_pids))}"
+                )
+                return
+            state = job_state()
+            if not started and ("active" in state or process_ids() or refreshed):
+                started = True
+                deadline = time.monotonic() + 60
+                print("Refill dispatched, waiting for a new process to publish", flush=True)
+            if time.monotonic() >= deadline:
+                if started:
+                    raise SystemExit("Refill dispatched but no new process published a plan")
+                # Never retry a failed launch, a queued job or a short-lived
+                # process missed between polls. Only an idle emulator may retry.
+                events = adb("logcat", "-b", "events", "-d", "-s", "am_proc_start:I")
+                if (attempt or not emulator or "waiting" not in state
+                        or "pending" in state or PACKAGE in events):
+                    raise SystemExit(f"No confirmed refill dispatch, scheduler state {sorted(state)}")
+                print("Job remained waiting without a process start, retrying dispatch once", flush=True)
+                break
+            time.sleep(1)
+
+
+def diagnostics():
+    # Keep job and lifecycle metadata only. UI dumps and arbitrary logs can
+    # contain user data and must not be printed in Actions.
+    checks = [
+        ("bucket", ("shell", "am", "get-standby-bucket", PACKAGE)),
+        ("pids", ("shell", "pidof", PACKAGE)),
+        ("scheduler", ("shell", "dumpsys", "jobscheduler", PACKAGE)),
+        ("focus", ("shell", "dumpsys", "window")),
+    ]
+    for name, args in checks:
+        try:
+            output = adb(*args)
+            if name == "focus":
+                output = "\n".join(line.strip() for line in output.splitlines()
+                                   if "mCurrentFocus=" in line and
+                                   (PACKAGE in line or "com.android.systemui" in line))
+            if name == "scheduler":
+                output = "\n".join(line.strip() for line in output.splitlines()
+                                   if REFILL_JOB in line or "Standby bucket:" in line
+                                   or "Unsatisfied constraints:" in line)
+            print(f"{name}: {output.strip()[-1800:]}", flush=True)
+        except subprocess.SubprocessError:
+            print(f"{name}: unavailable", flush=True)
+
+
+def run(emulator):
+    if emulator and adb("shell", "getprop", "ro.kernel.qemu").strip() != "1":
+        raise SystemExit("The CI standby override is restricted to an emulator")
+    adb("shell", "wm", "dismiss-keyguard")
+    if emulator:
+        wait_for_launcher()
+    adb("shell", "pm", "grant", PACKAGE, "android.permission.POST_NOTIFICATIONS")
+    adb("logcat", "-c")
+    launch = adb("shell", "am", "start", "-W", "-n", f"{PACKAGE}/.MainActivity")
+    for line in launch.splitlines():
+        if line.startswith(("Status:", "LaunchState:", "WaitTime:")):
+            print(line, flush=True)
+    tap("Quick capture")
+    tap("android.widget.EditText", attribute="class")
+    adb("shell", "input", "text", "RefillSmoke%sdaily%stomorrow%s9am")
+    tap("At start")
+    tap("Save locally", wait_until_gone=True)
+
+    wait_for_scheduled_refill()
+    adb("shell", "input", "keyevent", "KEYCODE_HOME")
+    wait_until_backgrounded()
+    original_pids = kill_background_process()
+    wait_for_scheduled_refill()
+    force_and_check(original_pids, emulator)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--ci-emulator", action="store_true",
+                        help="Prepare an isolated emulator for the forced dispatch check")
+    options = parser.parse_args()
+    try:
+        run(options.ci_emulator)
+    except (SystemExit, subprocess.SubprocessError):
+        diagnostics()
+        raise

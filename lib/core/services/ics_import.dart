@@ -48,6 +48,40 @@ class IcsSeriesClock {
   }
 }
 
+/// Calendar days are added in the series time zone before elapsed time.
+class IcsDuration {
+  const IcsDuration(this.days, this.time);
+  final int days;
+  final Duration time;
+
+  DateTime endAt(DateTime start, IcsSeriesClock clock) {
+    final base = days == 0
+        ? start
+        : clock.instant(clock.civil(start).add(Duration(days: days)));
+    return base.add(time);
+  }
+
+  static IcsDuration? parse(String raw, {required bool allDay}) {
+    final value = raw.trim().toUpperCase();
+    final match = RegExp(
+      r'^\+?P(?:(\d{1,9})W|(?:(\d{1,9})D)?(?:T(?:(\d{1,9})H)?(?:(\d{1,9})M)?(?:(\d{1,9})S)?)?)$',
+    ).firstMatch(value);
+    if (match == null ||
+        value.endsWith('T') ||
+        (allDay && value.contains('T'))) {
+      return null;
+    }
+    int part(int index) => int.parse(match.group(index) ?? '0');
+    final days = part(1) * 7 + part(2);
+    final seconds = part(3) * 3600 + part(4) * 60 + part(5);
+    // Keep arithmetic within the range of four-digit calendar years.
+    if (days + seconds ~/ 86400 > 3660000 || (days == 0 && seconds == 0)) {
+      return null;
+    }
+    return IcsDuration(days, Duration(seconds: seconds));
+  }
+}
+
 /// One VEVENT read from an iCalendar file, before it is written to the
 /// database. Times are local [DateTime] values, matching the planner's model.
 class IcsEvent {
@@ -57,6 +91,7 @@ class IcsEvent {
     this.description,
     required this.start,
     this.end,
+    this.explicitDuration,
     this.category = 'general',
     this.isAllDay = false,
     this.tzid,
@@ -81,6 +116,7 @@ class IcsEvent {
   final String? description;
   final DateTime start;
   final DateTime? end;
+  final IcsDuration? explicitDuration;
   final String category;
 
   /// Date-only event (`VALUE=DATE`). It imports at local midnight with no
@@ -339,10 +375,11 @@ class IcsParser {
     DateTime? end;
     if (endProperty != null) {
       final parsedEnd = _parseDate(endProperty);
-      if (parsedEnd != null) {
-        if (!parsedEnd.tzResolved) timezoneFallbacks++;
-        if (parsedEnd.value.isAfter(start.value)) end = parsedEnd.value;
+      if (parsedEnd == null || parsedEnd.isAllDay != start.isAllDay) {
+        return null;
       }
+      if (!parsedEnd.tzResolved) timezoneFallbacks++;
+      if (parsedEnd.value.isAfter(start.value)) end = parsedEnd.value;
     }
 
     final description = _first(values, 'DESCRIPTION');
@@ -353,9 +390,10 @@ class IcsParser {
     final uid = _first(values, 'UID')?.value.trim();
     final tzid = startProperty.parameters['TZID'];
     final recurrenceIdProperty = _first(values, 'RECURRENCE-ID');
-    final recurrenceId = recurrenceIdProperty == null
+    final parsedId = recurrenceIdProperty == null
         ? null
-        : _parseDate(recurrenceIdProperty)?.value;
+        : _parseDate(recurrenceIdProperty);
+    final recurrenceId = parsedId?.value;
 
     final exdates = <DateTime>[];
     var exdatesIgnored = 0;
@@ -368,7 +406,9 @@ class IcsParser {
             value: raw,
           ),
         );
-        if (parsed == null) {
+        if (parsed == null ||
+            !parsed.tzResolved ||
+            parsed.isAllDay != start.isAllDay) {
           exdatesIgnored++;
         } else {
           exdates.add(parsed.value);
@@ -380,7 +420,9 @@ class IcsParser {
         exdatesIgnored > 0 ||
         (values['RRULE']?.length ?? 0) > 1 ||
         (recurrenceIdProperty != null &&
-            (recurrenceId == null ||
+            (parsedId == null ||
+                !parsedId.tzResolved ||
+                parsedId.isAllDay != start.isAllDay ||
                 recurrenceIdProperty.parameters.containsKey('RANGE')));
     final rdates = <DateTime>[];
     for (final property in values['RDATE'] ?? const <_IcsProperty>[]) {
@@ -411,6 +453,18 @@ class IcsParser {
           ? null
           : _locationFor(tzid),
     );
+    final durationProperty = _first(values, 'DURATION');
+    IcsDuration? duration;
+    if (durationProperty != null) {
+      if (endProperty != null || values['DURATION']!.length != 1) return null;
+      duration = IcsDuration.parse(
+        durationProperty.value,
+        allDay: start.isAllDay,
+      );
+      if (duration == null) return null;
+      end = duration.endAt(start.value, clock);
+      if (end.year > 9999) return null;
+    }
     final rrule = _parseRule(
       _first(values, 'RRULE')?.value,
       clock.civil(start.value),
@@ -426,6 +480,7 @@ class IcsParser {
             : _unescapeIcsText(description.value),
         start: start.value,
         end: end,
+        explicitDuration: duration,
         category: category,
         isAllDay: start.isAllDay,
         tzid: tzid,
@@ -536,10 +591,30 @@ class IcsParser {
     return list.first;
   }
 
+  // Dart normalizes out-of-range fields instead of rejecting them. Validate
+  // the original civil fields before applying a zone or publishing a feed.
+  static bool _validCalendarFields(String value) {
+    final fields = RegExp(
+      r'^(\d{4})-?(\d{2})-?(\d{2})(?:[Tt ](\d{2}):?(\d{2})(?::?(\d{2}))?)?',
+    ).firstMatch(value);
+    if (fields == null) return false;
+    int part(int index) => int.parse(fields.group(index) ?? '0');
+    final year = part(1), month = part(2), day = part(3);
+    return year > 0 &&
+        month >= 1 &&
+        month <= 12 &&
+        day >= 1 &&
+        day <= DateTime.utc(year, month + 1, 0).day &&
+        part(4) < 24 &&
+        part(5) < 60 &&
+        part(6) < 60;
+  }
+
   static ({DateTime value, bool tzResolved, bool isAllDay})? _parseDate(
     _IcsProperty property,
   ) {
     final value = property.value.trim();
+    if (!_validCalendarFields(value)) return null;
     final dateOnly = RegExp(r'^(\d{4})(\d{2})(\d{2})$').firstMatch(value);
     if (dateOnly != null) {
       return (
@@ -766,6 +841,7 @@ class IcsParser {
 
   static DateTime? _parseUntil(String raw) {
     final value = raw.trim();
+    if (!_validCalendarFields(value)) return null;
     final dateOnly = RegExp(r'^(\d{4})(\d{2})(\d{2})$').firstMatch(value);
     if (dateOnly != null) {
       return DateTime(

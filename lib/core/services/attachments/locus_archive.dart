@@ -461,7 +461,7 @@ class LocusArchiveService {
           );
         }
         if (seen.add(hash)) {
-          if (!await attachments.store.hasBlob(hash)) {
+          if (!await attachments.store.hasVerifiedBlob(hash)) {
             final stored = await attachments.store.putBytes(bytes);
             if (stored != hash) {
               throw const LocusArchiveException(

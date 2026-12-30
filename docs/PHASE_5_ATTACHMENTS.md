@@ -152,7 +152,11 @@ The desktop server advertises `attachments-v1` and `maxBlobBytes` through
 `GET /api/v1/status` (and `/api/v1/health`). New authenticated routes:
 
 - `POST /api/v1/blobs/missing` — up to 200 SHA-256 hashes, returns the subset
-  the desktop does not hold.
+  the desktop does not hold. A desktop advertising `blob-eviction-proof-v1`
+  accepts a single hash with `verifyForEviction` set to true. It returns
+  `verifiedForEviction` with that hash only after checking the sealed contents,
+  plaintext digest and a live reference. An unreadable or missing blob needs
+  repair before the phone can evict its copy.
 - `PUT /api/v1/blobs/{sha256}` — requires `Content-Length` (411 otherwise),
   caps the body at 25 MB, limits concurrent uploads, probes free disk space
   (best-effort), hashes while receiving, rejects a mismatch with 422, and only
@@ -169,7 +173,8 @@ hash, regenerate a 256 px
 thumbnail for images, and record `present` / `failed` in `attachment_blobs`.
 `Settings > Security > Attachments` offers **Auto** (files and images up to
 2 MB), **All** and **Manual**. Above 500 MB, the phone evicts the least recently
-used files that the desktop confirmed it already had in this exchange. A sync
+used files after fresh verification. Phones keep copies when paired with older
+desktops that only support inventory lookups. A sync
 scan does not count as opening a file. Pinned files, files retained for Undo,
 new transfers and files without a confirmed second copy can keep the cache
 above that target. If either store is unavailable with attachments pending,
@@ -196,8 +201,8 @@ paired phone receive the result. `md1` wins if either side used it.
 - The writer streams the manifest and each blob directly through the chunked
   cipher, and the reader decrypts on demand; no plaintext container is written
   to disk, even temporarily.
-- Restore verifies every hash before writing, skips a blob that already exists,
-  writes missing blobs, regenerates 256 px thumbnails for image attachments and
+- Restore verifies every hash before writing, reuses verified local copies,
+  replaces damaged or missing blobs, regenerates 256 px thumbnails for image attachments and
   reports missing hashes without failing the metadata restore. A wrong
   passphrase, flipped byte, reordered chunk or truncated file fails closed.
 - Settings > Data Management adds **Export Archive with Attachments** and

@@ -1,0 +1,116 @@
+"""Regression tests for the release smoke checks. No connected device required."""
+
+import unittest
+from unittest.mock import patch
+
+import smoke_android_refill as smoke
+
+
+class RefillSmokeTests(unittest.TestCase):
+    def setUp(self):
+        self.clock = 0
+        self.runs = 0
+        self.bucket = "50"
+        self.state = "waiting"
+        self.process = ""
+        self.started = ""
+        self.crash = ""
+        self.publish_on = 2
+        self.pid = "2345"
+        for name, replacement in [
+            ("adb", self.fake_adb),
+            ("time", self),
+        ]:
+            mock = patch.object(smoke, name, replacement)
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def monotonic(self):
+        return self.clock
+
+    def sleep(self, seconds):
+        self.clock += seconds
+        self.assertLess(self.clock, 100)
+
+    def fake_adb(self, *args):
+        if "set-standby-bucket" in args:
+            self.bucket = "10"
+        if "get-standby-bucket" in args:
+            return self.bucket
+        if "dumpsys" in args:
+            return "Standby bucket: ACTIVE" if self.bucket == "10" else "Standby bucket: NEVER"
+        if "run" in args:
+            self.runs += 1
+            return "Running job [FORCED]"
+        if "get-job-state" in args:
+            return self.state
+        if "pidof" in args[-1] and self.runs:
+            return self.process
+        if "crash" in args:
+            return self.crash
+        if "events" in args:
+            return self.started
+        if "ReminderRefillJob:I" in args and self.runs >= self.publish_on:
+            return f"I/ReminderRefillJob( {self.pid}): Reminder plan refreshed"
+        return ""
+
+    def check_failure(self, reason, emulator=True):
+        with self.assertRaisesRegex(SystemExit, reason):
+            smoke.force_and_check({"1234"}, emulator)
+        self.assertEqual(self.runs, 1)
+
+    def test_undispatched_job_gets_one_retry_on_active_emulator(self):
+        smoke.force_and_check({"1234"}, True)
+        self.assertEqual((self.bucket, self.runs), ("10", 2))
+
+    def test_never_dispatched_is_bounded(self):
+        self.publish_on = 3
+        with self.assertRaisesRegex(SystemExit, "No confirmed"):
+            smoke.force_and_check({"1234"}, True)
+        self.assertEqual(self.runs, 2)
+
+    def test_no_standby_change_or_retry_on_real_device(self):
+        self.check_failure("No confirmed", emulator=False)
+        self.assertEqual(self.bucket, "50")
+        with self.assertRaisesRegex(SystemExit, "restricted to an emulator"):
+            smoke.run(True)
+
+    def test_launched_process_cannot_be_retried(self):
+        self.process = self.pid
+        self.check_failure("no new process published")
+
+    def test_short_lived_process_cannot_be_retried(self):
+        self.started = f"am_proc_start: {smoke.PACKAGE}"
+        self.check_failure("No confirmed")
+
+    def test_crash_fails_immediately(self):
+        self.crash = f"Process: {smoke.PACKAGE}, PID: 2345"
+        self.check_failure("crashed")
+        self.assertEqual(self.clock, 0)
+
+    def test_old_pid_cannot_satisfy_the_check(self):
+        self.pid = "1234"
+        self.publish_on = 1
+        self.check_failure("no new process published")
+
+    def test_publication_without_rearm_fails(self):
+        self.publish_on = 1
+        self.state = "active"
+        self.check_failure("did not schedule")
+
+    def test_only_wait_for_an_unresponsive_system_ui(self):
+        alert = smoke.ET.fromstring(
+            '<root><node resource-id="android:id/aerr_wait" bounds="[1,2][5,6]"/></root>'
+        )
+        home = smoke.ET.fromstring('<root><node package="com.android.launcher3"/></root>')
+        for package, expected in [("com.android.systemui", 1), (smoke.PACKAGE, 0)]:
+            focus = f"mCurrentFocus=Window Not Responding: {package}"
+            with patch.object(smoke, "ui_tree", side_effect=[alert, home, home]), \
+                    patch.object(smoke, "adb", return_value=focus), \
+                    patch.object(smoke, "tap_node") as tap:
+                smoke.wait_for_launcher()
+                self.assertEqual(tap.call_count, expected)
+
+    def test_null_root_cannot_reuse_stale_xml(self):
+        with self.assertRaises(smoke.ET.ParseError):
+            smoke.ui_tree()

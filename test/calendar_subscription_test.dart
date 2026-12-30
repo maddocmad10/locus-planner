@@ -871,5 +871,126 @@ void main() {
         expect(await service.occurrencesBetween(nextDay, nextDay), isEmpty);
       },
     );
+
+    test(
+      'cache includes events already underway at its lower boundary',
+      () async {
+        await publish(
+          _event(
+                uid: 'long',
+                summary: 'Project',
+                start: '20261201T090000',
+                end: '20270201T100000',
+              ) +
+              _event(
+                uid: 'weekly',
+                summary: 'Course',
+                start: '20261201T090000',
+                end: '20270201T100000',
+                rrule: 'FREQ=WEEKLY;COUNT=2',
+              ),
+        );
+        expect(
+          await starts(),
+          unorderedEquals([
+            DateTime(2026, 12, 1, 9),
+            DateTime(2026, 12, 1, 9),
+            DateTime(2026, 12, 8, 9),
+          ]),
+        );
+      },
+    );
+
+    test(
+      'unresolved or mismatched exception dates preserve the published cache',
+      () async {
+        final source = await publish(series('FREQ=DAILY;COUNT=2'));
+        for (final property in [
+          'EXDATE;TZID=Unresolvable/Name:20270131T090000',
+          'RECURRENCE-ID;TZID=Unresolvable/Name:20270131T090000',
+          'EXDATE;VALUE=DATE:20270131',
+        ]) {
+          next = CalendarFetchResult(
+            statusCode: 200,
+            body: _calendar(
+              series(
+                'FREQ=DAILY;COUNT=2',
+              ).replaceFirst('END:VEVENT', '$property\nEND:VEVENT'),
+            ),
+          );
+          await expectLater(
+            service.refresh(source.id),
+            throwsStateError,
+            reason: property,
+          );
+          expect(
+            (await service.sources()).single.cacheRevision,
+            source.cacheRevision,
+          );
+          expect(await starts(), [
+            DateTime(2027, 1, 31, 9),
+            DateTime(2027, 2, 1, 9),
+          ]);
+        }
+      },
+    );
+
+    test('duration applies to every timed and date-only occurrence', () async {
+      await publish(
+        series(
+              'FREQ=DAILY;COUNT=2',
+            ).replaceFirst('END:VEVENT', 'DURATION:PT3H\nEND:VEVENT') +
+            _event(
+              uid: 'week',
+              summary: 'Week',
+              start: '20270208',
+            ).replaceFirst('END:VEVENT', 'DURATION:P1W\nEND:VEVENT'),
+      );
+      final timed = await service.occurrencesBetween(
+        DateTime(2027, 1, 31),
+        DateTime(2027, 2, 1),
+      );
+      expect(timed, hasLength(2));
+      for (final row in timed) {
+        expect(row.end!.difference(row.start!), const Duration(hours: 3));
+      }
+      final sunday = DateTime(2027, 2, 14);
+      expect(await service.occurrencesBetween(sunday, sunday), hasLength(1));
+      final monday = DateTime(2027, 2, 15);
+      expect(await service.occurrencesBetween(monday, monday), isEmpty);
+    });
+
+    test(
+      'invalid civil fields and invalid durations cannot replace a good feed',
+      () async {
+        final source = await publish(series());
+        for (final property in [
+          'DTSTART:20270231T090000',
+          'DTSTART:20270229',
+          'DTSTART:20270131T246000Z',
+          'DTSTART:20270131T090000\nDTEND:20270231T090000',
+          'DTSTART:20270131T090000\nRRULE:FREQ=DAILY;UNTIL=20270231T090000',
+          'DTSTART:20270131T090000\nDURATION:PT',
+          'DTSTART:20270131T090000\nDURATION:PT2H\nDTEND:20270131T110000',
+        ]) {
+          next = CalendarFetchResult(
+            statusCode: 200,
+            body: _calendar(
+              series().replaceFirst('DTSTART:20270131T090000', property),
+            ),
+          );
+          await expectLater(
+            service.refresh(source.id),
+            throwsStateError,
+            reason: property,
+          );
+          expect(
+            (await service.sources()).single.cacheRevision,
+            source.cacheRevision,
+          );
+          expect(await starts(), [DateTime(2027, 1, 31, 9)]);
+        }
+      },
+    );
   });
 }

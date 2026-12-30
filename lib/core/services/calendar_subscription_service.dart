@@ -442,14 +442,20 @@ class CalendarSubscriptionService {
             : clock.civil(event.recurrenceEnd!),
         recurrenceExceptions: '[]',
       );
+      // Include earlier starts whose exclusive end overlaps the cache.
+      // Allow a day of zone offset variation for nominal calendar durations.
+      final span = _endAt(event, event.start).difference(event.start);
+      final earliest = from.subtract(span).subtract(const Duration(days: 1));
       final starts = _seriesStarts(
         event,
         probe,
-        from,
+        earliest,
         to,
       ).followedBy(event.rdates);
       for (final start in starts) {
-        if (start.isBefore(from) || !start.isBefore(to)) continue;
+        if (!start.isBefore(to) || !_endAt(event, start).isAfter(from)) {
+          continue;
+        }
         final key = start.millisecondsSinceEpoch;
         if (excluded.contains(key) || !seen.add(key)) continue;
         if (overrides.containsKey('$uid|$key')) continue;
@@ -475,7 +481,7 @@ class CalendarSubscriptionService {
       if (uid == null ||
           moved.cancelled ||
           cancelled.contains(uid) ||
-          moved.start.isBefore(from) ||
+          !_endAt(moved, moved.start).isAfter(from) ||
           !moved.start.isBefore(to)) {
         continue;
       }
@@ -537,6 +543,21 @@ class CalendarSubscriptionService {
     }
   }
 
+  DateTime _endAt(IcsEvent event, DateTime start) {
+    final duration = event.explicitDuration;
+    if (duration != null) return duration.endAt(start, event.clock);
+    final end = event.end;
+    if (event.isAllDay) {
+      return DayMath.addDays(
+        start,
+        end == null ? 1 : DayMath.calendarDaysBetween(event.start, end),
+      );
+    }
+    return start.add(
+      end == null ? const Duration(minutes: 30) : end.difference(event.start),
+    );
+  }
+
   CalendarFeedOccurrence _row({
     required String sourceId,
     required String uid,
@@ -545,12 +566,10 @@ class CalendarSubscriptionService {
     required IcsEvent event,
     required DateTime start,
   }) {
-    final end = event.end == null
-        ? null
-        : start.add(event.end!.difference(event.start));
+    final end = _endAt(event, start);
     if (event.isAllDay) {
       final startDate = _dateKey(start);
-      final endDate = _dateKey(end ?? DayMath.addDays(start, 1));
+      final endDate = _dateKey(end);
       return CalendarFeedOccurrence(
         sourceId: sourceId,
         uid: uid,
@@ -574,7 +593,7 @@ class CalendarSubscriptionService {
       allDay: false,
       tzid: event.tzid,
       start: start,
-      end: end ?? start.add(const Duration(minutes: 30)),
+      end: end,
       startDate: null,
       endDate: null,
     );

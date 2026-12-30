@@ -98,28 +98,42 @@ class AttachmentStore {
     return await file.exists() ? file.length() : null;
   }
 
+  /// Existence is only a cache hint. A durable copy must authenticate and
+  /// match its content address. Propagate I/O failures, which may be transient.
+  Future<bool> hasVerifiedBlob(String hash) async {
+    if (!await hasBlob(hash)) return false;
+    try {
+      return await crypto.sealedFileSha256(blobFile(hash)) == hash;
+    } on AttachmentBlobCorruptException {
+      return false;
+    }
+  }
+
   /// Seals [plaintext] and returns its hex SHA-256.
   Future<String> putBytes(Uint8List plaintext) async {
-    final sha256Hex = sha256.convert(plaintext).toString();
-    final target = blobFile(sha256Hex);
-    if (await target.exists()) return sha256Hex;
+    final hash = sha256.convert(plaintext).toString();
+    final target = blobFile(hash);
+    if (await hasVerifiedBlob(hash)) return hash;
 
-    await blobsDirectory.create(recursive: true);
-    final temp = File(p.join(_importDirectory.path, '${_randomHex(12)}.part'));
-    await temp.writeAsBytes(crypto.sealBytes(plaintext), flush: true);
-    await target.parent.create(recursive: true);
+    final temp = await newImportFile();
     try {
-      await temp.rename(target.path);
-    } on FileSystemException {
-      // Another import won the race, or Windows refused to replace an existing
-      // file. Either way identical content is already present.
-      if (await target.exists()) {
-        await _deleteFile(temp);
-      } else {
-        rethrow;
+      await temp.writeAsBytes(crypto.sealBytes(plaintext), flush: true);
+      if (await crypto.sealedFileSha256(temp) != hash) {
+        throw const AttachmentBlobCorruptException(
+          'Staged attachment failed verification.',
+        );
       }
+      await target.parent.create(recursive: true);
+      try {
+        await temp.rename(target.path);
+      } on FileSystemException {
+        // Accept a concurrent import only if it published the same bytes.
+        if (!await hasVerifiedBlob(hash)) rethrow;
+      }
+      return hash;
+    } finally {
+      await _deleteFile(temp);
     }
-    return sha256Hex;
   }
 
   Future<Uint8List> readBytes(String sha256Hex) async {
