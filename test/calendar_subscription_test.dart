@@ -745,4 +745,131 @@ void main() {
       DateTime.utc(2026, 3, 9, 13),
     ]);
   });
+
+  group('external recurrence sets', () {
+    setUp(() {
+      final clock = AppClock.now;
+      addTearDown(() => AppClock.now = clock);
+      AppClock.now = () => DateTime(2027, 1, 20);
+    });
+    Future<CalendarSource> publish(String events) async {
+      next = CalendarFetchResult(
+        statusCode: 200,
+        body: _calendar(events),
+        etag: 'original',
+      );
+      final source = await service.addSource(
+        label: 'Work',
+        url: Uri.parse('https://example.com/team.ics'),
+      );
+      expect(source.lastSuccess, isNotNull);
+      return source;
+    }
+
+    Future<List<DateTime>> starts() async {
+      final rows = await service.occurrencesBetween(
+        DateTime(2027, 1, 20),
+        DateTime(2027, 6, 15),
+      );
+      return rows.map((r) => r.start!).toList();
+    }
+
+    String series([String? rule]) => _event(
+      uid: 'series',
+      summary: 'Example',
+      start: '20270131T090000',
+      rrule: rule,
+    );
+
+    test(
+      'RDATE, EXDATE and moved occurrences use exact original starts',
+      () async {
+        final master = series().replaceFirst(
+          'END:VEVENT',
+          'RDATE:20270131T090000,20270210T090000,20270210T100000,20270211T100000\n'
+              'EXDATE:20270210T100000\nEND:VEVENT',
+        );
+        final moved = _event(
+          uid: 'series',
+          summary: 'moved',
+          start: '20270212T130000',
+        ).replaceFirst('SUMMARY:', 'RECURRENCE-ID:20270211T100000\nSUMMARY:');
+        await publish(master + moved);
+        expect(await starts(), [
+          DateTime(2027, 1, 31, 9),
+          DateTime(2027, 2, 10, 9),
+          DateTime(2027, 2, 12, 13),
+        ]);
+      },
+    );
+
+    test('short months do not consume external COUNT', () async {
+      await publish(series('FREQ=MONTHLY;COUNT=3'));
+      expect(await starts(), [
+        DateTime(2027, 1, 31, 9),
+        DateTime(2027, 3, 31, 9),
+        DateTime(2027, 5, 31, 9),
+      ]);
+    });
+
+    test(
+      'month end RDATE is additive and excluded dates still consume COUNT',
+      () async {
+        await publish(
+          series('FREQ=MONTHLY;BYMONTHDAY=31;COUNT=2').replaceFirst(
+            'END:VEVENT',
+            'RDATE:20270228T090000\nEXDATE:20270331T090000\nEND:VEVENT',
+          ),
+        );
+        expect(await starts(), [
+          DateTime(2027, 1, 31, 9),
+          DateTime(2027, 2, 28, 9),
+        ]);
+      },
+    );
+
+    test('unsupported selectors preserve the last complete calendar', () async {
+      final source = await publish(series());
+      for (final rule in [
+        'FREQ=DAILY;BYDAY=MO,WE,FR;COUNT=3',
+        'FREQ=MONTHLY;BYMONTHDAY=1,31',
+        'FREQ=DAILY;BYHOUR=12',
+        'FREQ=WEEKLY;COUNT=0',
+      ]) {
+        next = CalendarFetchResult(
+          statusCode: 200,
+          body: _calendar(series(rule)),
+          etag: 'replacement',
+        );
+        await expectLater(
+          service.refresh(source.id),
+          throwsStateError,
+          reason: rule,
+        );
+        final current = (await service.sources()).single;
+        expect(current.lastError, 'unsupported_partial_feed');
+        expect(current.cacheRevision, source.cacheRevision);
+        expect(current.etag, 'original');
+        expect(await starts(), [DateTime(2027, 1, 31, 9)]);
+      }
+    });
+
+    test(
+      'a timed event ending at midnight is absent on the next day',
+      () async {
+        await publish(
+          _event(
+            uid: 'evening',
+            summary: 'Evening',
+            start: '20270201T230000',
+            end: '20270202T000000',
+          ),
+        );
+        final day = DateTime(2027, 2, 1);
+        expect(await service.occurrencesBetween(day, day), hasLength(1));
+        final nextDay = DateTime(2027, 2, 2);
+        expect(await service.occurrencesBetween(nextDay, nextDay), isEmpty);
+      },
+    );
+  });
 }

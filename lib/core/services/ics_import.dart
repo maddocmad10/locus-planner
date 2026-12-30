@@ -70,6 +70,7 @@ class IcsEvent {
     this.rawRrule,
     this.recurrenceRule,
     this.recurrenceEnd,
+    this.recurrenceCount,
     this.seriesSimplified = false,
     this.reminderMinutes,
     this.cancelled = false,
@@ -114,7 +115,10 @@ class IcsEvent {
   /// Last allowed start, generated from UNTIL or COUNT.
   final DateTime? recurrenceEnd;
 
-  /// True when [rawRrule] exists but [recurrenceRule] is null.
+  /// Feed expansion counts actual dates before EXDATEs and overrides.
+  final int? recurrenceCount;
+
+  /// True when any part of the recurrence set cannot be represented.
   final bool seriesSimplified;
 
   final int? reminderMinutes;
@@ -372,6 +376,12 @@ class IcsParser {
       }
     }
 
+    var incompleteSet =
+        exdatesIgnored > 0 ||
+        (values['RRULE']?.length ?? 0) > 1 ||
+        (recurrenceIdProperty != null &&
+            (recurrenceId == null ||
+                recurrenceIdProperty.parameters.containsKey('RANGE')));
     final rdates = <DateTime>[];
     for (final property in values['RDATE'] ?? const <_IcsProperty>[]) {
       for (final raw in property.value.split(',')) {
@@ -382,7 +392,13 @@ class IcsParser {
             value: raw,
           ),
         );
-        if (parsed != null) rdates.add(parsed.value);
+        if (parsed == null ||
+            parsed.isAllDay != start.isAllDay ||
+            !parsed.tzResolved) {
+          incompleteSet = true;
+        } else {
+          rdates.add(parsed.value);
+        }
       }
     }
 
@@ -426,7 +442,8 @@ class IcsParser {
         rawRrule: _first(values, 'RRULE')?.value,
         recurrenceRule: rrule.rule,
         recurrenceEnd: rrule.end,
-        seriesSimplified: rrule.simplified,
+        recurrenceCount: rrule.count,
+        seriesSimplified: rrule.simplified || incompleteSet,
         reminderMinutes: reminder,
         cancelled:
             (_first(values, 'STATUS')?.value.trim().toUpperCase() ?? '') ==
@@ -652,24 +669,53 @@ class IcsParser {
     return (totalSeconds / 60).ceil();
   }
 
-  static ({String? rule, DateTime? end, bool simplified}) _parseRule(
-    String? raw,
-    DateTime start,
-    IcsSeriesClock clock,
-  ) {
-    if (raw == null || raw.trim().isEmpty) {
-      return (rule: null, end: null, simplified: false);
+  static ({String? rule, DateTime? end, int? count, bool simplified})
+  _parseRule(String? raw, DateTime start, IcsSeriesClock clock) {
+    if (raw == null) {
+      return (rule: null, end: null, count: null, simplified: false);
     }
+    const unsupported = (rule: null, end: null, count: null, simplified: true);
     final parts = <String, String>{};
     for (final part in raw.split(';')) {
-      final equals = part.indexOf('=');
-      if (equals <= 0) continue;
-      parts[part.substring(0, equals).toUpperCase()] = part
-          .substring(equals + 1)
-          .toUpperCase();
+      final pair = part.split('=');
+      if (pair.length != 2 || pair.last.isEmpty) return unsupported;
+      final key = pair.first.toUpperCase();
+      if (parts.containsKey(key)) return unsupported;
+      parts[key] = pair.last.toUpperCase();
     }
-
-    final interval = int.tryParse(parts['INTERVAL'] ?? '1') ?? 1;
+    // An unhandled selector changes the dates. A subscription must retain
+    // the last complete generation instead of publishing a broader series.
+    final frequency = parts['FREQ'];
+    final allowed = {
+      'FREQ',
+      'INTERVAL',
+      'UNTIL',
+      'COUNT',
+      'WKST',
+      if (frequency == 'WEEKLY') 'BYDAY',
+      if (frequency == 'MONTHLY') 'BYMONTHDAY',
+    };
+    if (!allowed.containsAll(parts.keys) ||
+        (parts.containsKey('WKST') &&
+            !const {
+              'MO',
+              'TU',
+              'WE',
+              'TH',
+              'FR',
+              'SA',
+              'SU',
+            }.contains(parts['WKST'])) ||
+        (parts.containsKey('BYMONTHDAY') &&
+            int.tryParse(parts['BYMONTHDAY']!) != start.day)) {
+      return unsupported;
+    }
+    final interval = int.tryParse(parts['INTERVAL'] ?? '1');
+    final count = int.tryParse(parts['COUNT'] ?? '');
+    if (parts.containsKey('COUNT') &&
+        (parts.containsKey('UNTIL') || count == null || count < 1)) {
+      return unsupported;
+    }
     String? rule;
     switch (parts['FREQ']) {
       case 'DAILY':
@@ -696,44 +742,26 @@ class IcsParser {
           }
         }
       case 'MONTHLY':
-        if (!parts.containsKey('BYDAY') && !parts.containsKey('BYSETPOS')) {
-          final byMonthDay = int.tryParse(parts['BYMONTHDAY'] ?? '');
-          if ((byMonthDay == null || byMonthDay == start.day) &&
-              interval == 1) {
-            rule = Recurrence.monthly;
-          }
-        }
+        if (interval == 1) rule = Recurrence.monthly;
       case 'YEARLY':
-        if (!parts.containsKey('BYDAY') &&
-            !parts.containsKey('BYSETPOS') &&
-            !parts.containsKey('BYMONTH')) {
-          final byMonthDay = int.tryParse(parts['BYMONTHDAY'] ?? '');
-          if ((byMonthDay == null || byMonthDay == start.day) &&
-              interval == 1) {
-            rule = Recurrence.yearly;
-          }
-        }
+        if (interval == 1) rule = Recurrence.yearly;
     }
-
-    if (rule == null) {
-      return (rule: null, end: null, simplified: true);
-    }
-
+    if (rule == null) return unsupported;
     DateTime? end;
     final until = parts['UNTIL'];
     if (until != null) {
       end = _parseUntil(until);
-      if (end != null && !until.endsWith('Z')) {
+      if (end == null) return unsupported;
+      if (!until.endsWith('Z')) {
         end = clock.instant(end);
       }
     }
-    final count = int.tryParse(parts['COUNT'] ?? '');
-    if (count != null && count > 0) {
+    if (count != null) {
       final slot = Recurrence.occurrenceAt(start, rule, count - 1);
       final last = slot == null ? null : clock.instant(slot);
       if (last != null && (end == null || last.isBefore(end))) end = last;
     }
-    return (rule: rule, end: end, simplified: false);
+    return (rule: rule, end: end, count: count, simplified: false);
   }
 
   static DateTime? _parseUntil(String raw) {

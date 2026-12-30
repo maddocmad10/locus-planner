@@ -30,7 +30,7 @@ import '../../../core/providers/service_providers.dart';
 final mobileSyncClientProvider = Provider<MobileSyncClient>((ref) {
   return MobileSyncClient(
     ref.watch(databaseProvider),
-    storeLoader: () => ref.read(attachmentStoreProvider.future),
+    storeLoader: () => loadAttachmentStoreForSync(ref),
   );
 });
 
@@ -1079,9 +1079,17 @@ class MobileSyncClient {
     }
 
     final store = await _storeOrNull();
+    // Only pre-existing files confirmed by this peer are eviction candidates.
+    // New imports and uploads may still be waiting for a metadata receipt.
+    final confirmedRemote = <String>{};
     var uploadedCount = 0;
     if (status != null && store != null) {
-      uploadedCount = await _uploadLocalBlobs(host, status, store);
+      uploadedCount = await _uploadLocalBlobs(
+        host,
+        status,
+        store,
+        confirmedRemote,
+      );
     }
 
     var pushed = await _initialCursor(
@@ -1314,8 +1322,15 @@ class MobileSyncClient {
         host,
         status,
         store,
+        confirmedRemote,
       );
     }
+    final storageUnavailable =
+        storeLoader != null &&
+        (store == null ||
+            (_advertisesAttachments(status) &&
+                status?['blobsAvailable'] == false)) &&
+        await (_db.select(_db.attachments)..limit(1)).getSingleOrNull() != null;
 
     final openRepairs = await receiptStore.openRejectionCount(
       peerId: peerId,
@@ -1328,7 +1343,10 @@ class MobileSyncClient {
     // that was rejected and then successfully retried in this same exchange no
     // longer blocks it.
     final actionable =
-        openRepairs > 0 || reviewCount > 0 || failedDownloads > 0;
+        openRepairs > 0 ||
+        reviewCount > 0 ||
+        failedDownloads > 0 ||
+        storageUnavailable;
     final clean = !pushPartial && !pullPartial && !actionable;
     final outcome = clean
         ? SyncExchangeOutcome.clean
@@ -1346,6 +1364,8 @@ class MobileSyncClient {
           : null,
       errorCode: clean
           ? null
+          : storageUnavailable
+          ? 'attachment_storage_unavailable'
           : failedDownloads > 0
           ? 'attachment_download_failed'
           : outcome == SyncExchangeOutcome.partial
@@ -1354,6 +1374,9 @@ class MobileSyncClient {
     );
     if (_pairingStillCurrent(prefs, peerId)) {
       await prefs.setString(_lastSyncKey, AppClock.now().toIso8601String());
+    }
+    if (storageUnavailable) {
+      return 'Sync needs attention. Attachment storage is unavailable. Sync again to retry.';
     }
     if (failedDownloads > 0) {
       return 'Sync needs attention: $failedDownloads attachment download(s) failed. Sync again to retry.';
@@ -2103,17 +2126,20 @@ class MobileSyncClient {
     }
   }
 
-  bool _supportsAttachments(Map<String, dynamic> status) {
-    final features = status['features'];
+  bool _advertisesAttachments(Map<String, dynamic>? status) {
+    final features = status?['features'];
     return features is List &&
-        features.contains(LanSyncServer.featureAttachments) &&
-        status['blobsAvailable'] == true;
+        features.contains(LanSyncServer.featureAttachments);
   }
+
+  bool _supportsAttachments(Map<String, dynamic> status) =>
+      _advertisesAttachments(status) && status['blobsAvailable'] == true;
 
   Future<int> _uploadLocalBlobs(
     Uri host,
     Map<String, dynamic> status,
     AttachmentStore store,
+    Set<String> confirmedRemote,
   ) async {
     if (!_supportsAttachments(status)) return 0;
     final maxBlob = status['maxBlobBytes'] is int
@@ -2137,8 +2163,15 @@ class MobileSyncClient {
         body: {'hashes': batch},
       );
       final missing = response['missing'];
-      if (missing is! List) continue;
-      for (final hash in missing.whereType<String>()) {
+      if (missing is! List ||
+          !missing.every((h) => h is String && batch.contains(h))) {
+        throw const FormatException(
+          'Invalid attachment availability response.',
+        );
+      }
+      final pending = missing.cast<String>().toSet();
+      confirmedRemote.addAll(batch.where((hash) => !pending.contains(hash)));
+      for (final hash in pending) {
         final bytes = await store.readBytes(hash);
         if (bytes.length > maxBlob) continue;
         await _putBlob(host, hash, bytes);
@@ -2186,6 +2219,7 @@ class MobileSyncClient {
     Uri host,
     Map<String, dynamic> status,
     AttachmentStore store,
+    Set<String> confirmedRemote,
   ) async {
     if (!_supportsAttachments(status)) return (0, 0);
     final policy = await _downloadPolicy();
@@ -2199,10 +2233,7 @@ class MobileSyncClient {
     var failed = 0;
     for (final row in rows) {
       final hash = row.read<String>('sha256');
-      if (await store.hasBlob(hash)) {
-        await _touchBlob(hash);
-        continue;
-      }
+      if (await store.hasBlob(hash)) continue;
       final kind = row.read<String>('kind');
       final size = row.read<int>('size_bytes');
       if (policy == AttachmentRules.downloadPolicyAuto &&
@@ -2216,7 +2247,7 @@ class MobileSyncClient {
         failed++;
       }
     }
-    await _evictCache(store);
+    await _evictCache(store, confirmedRemote);
     return (downloaded, failed);
   }
 
@@ -2370,37 +2401,43 @@ class MobileSyncClient {
     );
   }
 
-  Future<void> _touchBlob(String hash) async {
-    await _db.customStatement(
-      'UPDATE attachment_blobs SET last_accessed_at = ? '
-      'WHERE sha256 = ? AND orphaned_at IS NULL',
-      [AppClock.now().millisecondsSinceEpoch, hash],
-    );
-  }
-
-  Future<void> _evictCache(AttachmentStore store) async {
-    if (await store.totalBlobBytes() <= AttachmentRules.phoneCacheCapBytes) {
-      return;
-    }
+  Future<void> _evictCache(
+    AttachmentStore store,
+    Set<String> confirmedRemote,
+  ) async {
+    if (confirmedRemote.isEmpty) return;
+    var total = await store.totalBlobBytes();
+    if (total <= AttachmentRules.phoneCacheCapBytes) return;
+    const eligible =
+        "pinned=0 AND state='present' AND orphaned_at IS NULL "
+        "AND EXISTS (SELECT 1 FROM attachments a WHERE a.sha256=attachment_blobs.sha256)";
     final rows = await _db
         .customSelect(
           'SELECT sha256 FROM attachment_blobs '
-          'WHERE pinned = 0 ORDER BY '
+          'WHERE $eligible ORDER BY '
           'COALESCE(last_accessed_at, 0) ASC',
         )
         .get();
-    var total = await store.totalBlobBytes();
     for (final row in rows) {
       if (total <= AttachmentRules.phoneCacheCapBytes) break;
       final hash = row.read<String>('sha256');
-      final length = await store.blobLength(hash);
-      await store.deleteBlob(hash);
-      await _db.customStatement(
-        "UPDATE attachment_blobs SET state = 'missing', has_thumb = 0 "
-        'WHERE sha256 = ?',
-        [hash],
-      );
-      if (length != null) total -= length;
+      if (!confirmedRemote.contains(hash)) continue;
+      await _db.transaction(() async {
+        final changed = await _db.customUpdate(
+          "UPDATE attachment_blobs SET state='missing',has_thumb=0 WHERE sha256=? AND $eligible",
+          variables: [Variable.withString(hash)],
+          updates: {_db.attachmentBlobs},
+        );
+        if (changed == 0) return;
+        final length = await store.blobLength(hash);
+        await store.deleteBlob(hash);
+        if (await store.hasBlob(hash)) {
+          throw const FileSystemException(
+            'Could not evict the cached attachment.',
+          );
+        }
+        total -= length ?? 0;
+      });
     }
   }
 

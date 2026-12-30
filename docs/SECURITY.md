@@ -25,12 +25,15 @@ what stays in plain form.
   authorize a new PIN. The replacement PIN must be entered before access.
 - The background timeout also applies while a picker or QR scanner is open.
 - Android hides widget and reminder titles when app lock is enabled, including
-  queued reminders. Incoming shares remain staged until the planner unlocks.
+  queued reminders. Active reminders keep their tap actions and receive
+  generic text without another alert. Incoming shares stay staged until unlock.
   Create a managed recovery key from Sync to enable damaged-PIN recovery.
   A separate recovery package protects against losing the device.
 - Windows stores each migrated PIN and attachment credential in a separate
-  DPAPI-protected file with a presence marker. An unavailable protected record
-  blocks access. Existing sealed attachments require their original key.
+  DPAPI-protected file with a presence marker. Temporary read failures keep
+  the app locked for retry. A damaged PIN record requires proof using the
+  current managed recovery key before reset. Existing sealed attachments
+  require their original key.
 - On Android, `FLAG_SECURE` is set while the lock is enabled, so the recent-apps
   thumbnail and screenshots do not show planner content. The lock overlay is
   installed above the Navigator, so dialogs and pushed routes are covered too.

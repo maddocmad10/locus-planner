@@ -12,6 +12,12 @@ import 'atomic_file.dart';
 import 'database_paths.dart';
 import 'windows_dpapi_store.dart';
 
+/// A per-key record exists but is malformed or lost. Ordinary I/O failures
+/// still propagate so callers can retry without replacing any data.
+class DamagedCredential extends StateError {
+  DamagedCredential() : super('The protected record is damaged or missing.');
+}
+
 /// Read the legacy Windows DPAPI map without the plugin's destructive fallback.
 /// Each migrated value lives in an independent atomically replaced record.
 /// A separate presence marker distinguishes missing data from first use.
@@ -50,8 +56,14 @@ class ProtectedCredentials {
   Future<Map<String, dynamic>?> _decode(File file) async {
     final bytes = await _bytes(file);
     if (bytes == null) return null;
-    return jsonDecode(WindowsDpapiStore.unprotect(Uint8List.fromList(bytes)))
-        as Map<String, dynamic>;
+    if (bytes.isEmpty) throw const FormatException('Empty credential');
+    final decoded = jsonDecode(
+      WindowsDpapiStore.unprotect(Uint8List.fromList(bytes)),
+    );
+    if (decoded is! Map<String, dynamic>) {
+      throw const FormatException('Invalid credential');
+    }
+    return decoded;
   }
 
   Future<File> _legacyFile() async =>
@@ -88,16 +100,29 @@ class ProtectedCredentials {
     }
     return _serial(() async {
       final file = await _record(key);
-      final record = await _decode(file);
+      Map<String, dynamic>? record;
+      try {
+        record = await _decode(file);
+      } on FormatException {
+        throw DamagedCredential();
+      } on WindowsException catch (error) {
+        // Invalid or truncated ciphertext (including ERROR_INVALID_PARAMETER). Other
+        // errors (including an unavailable Windows profile) are retryable.
+        const malformedData = {13, 87, 0x80090005, 0x80092002};
+        if (!malformedData.contains(error.errorCode)) rethrow;
+        throw DamagedCredential();
+      }
       if (record != null) {
-        if (record['key'] != key || !record.containsKey('value')) {
-          throw const FormatException('Invalid protected credential');
+        if (record['key'] != key ||
+            !record.containsKey('value') ||
+            (record['value'] != null && record['value'] is! String)) {
+          throw DamagedCredential();
         }
         if (record['value'] != null) await _ensureMarker(file);
         return record['value'] as String?;
       }
       if (await _bytes(File('${file.path}.present')) != null) {
-        throw StateError('A protected credential is unavailable.');
+        throw DamagedCredential();
       }
       final previous = await _legacyFile();
       final map = await _decode(previous);

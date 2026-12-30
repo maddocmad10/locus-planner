@@ -172,11 +172,18 @@ final autoBackupServiceProvider = Provider<AutoBackupService>((ref) {
   );
 });
 
+/// A failed provider future would otherwise be reused by every retry.
+Future<AttachmentStore> loadAttachmentStoreForSync(Ref ref) {
+  if (ref.read(attachmentStoreProvider).hasError) {
+    ref.invalidate(attachmentStoreProvider);
+  }
+  return ref.read(attachmentStoreProvider.future);
+}
+
 final lanSyncServerProvider = Provider<LanSyncServer>((ref) {
-  final store = ref.read(attachmentStoreProvider.future);
   final service = LanSyncServer(
     ref.watch(databaseProvider),
-    blobStoreLoader: () => store,
+    blobStoreLoader: () => loadAttachmentStoreForSync(ref),
   );
   ref.onDispose(() => unawaited(service.stop()));
   return service;

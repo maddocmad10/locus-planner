@@ -237,6 +237,14 @@ class _SyncScreenState extends ConsumerState<_SyncScreen> {
                         'The last sync failed. Tap Sync now to retry.',
                       ),
                     )
+                  else if (durable.errorCode ==
+                      'attachment_storage_unavailable')
+                    const Padding(
+                      padding: EdgeInsets.only(top: 4),
+                      child: Text(
+                        'Attachment storage is unavailable. Tap Sync now to retry.',
+                      ),
+                    )
                   else if (durable.needsAttention)
                     const Padding(
                       padding: EdgeInsets.only(top: 4),

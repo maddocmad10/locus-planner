@@ -24,10 +24,10 @@ abstract interface class AppLockStore {
 }
 
 class SecureAppLockStore implements AppLockStore {
-  const SecureAppLockStore();
+  const SecureAppLockStore([this._storage = const ProtectedCredentials()]);
 
   static const _key = 'locus.app_lock.pin';
-  static const _storage = ProtectedCredentials();
+  final ProtectedCredentials _storage;
 
   @override
   Future<String?> read() => _storage.read(key: _key);
@@ -169,7 +169,18 @@ class AppLockService {
 
   Future<AppLockSettings> settings() async {
     _damaged = false;
-    final config = _readConfig(await _readRaw());
+    final String? raw;
+    try {
+      raw = await _readRaw();
+    } on DamagedCredential {
+      // Recovery still verifies the active managed envelope before replacement.
+      return const AppLockSettings(
+        enabled: true,
+        autoLockSeconds: 0,
+        damaged: true,
+      );
+    }
+    final config = _readConfig(raw);
     return AppLockSettings(
       enabled: config != null || _damaged,
       autoLockSeconds: config?.autoLockSeconds ?? defaultAutoLockSeconds,

@@ -27,6 +27,13 @@ class AttachmentService {
   /// orphaned blobs. Safe to call once at startup and in tests.
   Future<void> initialize() async {
     await _store.prepare();
+    // Older raw SQL writes used milliseconds for these Drift seconds columns.
+    // Normalize once per affected row before comparing ages or eviction order.
+    for (final column in ['last_accessed_at', 'orphaned_at']) {
+      await _db.customStatement(
+        'UPDATE attachment_blobs SET $column = $column / 1000 WHERE $column >= 100000000000',
+      );
+    }
     // Repair uploads from versions which did not index desktop blobs.
     final missing = await _db
         .customSelect(
@@ -322,12 +329,11 @@ class AttachmentService {
   /// Marks hashes with no live attachment row, and clears the mark when Undo
   /// or a sync brings the row back.
   Future<void> refreshOrphans() async {
-    final now = AppClock.now().millisecondsSinceEpoch;
-    await _db.customStatement(
+    await _db.customUpdate(
       'UPDATE attachment_blobs SET orphaned_at = ? '
       'WHERE orphaned_at IS NULL '
       'AND sha256 NOT IN (SELECT sha256 FROM attachments)',
-      [now],
+      variables: [Variable.withDateTime(AppClock.now())],
     );
     await _db.customStatement(
       'UPDATE attachment_blobs SET orphaned_at = NULL '
@@ -338,16 +344,14 @@ class AttachmentService {
 
   /// Deletes files whose metadata row vanished more than the grace period ago.
   Future<int> purgeExpiredOrphans() async {
-    final cutoff = AppClock.now()
-        .subtract(AttachmentRules.orphanGrace)
-        .millisecondsSinceEpoch;
+    final cutoff = AppClock.now().subtract(AttachmentRules.orphanGrace);
     const expired =
         'orphaned_at IS NOT NULL AND orphaned_at < ? '
         'AND NOT EXISTS (SELECT 1 FROM attachments a WHERE a.sha256 = attachment_blobs.sha256)';
     final rows = await _db
         .customSelect(
           'SELECT sha256 FROM attachment_blobs WHERE $expired',
-          variables: [Variable.withInt(cutoff)],
+          variables: [Variable.withDateTime(cutoff)],
         )
         .get();
     var removed = 0;
@@ -356,7 +360,7 @@ class AttachmentService {
       await _db.transaction(() async {
         final claimed = await _db.customUpdate(
           'DELETE FROM attachment_blobs WHERE sha256 = ? AND $expired',
-          variables: [Variable.withString(hash), Variable.withInt(cutoff)],
+          variables: [Variable.withString(hash), Variable.withDateTime(cutoff)],
           updates: {_db.attachmentBlobs},
         );
         if (claimed == 1) {

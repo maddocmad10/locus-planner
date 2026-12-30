@@ -24,6 +24,8 @@ import 'package:locus_planner/core/security/database_security_errors.dart';
 import 'package:locus_planner/core/security/database_security_options.dart';
 import 'package:locus_planner/core/security/recovery_envelope.dart';
 import 'package:locus_planner/core/security/recovery_envelope_store.dart';
+import 'package:locus_planner/core/security/protected_credentials.dart';
+import 'package:locus_planner/core/services/app_lock_service.dart';
 import 'helpers/memory_app_lock_store.dart';
 import 'package:locus_planner/core/security/recovery_package_service.dart';
 import 'package:locus_planner/core/security/recovery_restore_service.dart';
@@ -259,6 +261,58 @@ void main() {
         expect((await lock.settings()).damaged, isFalse);
         expect(await lock.isEnabled(), isTrue);
       },
+    );
+
+    test(
+      'a corrupted Windows PIN file stays locked until managed recovery',
+      () async {
+        final root = await directory.createTemp('pin-');
+        final credentials = ProtectedCredentials(
+          directory: root,
+          legacy: File(p.join(root.path, 'legacy.dat')),
+        );
+        final lock = AppLockService(
+          store: SecureAppLockStore(credentials),
+          iterations: 1000,
+        );
+        await lock.enable('2345');
+        final file =
+            await root
+                    .list(recursive: true)
+                    .where((f) => f.path.endsWith('.credential'))
+                    .single
+                as File;
+        await file.writeAsBytes([1, 2, 3]);
+        final state = await lock.settings();
+        expect(state.enabled, isTrue);
+        expect(state.damaged, isTrue);
+        DatabaseRuntimeContext.current = DatabaseRuntimeContext(
+          paths: paths,
+          encryptionEnabled: true,
+          metadata: metadata,
+        );
+        final bundle = await RecoveryEnvelopeService.seal(
+          dek: activeKey.bytes,
+          databaseId: metadata.databaseId,
+          keyId: metadata.activeKeyId,
+          keyGeneration: metadata.keyGeneration,
+          cipherProfileId: metadata.cipherProfileId,
+          passphrase: _passphrase,
+          iterations: _iterations,
+        );
+        await RecoveryEnvelopeStore(
+          paths.recoveryEnvelopesDirectory,
+        ).write(bundle);
+        await expectLater(
+          lock.recoverDamagedPin('wrong', '1245'),
+          throwsA(isA<DatabaseSecurityException>()),
+        );
+        expect(await file.readAsBytes(), [1, 2, 3]);
+        await lock.recoverDamagedPin(_passphrase, '1245');
+        expect((await lock.settings()).damaged, isFalse);
+        expect(await lock.verify("1245"), isA<PinAccepted>());
+      },
+      skip: !Platform.isWindows,
     );
 
     test(

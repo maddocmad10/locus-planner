@@ -168,8 +168,12 @@ resume once within a transfer using a Range request. They verify the plaintext
 hash, regenerate a 256 px
 thumbnail for images, and record `present` / `failed` in `attachment_blobs`.
 `Settings > Security > Attachments` offers **Auto** (files and images up to
-2 MB), **All** and **Manual**. A 500 MB LRU cap evicts non-pinned blobs; pinned
-blobs survive.
+2 MB), **All** and **Manual**. Above 500 MB, the phone evicts the least recently
+used files that the desktop confirmed it already had in this exchange. A sync
+scan does not count as opening a file. Pinned files, files retained for Undo,
+new transfers and files without a confirmed second copy can keep the cache
+above that target. If either store is unavailable with attachments pending,
+sync keeps the metadata progress and offers a retry.
 
 ## B4: notes conflicts
 

@@ -10,6 +10,9 @@ import 'package:locus_planner/core/services/attachments/attachment_crypto.dart';
 import 'package:locus_planner/core/services/attachments/attachment_store.dart';
 import 'package:locus_planner/core/services/attachments/attachment_service.dart';
 import 'package:locus_planner/core/utils/app_clock.dart';
+import 'package:locus_planner/core/services/sync_receipt_store.dart';
+import 'package:locus_planner/core/services/undo_service.dart';
+import 'package:locus_planner/core/services/attachments/attachment_types.dart';
 import 'package:locus_planner/features/tasks/data/task_metadata.dart';
 import 'package:locus_planner/core/services/lan_sync_server.dart';
 import 'package:locus_planner/features/mobile/data/mobile_sync_client.dart';
@@ -30,17 +33,29 @@ class _MemoryTokenStore implements SyncTokenStore {
   Future<void> delete() async => token = null;
 }
 
+class _PhoneStore extends AttachmentStore {
+  _PhoneStore({required super.root, required super.crypto});
+  bool over = false;
+  @override
+  Future<int> totalBlobBytes() async =>
+      over ? AttachmentRules.phoneCacheCapBytes + 1 : super.totalBlobBytes();
+}
+
 void main() {
+  late bool unavailable;
+  late bool desktopUnavailable;
   late AppDatabase desktop;
   late AppDatabase phone;
   late AttachmentStore desktopStore;
-  late AttachmentStore phoneStore;
+  late _PhoneStore phoneStore;
   late Directory desktopRoot;
   late Directory phoneRoot;
   late LanSyncServer server;
   late MobileSyncClient client;
 
   setUp(() async {
+    unavailable = false;
+    desktopUnavailable = false;
     SharedPreferences.setMockInitialValues({});
     desktop = AppDatabase.forTesting(NativeDatabase.memory());
     phone = AppDatabase.forTesting(NativeDatabase.memory());
@@ -55,7 +70,7 @@ void main() {
         Uint8List.fromList(List.generate(32, (index) => index)),
       ),
     );
-    phoneStore = AttachmentStore(
+    phoneStore = _PhoneStore(
       root: phoneRoot,
       crypto: AttachmentCrypto(
         Uint8List.fromList(List.generate(32, (index) => 255 - index)),
@@ -69,14 +84,20 @@ void main() {
       listenPort: 0,
       discoveryPort: null,
       identityLoader: () async => testTlsIdentity,
-      blobStoreLoader: () async => desktopStore,
+      blobStoreLoader: () async {
+        if (desktopUnavailable) throw StateError('desktop storage unavailable');
+        return desktopStore;
+      },
     );
     await server.start();
 
     client = MobileSyncClient(
       phone,
       tokenStore: _MemoryTokenStore(),
-      storeLoader: () async => phoneStore,
+      storeLoader: () async {
+        if (unavailable) throw StateError('local store unavailable');
+        return phoneStore;
+      },
     );
     await client.pair(
       host: '127.0.0.1:${server.boundPort}',
@@ -305,5 +326,116 @@ void main() {
       ],
       [true, false],
     );
+  });
+
+  test(
+    'normalize legacy access timestamps and preserve real access on sync',
+    () async {
+      final task = await phone.addTodoItem('phone', null);
+      final service = AttachmentService(phone, phoneStore);
+      final item = await service.importBytes(
+        bytes: utf8.encode('legacy'),
+        fileName: 'legacy.txt',
+        todoId: task,
+      );
+      final access = DateTime(2024, 1, 1, 9);
+      await phone.customStatement(
+        'UPDATE attachment_blobs SET last_accessed_at=?',
+        [access.millisecondsSinceEpoch],
+      );
+      await service.initialize();
+      await service.initialize();
+      phoneStore.over = true;
+      await client.syncNow();
+      final row = await phone.select(phone.attachmentBlobs).getSingle();
+      expect(row.lastAccessedAt, access);
+      expect(
+        await phoneStore.hasBlob(item.sha256),
+        isTrue,
+        reason: 'new uploads remain protected',
+      );
+      await client.pinAttachment(item.sha256, true);
+      await client.syncNow();
+      expect(await phoneStore.hasBlob(item.sha256), isTrue);
+    },
+  );
+  test('local store failure must not report clean sync', () async {
+    unavailable = true;
+    final task = await desktop.addTodoItem('desktop', null);
+    final hash = await attach(
+      desktop,
+      desktopStore,
+      task,
+      'required.txt',
+      'private',
+    );
+    final summary = await client.syncNow();
+    expect((await phone.select(phone.attachments).getSingle()).sha256, hash);
+    expect(await phoneStore.hasBlob(hash), false);
+    expect(summary, startsWith('Sync needs attention'));
+    final status = await client.status();
+    final exchange = await SyncReceiptStore(
+      phone,
+    ).latestExchange(peerId: status.peerId!, epoch: status.epoch!);
+    expect(exchange!.errorCode, 'attachment_storage_unavailable');
+    expect(exchange.lastClean, isNull);
+    unavailable = false;
+    expect(await client.syncNow(), startsWith('Sync complete'));
+    expect(await phoneStore.readBytes(hash), utf8.encode('private'));
+  });
+  test('desktop storage can recover on the next exchange', () async {
+    desktopUnavailable = true;
+    final task = await desktop.addTodoItem('desktop', null);
+    final hash = await attach(
+      desktop,
+      desktopStore,
+      task,
+      'retry.txt',
+      'retry',
+    );
+    expect(await client.syncNow(), startsWith('Sync needs attention'));
+    expect(await phoneStore.hasBlob(hash), isFalse);
+    desktopUnavailable = false;
+    expect(await client.syncNow(), startsWith('Sync complete'));
+    expect(await phoneStore.readBytes(hash), utf8.encode('retry'));
+  });
+
+  test('cached files should not outrank freshly downloaded bytes', () async {
+    final task = await desktop.addTodoItem('desktop', null);
+    final old = await attach(desktop, desktopStore, task, 'old.txt', 'past');
+    await client.syncNow();
+    expect(await phoneStore.hasBlob(old), true);
+    final fresh = await attach(
+      desktop,
+      desktopStore,
+      task,
+      'new.txt',
+      'present',
+    );
+    phoneStore.over = true;
+    final summary = await client.syncNow();
+    expect(summary, contains('1 downloaded'));
+    expect(await phoneStore.hasBlob(old), isFalse);
+    expect(await phoneStore.hasBlob(fresh), true);
+  });
+  test('eviction cannot remove the only undo copy', () async {
+    final undo = UndoService();
+    final service = AttachmentService(phone, phoneStore, undo: undo);
+    final task = await phone.addTodoItem('phone', null);
+    final a = await service.importBytes(
+      bytes: utf8.encode('only local'),
+      fileName: 'only.txt',
+      todoId: task,
+    );
+    await service.remove(a.id);
+    phoneStore.over = true;
+    await client.syncNow();
+    await undo.undo();
+    expect(
+      (await phone.select(phone.attachments).getSingle()).sha256,
+      a.sha256,
+    );
+    expect(await desktopStore.hasBlob(a.sha256), false);
+    expect(await phoneStore.hasBlob(a.sha256), true);
   });
 }

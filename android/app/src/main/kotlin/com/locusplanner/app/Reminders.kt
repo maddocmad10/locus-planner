@@ -88,9 +88,35 @@ object Reminders {
         val items = load(context)
         if (items.isNotEmpty()) save(context, items)
         val manager = context.getSystemService(NotificationManager::class.java)
-        manager.activeNotifications.filter {
-            it.notification.category == Notification.CATEGORY_REMINDER
-        }.forEach { manager.cancel(it.tag, it.id) }
+        // setSecure also runs on cold starts. Keep delivered alerts actionable
+        // and replace sensitive content only once, without another sound.
+        for (active in manager.activeNotifications) {
+            val old = active.notification
+            if (old.category != Notification.CATEGORY_REMINDER) continue
+            if (old.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString() == "Locus reminder" &&
+                old.extras.getCharSequence(Notification.EXTRA_TEXT).isNullOrEmpty()) continue
+            val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Notification.Builder(context, old.channelId ?: CHANNEL_ID)
+            } else {
+                @Suppress("DEPRECATION")
+                Notification.Builder(context)
+            }
+            val redacted = builder.setSmallIcon(R.drawable.ic_stat_reminder)
+                .setContentTitle("Locus reminder")
+                .setContentText("")
+                .setCategory(Notification.CATEGORY_REMINDER)
+                .setWhen(old.`when`)
+                .setContentIntent(old.contentIntent)
+                .setOnlyAlertOnce(true)
+                .setAutoCancel(true)
+                .build()
+            try {
+                manager.notify(active.tag, active.id, redacted)
+            } catch (_: SecurityException) {
+                // Permission may have been revoked since the original post.
+                manager.cancel(active.tag, active.id)
+            }
+        }
     }
 
     fun load(context: Context): List<Reminder> {

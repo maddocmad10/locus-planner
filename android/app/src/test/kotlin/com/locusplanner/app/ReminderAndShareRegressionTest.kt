@@ -1,5 +1,7 @@
 package com.locusplanner.app
 
+import android.app.Notification
+import android.app.NotificationManager
 import android.app.job.JobParameters
 import android.app.job.JobScheduler
 import android.content.Context
@@ -44,6 +46,27 @@ class ReminderAndShareRegressionTest {
     @After
     fun resetForeground() {
         ReminderRefillJob.foreground = false
+    }
+
+    @Test
+    fun appLockKeepsDeliveredRemindersAcrossRepeatedPrivacyInitialization() {
+        val manager = context.getSystemService(NotificationManager::class.java)
+        val privacy = context.getSharedPreferences("HomeWidgetPreferences", Context.MODE_PRIVATE)
+        privacy.edit().putBoolean("hide_titles", false).commit()
+        reminders(reminder("posted", now - 1000).copy(title = "Private", body = "Secret"))
+        Reminders.fireDue(context)
+        val original = manager.activeNotifications.single()
+        assertEquals("Private", original.notification.extras.getString(Notification.EXTRA_TITLE))
+        privacy.edit().putBoolean("hide_titles", true).commit()
+        repeat(2) {
+            Reminders.redactQueuedTitles(context)
+            val kept = manager.activeNotifications.single()
+            assertEquals(original.id, kept.id)
+            assertEquals("Locus reminder", kept.notification.extras.getString(Notification.EXTRA_TITLE))
+            assertTrue(kept.notification.extras.getCharSequence(Notification.EXTRA_TEXT).isNullOrEmpty())
+            assertEquals(original.notification.contentIntent, kept.notification.contentIntent)
+            assertTrue(kept.notification.flags and Notification.FLAG_ONLY_ALERT_ONCE != 0)
+        }
     }
 
     @Test

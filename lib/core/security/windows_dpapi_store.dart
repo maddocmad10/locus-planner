@@ -95,6 +95,8 @@ abstract final class WindowsDpapiStore {
         ..ref.pbData = inputBytes;
 
       final output = alloc<_DataBlob>();
+      // Resolve the FFI symbol before DPAPI so lookup cannot clear its error.
+      final lastError = _getLastError;
       final result = protect
           ? _protect(
               input,
@@ -116,7 +118,7 @@ abstract final class WindowsDpapiStore {
             );
       if (result == 0) {
         throw WindowsException(
-          _getLastError(),
+          lastError(),
           message: protect
               ? 'CryptProtectData failed'
               : 'CryptUnprotectData failed',

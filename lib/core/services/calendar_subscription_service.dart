@@ -383,7 +383,7 @@ class CalendarSubscriptionService {
           'JOIN calendar_sources s ON s.id = o.source_id '
           'WHERE s.enabled = 1 AND ('
           '  (o.start_ms IS NOT NULL AND o.start_ms < ? AND '
-          '   COALESCE(o.end_ms, o.start_ms) >= ?) OR '
+          '   COALESCE(o.end_ms, o.start_ms) > ?) OR '
           '  (o.start_date IS NOT NULL AND o.start_date < ? AND '
           '   COALESCE(o.end_date, o.start_date) > ?)'
           ') ORDER BY o.start_ms, o.start_date',
@@ -421,10 +421,10 @@ class CalendarSubscriptionService {
       final uid =
           event.uid ?? '${event.summary}|${event.start.toIso8601String()}';
       final clock = event.clock;
-      var exceptions = '[]';
-      for (final excluded in event.exdates) {
-        exceptions = Recurrence.addException(exceptions, clock.civil(excluded));
-      }
+      final excluded = {
+        for (final date in event.exdates) date.millisecondsSinceEpoch,
+      };
+      final seen = <int>{};
       final probe = Event(
         id: 'feed',
         title: event.summary,
@@ -440,18 +440,18 @@ class CalendarSubscriptionService {
         recurrenceEnd: event.recurrenceEnd == null
             ? null
             : clock.civil(event.recurrenceEnd!),
-        recurrenceExceptions: exceptions,
+        recurrenceExceptions: '[]',
       );
-      final starts = Recurrence.isRecurring(event.recurrenceRule)
-          ? Recurrence.expand(
-              probe,
-              clock.civil(from).subtract(const Duration(days: 1)),
-              clock.civil(to).add(const Duration(days: 1)),
-            ).map((item) => clock.instant(item.startTime))
-          : [event.start];
+      final starts = _seriesStarts(
+        event,
+        probe,
+        from,
+        to,
+      ).followedBy(event.rdates);
       for (final start in starts) {
         if (start.isBefore(from) || !start.isBefore(to)) continue;
         final key = start.millisecondsSinceEpoch;
+        if (excluded.contains(key) || !seen.add(key)) continue;
         if (overrides.containsKey('$uid|$key')) continue;
         result.add(
           _row(
@@ -491,6 +491,50 @@ class CalendarSubscriptionService {
       );
     }
     return result;
+  }
+
+  /// Local planner series clamp month ends. External feeds skip nonexistent
+  /// dates, and only valid slots consume COUNT. RDATE is independently additive.
+  Iterable<DateTime> _seriesStarts(
+    IcsEvent event,
+    Event probe,
+    DateTime from,
+    DateTime to,
+  ) sync* {
+    final rule = event.recurrenceRule;
+    if (!Recurrence.isRecurring(rule)) {
+      yield event.start;
+      return;
+    }
+    final clock = event.clock;
+    final seed = probe.startTime;
+    final end = clock.civil(to).add(const Duration(days: 1));
+    final sparse =
+        (rule == Recurrence.monthly && seed.day > 28) ||
+        (rule == Recurrence.yearly && seed.month == 2 && seed.day == 29);
+    final count = event.recurrenceCount;
+    if (sparse && count != null) {
+      // The parser's local recurrenceEnd counts clamped months. Stop at
+      // the cache boundary even if the supplied COUNT is very large.
+      var accepted = 0;
+      for (var i = 0; accepted < count; i++) {
+        final slot = Recurrence.occurrenceAt(seed, rule, i);
+        if (slot == null || !slot.isBefore(end)) break;
+        if (slot.day != seed.day) continue;
+        accepted++;
+        final instant = clock.instant(slot);
+        if (!instant.isBefore(from)) yield instant;
+      }
+      return;
+    }
+    for (final item in Recurrence.expand(
+      probe,
+      clock.civil(from).subtract(const Duration(days: 1)),
+      end,
+    )) {
+      if (sparse && item.startTime.day != seed.day) continue;
+      yield clock.instant(item.startTime);
+    }
   }
 
   CalendarFeedOccurrence _row({
