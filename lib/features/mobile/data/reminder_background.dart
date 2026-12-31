@@ -32,6 +32,8 @@ Future<void> refillAndroidReminders(MethodChannel channel) async {
     final plan = await readBackgroundReminderPlan(paths);
     await channel.invokeMethod<void>('publish', {
       'enabled': plan != null,
+      'eventsEnabled': plan?.eventsEnabled ?? false,
+      'tasksEnabled': plan?.tasksEnabled ?? false,
       'refreshBy': plan?.refreshBy?.millisecondsSinceEpoch,
       'reminders': [
         for (final reminder in plan?.reminders ?? const []) reminder.toMap(),

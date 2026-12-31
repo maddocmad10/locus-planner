@@ -5,8 +5,9 @@ created the wrapper. The tests cover share URIs and reminder queue behavior.
 Verify the minified APK on a device. Check native ZIP alignment with
 `zipalign -c -P 16 4 app-release.apk`.
 
-Android stores up to 500 planned reminders and uses a persistent background
-job to refill the queue before it runs out. The job reads the current database
+Android plans event reminders up to 60 days ahead and includes future
+reminders for open tasks. It keeps the earliest 2,000 reminders plus any
+others tied at the cutoff. A persistent background job refills the queue. The job reads the current database
 in read-only mode. If Android delays the job until the refresh deadline,
 Locus prompts the user to reopen the app. A force-stopped app needs to be
 opened again before Android will run its jobs.
@@ -55,7 +56,7 @@ flutter build apk --release
 
 ## CI
 
-Routine CI builds debug-signed APK and AAB smoke artifacts. Tagged releases
+Routine CI builds a debug-signed APK and an unsigned AAB. It signs the smoke-test splits with a disposable key. Tagged releases
 build an unsigned AAB, then sign and verify it in a separate JDK step. Only
 that step receives the following repository secrets.
 
@@ -70,7 +71,7 @@ that step receives the following repository secrets.
 
 ## Backups
 
-`dataExtractionRules` and `fullBackupContent` keep sync pairing state (the secure-storage token, and the SharedPreferences cursors and pinned desktop certificate) out of Android backups and device transfers. The planner data itself can still be backed up. After restoring onto a new phone, pair again; pairing again replaces the old entry for that phone on the desktop.
+`dataExtractionRules` and `fullBackupContent` keep sync pairing state (the secure-storage token, and the SharedPreferences cursors and pinned desktop certificate) out of Android backups and device transfers. Both mechanisms also exclude the live database, its sidecars, the attachment store, local backups and recovery files. Before changing phones, verify a separate recovery package or sync with the desktop and check that all files transferred. A logical JSON backup carries attachment metadata only. Pair the new installation with the desktop after recovery.
 
 ## Verifying Android reminder refill
 
@@ -85,8 +86,6 @@ a stale process ID or failure to schedule the next refill fails the check.
 Test ordinary battery restrictions separately on a physical device. The
 forced dispatch check cannot establish when Android will run a job without
 intervention. Leave the standby override off outside disposable emulators.
-
-## Play Store and exact alarms
 
 ## Release build shape
 
@@ -104,7 +103,9 @@ Tagged Windows and Android jobs upload encrypted symbol archives only. If
 the variable is absent, both jobs warn and skip symbol uploads. The release
 gate verifies `libsqliteX.so` in both the APK and AAB for every shipped ABI.
 New installs create an encrypted database; existing plaintext databases stay
-plaintext in 1.5.0.
+plaintext until explicitly converted.
+
+## Play Store and exact alarms
 
 Release listing, data-safety and exact-alarm declaration steps are in
 [`PLAY_STORE.md`](PLAY_STORE.md). The app declares `USE_EXACT_ALARM` for
@@ -115,7 +116,7 @@ timing in Settings → Sync; reminders then fall back to approximate alarms.
 
 `AndroidManifest.xml` registers the main activity for `ACTION_SEND` and
 `ACTION_SEND_MULTIPLE` with `mimeType="*/*"`. `MainActivity` treats the incoming
-URIs as untrusted input: it copies each stream into `cacheDir/shared` with a
+URIs as untrusted input: it copies each stream into `cacheDir/share_intake` with a
 sanitized display name and hands only those app-private paths to Dart, where
 they pass the normal attachment import checks. Unreadable items are skipped
 without dropping the rest. Sharing while the app is running is delivered
@@ -125,7 +126,7 @@ The same activity exposes `locus_planner/clipboard` for clipboard images.
 `image_picker` provides camera capture; because the app does not declare
 `CAMERA`, the capture intent is handled by the system camera app and no runtime
 camera permission prompt is added. Test share intake, clipboard paste and camera
-capture on a physical device before release: they have no automated coverage.
+capture on a physical device before release. Robolectric covers share handling and reminder queue behavior.
 
 ## Share retry and widget publication (1.6.1)
 
@@ -134,8 +135,7 @@ Share intake now records a durable row per file before importing it:
 `user_discarded`. A transient read, storage or database failure keeps the
 staged bytes and task, records `retry_count` and a stable reason code, and
 offers Retry/Discard from the Sync surface. Native cleanup is acknowledged only
-after every file has a terminal outcome; the claim is released in a finally
-block and cleanup is idempotent after a crash.
+after every file has a terminal outcome and linked imports pass content verification. Retries can repair a damaged copy from the original staged input.
 
 Widget publication is one `publishSnapshot` channel call carrying title, body,
 event/task/habit counts, generation, instant, day and the expected zone. Kotlin

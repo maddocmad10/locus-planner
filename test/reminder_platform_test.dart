@@ -29,10 +29,14 @@ void main() {
       body: 'Starts in 10 min',
     );
 
-    await MethodChannelReminderPlatform().replaceAll([reminder]);
+    await MethodChannelReminderPlatform().replaceAll([
+      reminder,
+    ], tasksEnabled: false);
 
     expect(calls.single.method, 'replaceAll');
     expect(calls.single.arguments, {
+      'tasksEnabled': false,
+      'eventsEnabled': true,
       'reminders': [
         {
           'id': 'event:e1@1',

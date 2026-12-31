@@ -109,6 +109,25 @@ class AttachmentStore {
     }
   }
 
+  // Avoid decrypting the whole phone cache on every unchanged sync or tile
+  // rebuild. This hint is never used to authorize eviction or native cleanup.
+  final _checked = <String, (int, DateTime, DateTime)>{};
+
+  Future<bool> readableCacheEntry(String hash) async {
+    final stat = await blobFile(hash).stat();
+    if (stat.type != FileSystemEntityType.file) {
+      _checked.remove(hash);
+      return false;
+    }
+    final stamp = (stat.size, stat.modified, stat.changed);
+    if (_checked[hash] == stamp) return true;
+    _checked.remove(hash);
+    if (!await hasVerifiedBlob(hash)) return false;
+    if (_checked.length >= 4096) _checked.remove(_checked.keys.first);
+    _checked[hash] = stamp;
+    return true;
+  }
+
   /// Seals [plaintext] and returns its hex SHA-256.
   Future<String> putBytes(Uint8List plaintext) async {
     final hash = sha256.convert(plaintext).toString();
@@ -171,10 +190,17 @@ class AttachmentStore {
   Future<Uint8List?> readThumb(String sha256Hex) async {
     final file = thumbFile(sha256Hex);
     if (!await file.exists()) return null;
-    return crypto.openBytes(await file.readAsBytes());
+    try {
+      return crypto.openBytes(await file.readAsBytes());
+    } on AttachmentBlobCorruptException {
+      // A preview is disposable. The original is verified independently.
+      await _deleteFile(file);
+      return null;
+    }
   }
 
   Future<void> deleteBlob(String sha256Hex) async {
+    _checked.remove(sha256Hex);
     await _deleteFile(blobFile(sha256Hex));
     await _deleteFile(thumbFile(sha256Hex));
   }

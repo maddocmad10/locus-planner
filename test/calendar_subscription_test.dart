@@ -46,7 +46,12 @@ void main() {
   late CalendarFetchResult next;
   late CalendarSubscriptionService service;
 
+  late DateTime now;
   setUp(() {
+    final clock = AppClock.now;
+    addTearDown(() => AppClock.now = clock);
+    now = DateTime(2026, 12, 15);
+    AppClock.now = () => now;
     db = AppDatabase.forTesting(NativeDatabase.memory());
     secrets = _FakeSecrets();
     next = CalendarFetchResult(
@@ -183,7 +188,7 @@ void main() {
       url: Uri.parse('https://example.com/team.ics'),
     );
     final before = (await service.sources()).single.lastSuccess!;
-    await Future<void>.delayed(const Duration(milliseconds: 5));
+    now = now.add(const Duration(minutes: 1));
     next = const CalendarFetchResult(statusCode: 304, body: '');
     await service.refresh(source.id);
     final after = (await service.sources()).single.lastSuccess!;
@@ -231,6 +236,57 @@ void main() {
     expect(
       (await db.customSelect('SELECT * FROM calendar_occurrences').get()),
       isEmpty,
+    );
+  });
+
+  test(
+    'failed initial refresh removes the source and its credential',
+    () async {
+      next = const CalendarFetchResult(statusCode: 503, body: '');
+      for (var i = 0; i < 2; i++) {
+        await expectLater(
+          service.addSource(
+            label: 'Team',
+            url: Uri.parse('https://example.org/team.ics'),
+          ),
+          throwsStateError,
+        );
+        expect(await service.sources(), isEmpty);
+        expect(secrets.values, isEmpty);
+      }
+    },
+  );
+
+  test('a 200 without validators retires both previous validators', () async {
+    final initial = CalendarFetchResult(
+      statusCode: 200,
+      body: next.body,
+      etag: '"v1"',
+      lastModified: 'Tue, 01 Dec 2026 10:00:00 GMT',
+    );
+    next = initial;
+    final source = await service.addSource(
+      label: 'Team',
+      url: Uri.parse('https://example.org/team.ics'),
+    );
+    next = CalendarFetchResult(statusCode: 200, body: _calendar(''));
+    await service.refresh(source.id);
+    final restored = CalendarSubscriptionService(
+      db,
+      secrets: secrets,
+      fetcher: (uri, {etag, lastModified}) async {
+        expect(etag, isNull);
+        expect(lastModified, isNull);
+        return initial;
+      },
+    );
+    await restored.refresh(source.id);
+    expect(
+      await service.occurrencesBetween(
+        DateTime(2026, 12, 1),
+        DateTime(2026, 12, 1),
+      ),
+      hasLength(1),
     );
   });
 
@@ -965,6 +1021,10 @@ void main() {
       () async {
         final source = await publish(series());
         for (final property in [
+          'DTSTART;TZID=Unknown/Zone:20270131T090000\nRRULE:FREQ=DAILY;COUNT=3',
+          'DTSTART:20270131T090000\nDTEND;TZID=Unknown/Zone:20270131T100000',
+          'DTSTART:20270131T090000\nDTEND:20270131T080000',
+          'DTSTART:20270131T090000\nDTEND:20270131T090000',
           'DTSTART:20270231T090000',
           'DTSTART:20270229',
           'DTSTART:20270131T246000Z',

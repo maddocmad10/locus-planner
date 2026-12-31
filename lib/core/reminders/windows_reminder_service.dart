@@ -146,6 +146,14 @@ class WindowsReminderService {
       if (target == null) return;
       final kind = target.reminderKind;
       if (!await _enabledFor(kind)) return;
+      if (kind == ReminderKind.event &&
+          !await hasEventReminder(
+            _db,
+            target.entityId,
+            target.occurrenceStart,
+          )) {
+        return;
+      }
       if (kind == ReminderKind.task &&
           !matchesTaskReminder(
             await _db.getTodoItem(target.entityId),
@@ -288,7 +296,11 @@ class WindowsReminderService {
     for (final snooze in snoozes) {
       if (!snooze.fireAt.isAfter(now)) continue;
       final kind = snooze.reminderKind;
-      if (kind == ReminderKind.event && !events.containsKey(snooze.entityId)) {
+      if (kind == ReminderKind.event &&
+          !matchesEventReminder(
+            events[snooze.entityId],
+            snooze.occurrenceStart,
+          )) {
         continue;
       }
       if (kind == ReminderKind.task &&
@@ -369,6 +381,24 @@ class WindowsReminderService {
     });
 
     final accepted = await _toast.schedule(items);
+    // A stable ID alone cannot prove a previous private title was replaced.
+    // Remove uncertain toasts before deciding which fallbacks are safe.
+    final redactionFailed = hideTitles && !accepted;
+    if (redactionFailed) {
+      try {
+        await _toast.cancelAllExcept(const {});
+      } on Object {
+        cancelFailed = true;
+      }
+    }
+    if (hideTitles &&
+        (cancelFailed || redactionFailed) &&
+        _eventSubscription != null) {
+      _cancelRetry = Timer(
+        const Duration(minutes: 1),
+        () => unawaited(refresh()),
+      );
+    }
 
     // Native failure is partial: enumerate what Windows actually kept. A
     // thrown/missing enumeration is unknown, not empty, so no fallback is armed
@@ -385,13 +415,16 @@ class WindowsReminderService {
         : (accepted ? desired.keys.toSet() : <String>{});
     final confirmedDesired = <String>{
       for (final id in desired.keys)
-        if (confirmed.contains(id)) id,
+        if (!redactionFailed && confirmed.contains(id)) id,
     };
-    final unknown = <String>{if (!enumerated && !accepted) ...desired.keys};
+    final unknown = <String>{
+      if (!enumerated && !accepted) ...desired.keys,
+      if (redactionFailed) ...confirmed.intersection(desired.keys.toSet()),
+    };
     final missing = <String>{
       if (enumerated)
         for (final id in desired.keys)
-          if (!confirmedDesired.contains(id)) id,
+          if (!confirmedDesired.contains(id) && !unknown.contains(id)) id,
     };
 
     final entityIds = <String, List<String>>{};
@@ -449,7 +482,10 @@ class WindowsReminderService {
     await _store.removeExcept(keepIds);
     await _recordSchedulingHealth(
       degraded:
-          cancelFailed || (!enumerated && !accepted) || missing.isNotEmpty,
+          cancelFailed ||
+          redactionFailed ||
+          (!enumerated && !accepted) ||
+          missing.isNotEmpty,
     );
     await _updateBadge(now);
     return confirmedDesired;

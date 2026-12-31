@@ -89,6 +89,58 @@ void main() {
     await db.close();
   });
 
+  test('failed privacy replacement does not confirm a stale OS id', () async {
+    await insertEvent(db, DateTime.now(), id: 'hidden');
+    await service.refresh();
+    final id = toast.scheduled.single['id'] as String;
+    await db.setSetting(AppDatabase.hideNotificationTitlesSettingKey, '1');
+    toast.scheduleResult = false;
+    toast.acceptId = (_) => false;
+    toast.cancelThrows = true;
+    await service.refresh();
+    expect(toast.scheduled.last['title'], 'Locus reminder');
+    expect(toast.accepted, contains(id));
+    expect(service.confirmedIds, isNot(contains(id)));
+    expect((await store.all()).single.owner, 'unknown');
+    expect(notifications.scheduledReminderKeys, isEmpty);
+    expect(
+      await db.getSetting(AppDatabase.reminderSchedulingDegradedSettingKey),
+      '1',
+    );
+    toast.cancelThrows = false;
+    await service.refresh();
+    expect(toast.accepted, isEmpty);
+    expect((await store.all()).single.degraded, isTrue);
+    toast.scheduleResult = true;
+    toast.acceptId = null;
+    await service.refresh();
+    expect(service.confirmedIds, contains(id));
+    expect((await store.all()).single.degraded, isFalse);
+  });
+
+  test('moving an event retires its snooze, renaming it does not', () async {
+    final now = DateTime.now();
+    await insertEvent(db, now, id: 'e');
+    await service.refresh();
+    final original = (await store.all()).single;
+    await service.snooze(original.id, 10);
+    await db
+        .update(db.events)
+        .write(const EventsCompanion(title: Value('Renamed')));
+    await service.refresh();
+    expect((await store.activeSnoozes()).single.id, original.id);
+    await db
+        .update(db.events)
+        .write(
+          EventsCompanion(startTime: Value(now.add(const Duration(days: 1)))),
+        );
+    toast.scheduled.clear();
+    await service.refresh();
+    expect(toast.accepted, isNot(contains(original.id)));
+    expect(toast.scheduled, hasLength(1));
+    expect(await store.activeSnoozes(), isEmpty);
+  });
+
   test('moving a snoozed task retires only the obsolete occurrence', () async {
     final now = DateTime.now();
     await insertTask(db, now, id: 'moved');

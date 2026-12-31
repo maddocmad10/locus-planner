@@ -182,9 +182,9 @@ class _RemindersCardState extends ConsumerState<_RemindersCard>
             if (_enabled || _tasksEnabled) ...[
               const SizedBox(height: 8),
               Text(
-                'Locus plans reminders for the next 30 days. On Windows, '
-                'reminders require the app to be running; Android uses native '
-                'alarms.',
+                'Locus plans event reminders up to 60 days ahead. Android '
+                'can deliver them while Locus is closed. If Android delays '
+                'the next update, open Locus to refresh your reminders.',
                 style: Theme.of(context).textTheme.bodySmall,
               ),
             ],

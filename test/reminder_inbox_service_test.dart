@@ -238,6 +238,23 @@ void main() {
       service.dispose();
     });
 
+    test('a moved event does not rearm its previous inbox snooze', () async {
+      final service = ReminderInboxService(db, notifications, now: () => now);
+      await service.start();
+      await service.snooze(service.current.single, const Duration(minutes: 10));
+      service.dispose();
+      await db
+          .update(db.events)
+          .write(
+            EventsCompanion(startTime: Value(now.add(const Duration(days: 1)))),
+          );
+      final restarted = ReminderInboxService(db, notifications, now: () => now);
+      addTearDown(restarted.dispose);
+      await restarted.start();
+      expect(await db.getSetting(AppDatabase.remindersSnoozedSettingKey), '[]');
+      expect(restarted.current, isEmpty);
+    });
+
     test('an expired snooze returns to the missed list', () async {
       final service = ReminderInboxService(db, notifications, now: () => now);
       await service.start();

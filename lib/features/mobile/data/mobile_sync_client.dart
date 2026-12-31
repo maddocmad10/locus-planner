@@ -12,6 +12,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 
 import '../../../core/db/app_database.dart';
+import '../../../core/services/attachments/attachment_crypto.dart';
 import '../../../core/services/attachments/attachment_images.dart';
 import '../../../core/services/attachments/attachment_store.dart';
 import '../../../core/services/attachments/attachment_types.dart';
@@ -1082,6 +1083,7 @@ class MobileSyncClient {
     // Pre-existing remote files still require verification before eviction.
     // New imports and uploads may still be waiting for a metadata receipt.
     final remoteCandidates = <String>{};
+    final failedUploads = <String>{};
     var uploadedCount = 0;
     if (status != null && store != null) {
       uploadedCount = await _uploadLocalBlobs(
@@ -1089,6 +1091,7 @@ class MobileSyncClient {
         status,
         store,
         remoteCandidates,
+        failedUploads,
       );
     }
 
@@ -1319,8 +1322,17 @@ class MobileSyncClient {
     var failedDownloads = 0;
     var repairedUploads = 0;
     if (status != null && store != null) {
-      (downloadedCount, failedDownloads, repairedUploads) =
-          await _downloadReferencedBlobs(host, status, store, remoteCandidates);
+      (
+        downloadedCount,
+        failedDownloads,
+        repairedUploads,
+      ) = await _downloadReferencedBlobs(
+        host,
+        status,
+        store,
+        remoteCandidates,
+        failedUploads,
+      );
     }
     uploadedCount += repairedUploads;
     final storageUnavailable =
@@ -1343,6 +1355,7 @@ class MobileSyncClient {
     final actionable =
         openRepairs > 0 ||
         reviewCount > 0 ||
+        failedUploads.isNotEmpty ||
         failedDownloads > 0 ||
         storageUnavailable;
     final clean = !pushPartial && !pullPartial && !actionable;
@@ -1364,6 +1377,8 @@ class MobileSyncClient {
           ? null
           : storageUnavailable
           ? 'attachment_storage_unavailable'
+          : failedUploads.isNotEmpty
+          ? 'attachment_upload_failed'
           : failedDownloads > 0
           ? 'attachment_download_failed'
           : outcome == SyncExchangeOutcome.partial
@@ -1375,6 +1390,9 @@ class MobileSyncClient {
     }
     if (storageUnavailable) {
       return 'Sync needs attention. Attachment storage is unavailable. Sync again to retry.';
+    }
+    if (failedUploads.isNotEmpty) {
+      return 'Sync needs attention: ${failedUploads.length} attachment upload(s) failed. Check the original files and sync again.';
     }
     if (failedDownloads > 0) {
       return 'Sync needs attention: $failedDownloads attachment download(s) failed. Sync again to retry.';
@@ -2087,7 +2105,7 @@ class MobileSyncClient {
     if (hostText == null || prefs.getString(_pinKey) == null) return false;
     final store = await _storeOrNull();
     if (store == null) return false;
-    if (await store.hasBlob(sha256Hex)) return true;
+    if (await store.hasVerifiedBlob(sha256Hex)) return true;
     final status = await _serverStatus(_normalizeHost(hostText));
     if (status == null || !_supportsAttachments(status)) return false;
     return _downloadBlob(_normalizeHost(hostText), store, sha256Hex, kind);
@@ -2138,6 +2156,7 @@ class MobileSyncClient {
     Map<String, dynamic> status,
     AttachmentStore store,
     Set<String> remoteCandidates,
+    Set<String> failedUploads,
   ) async {
     if (!_supportsAttachments(status)) return 0;
     final maxBlob = status['maxBlobBytes'] is int
@@ -2170,13 +2189,34 @@ class MobileSyncClient {
       final pending = missing.cast<String>().toSet();
       remoteCandidates.addAll(batch.where((hash) => !pending.contains(hash)));
       for (final hash in pending) {
-        final bytes = await store.readBytes(hash);
-        if (bytes.length > maxBlob) continue;
-        await _putBlob(host, hash, bytes);
-        uploaded++;
+        if (await _tryUpload(host, store, hash, maxBlob)) {
+          uploaded++;
+        } else {
+          failedUploads.add(hash);
+        }
       }
     }
     return uploaded;
+  }
+
+  // Isolate file failures from metadata exchange. Pairing, transport and
+  // protocol failures still follow the normal sync recovery path.
+  Future<bool> _tryUpload(
+    Uri host,
+    AttachmentStore store,
+    String hash,
+    int limit,
+  ) async {
+    try {
+      final bytes = await store.readBytes(hash);
+      if (bytes.length > limit) return false;
+      await _putBlob(host, hash, bytes);
+      return true;
+    } on AttachmentBlobCorruptException {
+      return false;
+    } on FileSystemException {
+      return false;
+    }
   }
 
   Future<void> _putBlob(Uri host, String hash, Uint8List bytes) async {
@@ -2218,20 +2258,32 @@ class MobileSyncClient {
     Map<String, dynamic> status,
     AttachmentStore store,
     Set<String> remoteCandidates,
+    Set<String> failedUploads,
   ) async {
     if (!_supportsAttachments(status)) return (0, 0, 0);
     final policy = await _downloadPolicy();
     if (policy == AttachmentRules.downloadPolicyManual) return (0, 0, 0);
     final rows = await _db
         .customSelect(
-          'SELECT DISTINCT sha256, kind, size_bytes FROM attachments',
+          // With schema 33 an intentional eviction is a previously accessed,
+          // missing file without failures. Pins and failed transfers must retry.
+          'SELECT DISTINCT a.sha256, a.kind, a.size_bytes FROM attachments a '
+          'WHERE NOT EXISTS (SELECT 1 FROM attachment_blobs b '
+          "WHERE b.sha256=a.sha256 AND b.state='missing' AND b.pinned=0 "
+          'AND b.fail_count=0 AND b.last_accessed_at IS NOT NULL)',
         )
         .get();
     var downloaded = 0;
     var failed = 0;
     for (final row in rows) {
       final hash = row.read<String>('sha256');
-      if (await store.hasBlob(hash)) continue;
+      if (failedUploads.contains(hash)) continue;
+      try {
+        if (await store.readableCacheEntry(hash)) continue;
+      } on FileSystemException {
+        failed++;
+        continue;
+      }
       final kind = row.read<String>('kind');
       final size = row.read<int>('size_bytes');
       if (policy == AttachmentRules.downloadPolicyAuto &&
@@ -2239,6 +2291,7 @@ class MobileSyncClient {
           size > AttachmentRules.autoDownloadMaxImageBytes) {
         continue;
       }
+      remoteCandidates.remove(hash);
       if (await _downloadBlob(host, store, hash, kind)) {
         downloaded++;
       } else {
@@ -2249,7 +2302,7 @@ class MobileSyncClient {
     final repairs =
         features is List &&
             features.contains(LanSyncServer.featureBlobVerification)
-        ? await _evictCache(host, store, remoteCandidates)
+        ? await _evictCache(host, store, remoteCandidates, failedUploads)
         : 0;
     return (downloaded, failed, repairs);
   }
@@ -2408,6 +2461,7 @@ class MobileSyncClient {
     Uri host,
     AttachmentStore store,
     Set<String> remoteCandidates,
+    Set<String> failedUploads,
   ) async {
     if (remoteCandidates.isEmpty) return 0;
     var repairs = 0;
@@ -2438,8 +2492,11 @@ class MobileSyncClient {
       final missing = proof['missing'];
       if (missing is List && missing.contains(hash)) {
         // Repair the desktop, retaining this copy through the next exchange.
-        await _putBlob(host, hash, await store.readBytes(hash));
-        repairs++;
+        if (await _tryUpload(host, store, hash, LanSyncServer.maxBlobBytes)) {
+          repairs++;
+        } else {
+          failedUploads.add(hash);
+        }
         continue;
       }
       // Older hosts and unlinked uploads cannot authorize eviction.
@@ -2450,7 +2507,8 @@ class MobileSyncClient {
       }
       await _db.transaction(() async {
         final changed = await _db.customUpdate(
-          "UPDATE attachment_blobs SET state='missing',has_thumb=0 WHERE sha256=? AND $eligible",
+          "UPDATE attachment_blobs SET state='missing',has_thumb=0,fail_count=0, "
+          "last_accessed_at=COALESCE(last_accessed_at,0) WHERE sha256=? AND $eligible",
           variables: [Variable.withString(hash)],
           updates: {_db.attachmentBlobs},
         );

@@ -88,7 +88,7 @@ class DatabaseShareAttachmentRepository implements ShareAttachmentRepository {
     return ShareAttachmentInfo(
       id: row.read<String>('id'),
       sha256: sha,
-      blobPresent: await _attachments.hasBlob(sha),
+      blobPresent: await _attachments.store.hasVerifiedBlob(sha),
     );
   }
 
@@ -222,8 +222,13 @@ class ShareIntakeImporter {
   Future<ShareIntakeImportResult> importIntake(ShareIntake intake) async {
     await _ensureState(intake);
     final status = await _stateStatus(intake.id);
-    if (status == ShareIntakeStatus.completed ||
-        status == ShareIntakeStatus.discarded) {
+    // A crash may leave a completed intake waiting for native cleanup.
+    // Verify the linked files before releasing the staged originals.
+    if (status == ShareIntakeStatus.completed) {
+      if (await _verifyImported(intake.id)) return _replayResult(intake);
+      await _finalizeState(intake.id);
+    }
+    if (status == ShareIntakeStatus.discarded) {
       return _replayResult(intake);
     }
     if (!_active.add(intake.id)) return _busyResult(intake);
@@ -263,6 +268,7 @@ class ShareIntakeImporter {
       reason: row['reason'] as String?,
       reasonCode: row['reason_code'] as String?,
     );
+    await _verifyImported(intakeId);
     final completed = await _finalizeState(intakeId);
     if (!completed) return false;
     return await _issueCount(intakeId) == 0;
@@ -385,10 +391,6 @@ class ShareIntakeImporter {
         }
         continue;
       }
-      if (existing != null) {
-        // Metadata committed but the blob did not reach durable storage.
-        await _attachments.delete(attachmentId);
-      }
 
       await _setFileStatus(
         intakeId: intake.id,
@@ -401,12 +403,21 @@ class ShareIntakeImporter {
       );
       try {
         await _precheck(file);
-        await _attachments.importFile(
+        Future<void> write() => _attachments.importFile(
           file: File(file.path),
           id: attachmentId,
           todoId: intake.id,
           displayName: file.name,
         );
+        if (existing == null) {
+          await write();
+        } else {
+          // Roll back the metadata replacement if reimport fails.
+          await _db.transaction(() async {
+            await _attachments.delete(attachmentId);
+            await write();
+          });
+        }
         await _setFileStatus(
           intakeId: intake.id,
           ordinal: file.ordinal,
@@ -466,6 +477,7 @@ class ShareIntakeImporter {
       );
     }
 
+    await _verifyImported(intake.id);
     final rows = await _fileRows(intake.id);
     final pending = rows.any(
       (row) => ShareFileStatus.unfinished.contains(row['status']),
@@ -647,6 +659,30 @@ class ShareIntakeImporter {
       'WHERE intake_id = ?',
       [status, _nowMs(), intakeId],
     );
+  }
+
+  Future<bool> _verifyImported(String intakeId) async {
+    var intact = true;
+    for (final row in await _fileRows(intakeId)) {
+      // A crash may have interrupted a previous repair before the intake
+      // itself was moved back to retryable.
+      if (ShareFileStatus.unfinished.contains(row['status'])) intact = false;
+      if (row['status'] != ShareFileStatus.imported) continue;
+      final id = row['attachment_id'] as String;
+      final linked = await _attachments.find(id);
+      // A removed link can be an intentional deletion after import.
+      if (linked == null || linked.blobPresent) continue;
+      intact = false;
+      await _setFileStatus(
+        intakeId: intakeId,
+        ordinal: row['ordinal'] as int,
+        attachmentId: id,
+        status: ShareFileStatus.retryable,
+        reason: 'The stored attachment needs repair.',
+        reasonCode: 'attachment_damaged',
+      );
+    }
+    return intact;
   }
 
   Future<bool> _finalizeState(String intakeId) async {

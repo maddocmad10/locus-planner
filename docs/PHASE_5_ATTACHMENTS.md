@@ -178,7 +178,7 @@ desktops that only support inventory lookups. A sync
 scan does not count as opening a file. Pinned files, files retained for Undo,
 new transfers and files without a confirmed second copy can keep the cache
 above that target. If either store is unavailable with attachments pending,
-sync keeps the metadata progress and offers a retry.
+sync keeps the metadata progress and offers a retry. A damaged upload leaves the exchange in need of attention while unrelated changes continue. Automatic sync skips deliberately evicted files until a user requests or pins them. A manual download verifies existing bytes before reporting success.
 
 ## B4: notes conflicts
 
@@ -201,7 +201,7 @@ paired phone receive the result. `md1` wins if either side used it.
 - The writer streams the manifest and each blob directly through the chunked
   cipher, and the reader decrypts on demand; no plaintext container is written
   to disk, even temporarily.
-- Restore verifies every hash before writing, reuses verified local copies,
+- Restore verifies every hash before writing, reuses verified local copies, regenerates damaged previews when possible,
   replaces damaged or missing blobs, regenerates 256 px thumbnails for image attachments and
   reports missing hashes without failing the metadata restore. A wrong
   passphrase, flipped byte, reordered chunk or truncated file fails closed.

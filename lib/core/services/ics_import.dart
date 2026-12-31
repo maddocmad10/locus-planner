@@ -255,7 +255,7 @@ class IcsParser {
   /// Strict reader for network feeds. Returns the parsed events only when the
   /// input is exactly one balanced `VCALENDAR` document.
   static IcsParseResult parseDocument(String source) {
-    final result = _parse(source);
+    final result = _parse(source, strictDates: true);
     if (!result.documentComplete) {
       throw IcsIncompleteDocumentException(
         result.documentProblem ?? 'The calendar document is incomplete.',
@@ -265,7 +265,7 @@ class IcsParser {
     return result;
   }
 
-  static IcsParseResult _parse(String source) {
+  static IcsParseResult _parse(String source, {bool strictDates = false}) {
     _ensureTimeZones();
     final lines = _unfold(source);
     final events = <IcsEvent>[];
@@ -296,7 +296,7 @@ class IcsParser {
       }
       if (upper == 'END:VEVENT') {
         if (inEvent && current != null) {
-          final parsed = _toEvent(current);
+          final parsed = _toEvent(current, strictDates: strictDates);
           if (parsed == null) {
             skipped++;
           } else {
@@ -358,7 +358,10 @@ class IcsParser {
     int exdatesIgnored,
     int attachmentsIgnored,
   })?
-  _toEvent(Map<String, List<_IcsProperty>> values) {
+  _toEvent(
+    Map<String, List<_IcsProperty>> values, {
+    required bool strictDates,
+  }) {
     final startProperty = _first(values, 'DTSTART');
     if (startProperty == null) return null;
     final start = _parseDate(startProperty);
@@ -379,7 +382,11 @@ class IcsParser {
         return null;
       }
       if (!parsedEnd.tzResolved) timezoneFallbacks++;
-      if (parsedEnd.value.isAfter(start.value)) end = parsedEnd.value;
+      if (parsedEnd.value.isAfter(start.value)) {
+        end = parsedEnd.value;
+      } else if (strictDates) {
+        return null;
+      }
     }
 
     final description = _first(values, 'DESCRIPTION');

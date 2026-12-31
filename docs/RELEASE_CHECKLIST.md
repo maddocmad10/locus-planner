@@ -91,10 +91,10 @@ already been installed on a device or uploaded.
   - [ ] A task can be deleted from the Tasks tab and restored from the Undo snackbar.
   - [ ] An event's title, date and time can be edited from Today; deleting it asks for confirmation (and warns for a repeating series).
   - [ ] Type in the diary and wait a second: the entry is saved without pressing **Save now**, and the status changes to **Saved at**. Background the app while typing and reopen it: the text is still there.
-- [ ] Android reminders (real phone; the Kotlin side has no automated tests):
+- [ ] Android reminders on a physical phone, in addition to the Robolectric and emulator checks
   - [ ] Capture an event 3 minutes ahead with a 1-minute reminder; close the app; the notification appears on time, and tapping it opens Locus.
   - [ ] Deny notifications: the Sync tab shows the warning, and **Allow notifications** / **Open settings** work. Allow them and confirm the warning disappears when you return.
-  - [ ] Android 13+: with *Alarms & reminders* off, the Sync tab offers **Allow exact timing**; reminders still appear (possibly late) until it is on.
+  - [ ] On Android 12/12L, revoke *Alarms & reminders* and verify **Allow exact timing** and approximate delivery. On Android 13+, turn off **Exact reminder timing** in Locus and verify approximate delivery.
   - [ ] Create an event with a reminder on the desktop, sync, switch the phone to airplane mode, close the app: the reminder still appears.
   - [ ] Set a reminder 10 minutes ahead, reboot the phone, and confirm it still appears (do not open Locus after the reboot).
   - [ ] Switch **Event reminders** off in the Sync tab: no notification appears; switch it on again: they return.

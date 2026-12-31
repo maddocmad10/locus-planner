@@ -102,6 +102,8 @@ class ReminderRefillJob : JobService() {
                         this, items.map(Reminder::fromChannel),
                         call.argument<Number>("refreshBy")?.toLong(),
                         scheduleRefill = false,
+                        eventsEnabled = call.argument<Boolean>("eventsEnabled") ?: true,
+                        tasksEnabled = call.argument<Boolean>("tasksEnabled") ?: true,
                     )
                 } else {
                     Reminders.cancelAll(this, scheduleRefill = false)

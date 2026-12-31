@@ -43,6 +43,8 @@ abstract interface class ReminderPlatform {
   Future<void> replaceAll(
     List<PlannedReminder> reminders, {
     DateTime? refreshBy,
+    bool eventsEnabled = true,
+    bool tasksEnabled = true,
   });
 
   Future<void> cancelAll();
@@ -118,7 +120,11 @@ class MethodChannelReminderPlatform implements ReminderPlatform {
   Future<void> replaceAll(
     List<PlannedReminder> reminders, {
     DateTime? refreshBy,
+    bool eventsEnabled = true,
+    bool tasksEnabled = true,
   }) => _channel.invokeMethod<void>('replaceAll', {
+    'eventsEnabled': eventsEnabled,
+    'tasksEnabled': tasksEnabled,
     'reminders': [for (final reminder in reminders) reminder.toMap()],
     if (refreshBy != null) 'refreshBy': refreshBy.millisecondsSinceEpoch,
   });

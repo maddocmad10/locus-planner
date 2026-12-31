@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:drift/drift.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:uuid/uuid.dart';
 
 import '../db/app_database.dart';
 import '../security/protected_credentials.dart';
@@ -140,18 +141,28 @@ class CalendarSubscriptionService {
     if (trimmed.isEmpty || trimmed.length > 120) {
       throw const FormatException('Give the feed a short label.');
     }
-    final id = 'feed_${AppClock.now().microsecondsSinceEpoch}';
+    final id = 'feed_${const Uuid().v4()}';
     final secretRef = 'calendar.feed.$id';
     await _secrets.write(secretRef, url.toString());
-    await _db.customStatement(
-      'INSERT INTO calendar_sources '
-      '(id, label, kind, secret_ref, enabled) '
-      "VALUES (?, ?, 'ics_feed', ?, 1)",
-      [id, trimmed, secretRef],
-    );
-    await refresh(id);
-    final all = await sources();
-    return all.firstWhere((source) => source.id == id);
+    try {
+      await _db.customStatement(
+        'INSERT INTO calendar_sources '
+        '(id, label, kind, secret_ref, enabled) '
+        "VALUES (?, ?, 'ics_feed', ?, 1)",
+        [id, trimmed, secretRef],
+      );
+      return await refresh(id);
+    } on Object {
+      // An unsuccessful first fetch is not a saved subscription.
+      try {
+        await _db.customStatement('DELETE FROM calendar_sources WHERE id = ?', [
+          id,
+        ]);
+      } finally {
+        await _secrets.delete(secretRef);
+      }
+      rethrow;
+    }
   }
 
   Future<void> disconnect(String id) async {
@@ -261,6 +272,11 @@ class CalendarSubscriptionService {
       // Strict completeness: exactly one balanced VCALENDAR and no component
       // still open at EOF. A truncated body must never replace good rows.
       final parsed = IcsParser.parseDocument(response.body);
+      if (parsed.timezoneFallbacks > 0) {
+        throw StateError(
+          'The feed uses an unknown time zone and cannot be represented exactly.',
+        );
+      }
       if (parsed.skipped > 0) {
         await _recordFailure(
           id,
@@ -335,8 +351,8 @@ class CalendarSubscriptionService {
           'cache_revision = cache_revision + 1 '
           'WHERE id = ? AND cache_revision = ?',
           [
-            response.etag ?? current.etag,
-            response.lastModified ?? current.lastModified,
+            response.etag,
+            response.lastModified,
             now.millisecondsSinceEpoch,
             now.millisecondsSinceEpoch,
             coverageStart.millisecondsSinceEpoch,

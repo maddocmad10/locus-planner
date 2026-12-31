@@ -183,6 +183,78 @@ void main() {
     );
   });
 
+  test('automatic and explicit downloads repair damaged phone bytes', () async {
+    final id = await desktop.addTodoItem('desktop', null);
+    final hash = await attach(desktop, desktopStore, id, 'ok.txt', 'good');
+    await client.syncNow();
+    await phoneStore.blobFile(hash).writeAsBytes([1, 2, 3]);
+    expect(await client.syncNow(), contains('1 downloaded'));
+    expect(await phoneStore.readBytes(hash), utf8.encode('good'));
+    await phone.setSetting(AttachmentRules.downloadPolicySettingKey, 'manual');
+    await phoneStore.blobFile(hash).writeAsBytes([4, 5, 6]);
+    expect(await client.downloadAttachment(hash, kind: 'file'), isTrue);
+    expect(await phoneStore.readBytes(hash), utf8.encode('good'));
+  });
+
+  test(
+    'a broken upload stays pending without blocking unrelated changes',
+    () async {
+      await client.syncNow();
+      final id = await phone.addTodoItem('phone', null);
+      final hash = await attach(
+        phone,
+        phoneStore,
+        id,
+        'broken.txt',
+        'original',
+      );
+      await phoneStore.blobFile(hash).writeAsBytes([1, 2, 3]);
+      final other = await phone.addTodoItem('unrelated', null);
+      final healthy = await attach(
+        phone,
+        phoneStore,
+        other,
+        'healthy.txt',
+        'healthy',
+      );
+      for (var i = 0; i < 2; i++) {
+        expect(await client.syncNow(), startsWith('Sync needs attention'));
+        expect(await desktop.getTodoItem(other), isNotNull);
+        expect(await desktopStore.readBytes(healthy), utf8.encode('healthy'));
+        expect(await desktopStore.hasBlob(hash), isFalse);
+      }
+      final status = await client.status();
+      final last = await SyncReceiptStore(
+        phone,
+      ).latestExchange(peerId: status.peerId!, epoch: status.epoch!);
+      expect(last!.errorCode, 'attachment_upload_failed');
+      await phoneStore.putBytes(utf8.encode('original'));
+      expect(await client.syncNow(), startsWith('Sync complete'));
+      expect(await desktopStore.readBytes(hash), utf8.encode('original'));
+    },
+  );
+
+  test(
+    'unchanged sync does not re-download evicted files, pinning does',
+    () async {
+      final id = await desktop.addTodoItem('desktop', null);
+      final a = await attach(desktop, desktopStore, id, 'a.txt', 'aaaa');
+      final b = await attach(desktop, desktopStore, id, 'b.txt', 'bbbb');
+      phoneStore.over = true;
+      await client.syncNow();
+      await client.syncNow();
+      final evicted = await phoneStore.hasBlob(a) ? b : a;
+      expect(await phoneStore.hasBlob(evicted), isFalse);
+      for (var i = 0; i < 3; i++) {
+        expect(await client.syncNow(), isNot(contains('downloaded')));
+        expect(await phoneStore.hasBlob(evicted), isFalse);
+      }
+      await client.pinAttachment(evicted, true);
+      expect(await client.syncNow(), contains('1 downloaded'));
+      expect(await phoneStore.hasVerifiedBlob(evicted), isTrue);
+    },
+  );
+
   test('manual policy leaves blobs for an explicit download', () async {
     await phone.setSetting('attachments.download_policy', 'manual');
     final desktopTodo = await desktop.addTodoItem('Desktop task', null);

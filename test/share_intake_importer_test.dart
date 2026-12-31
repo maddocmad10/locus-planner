@@ -250,6 +250,32 @@ void main() {
   );
 
   test(
+    'share retry and completed replay repair corrupt stored bytes before cleanup',
+    () async {
+      final intake = twoFileIntake();
+      final pending = await importerWith(
+        _FlakyAttachmentRepository(realRepository),
+      ).importIntake(intake);
+      expect(pending.acknowledgeNative, isFalse);
+      final first = await attachmentRow('intake-1-0');
+      final importer = importerWith(realRepository);
+      for (var pass = 0; pass < 3; pass++) {
+        if (pass == 2) {
+          // Simulate interruption between flagging the file and reopening the intake.
+          await db.customStatement(
+            "UPDATE share_intake_files SET status='retryable' WHERE attachment_id='intake-1-0'",
+          );
+        }
+        await store.blobFile(first.sha256).writeAsBytes([1, 2, 3]);
+        final retry = await importer.importIntake(intake);
+        expect(retry.acknowledgeNative, isTrue);
+        expect(await store.readBytes(first.sha256), firstBytes);
+        expect(await db.select(db.attachments).get(), hasLength(2));
+      }
+    },
+  );
+
+  test(
     'metadata without a blob is repaired before an import is trusted',
     () async {
       final single = ShareIntake(

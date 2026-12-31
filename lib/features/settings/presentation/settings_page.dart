@@ -1300,7 +1300,7 @@ Get-NetFirewallRule -DisplayName 'Locus Planner LAN sync TCP','Locus Planner LAN
                         );
                     await ref.read(windowsReminderServiceProvider).refresh();
                     if (mounted) {
-                      setState(() => _hideNotificationTitles = val);
+                      await _loadNotificationPreferences();
                     }
                   },
                 ),

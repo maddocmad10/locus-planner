@@ -125,7 +125,12 @@ class MobileReminderService {
         await _platform.cancelAll();
         return;
       }
-      await _platform.replaceAll(plan.reminders, refreshBy: plan.refreshBy);
+      await _platform.replaceAll(
+        plan.reminders,
+        refreshBy: plan.refreshBy,
+        eventsEnabled: plan.eventsEnabled,
+        tasksEnabled: plan.tasksEnabled,
+      );
     } on Object catch (error, stack) {
       // A failed platform call must leave the existing queue available for
       // delivery and allow the next refresh to retry.
@@ -135,6 +140,8 @@ class MobileReminderService {
 }
 
 typedef MobileReminderPlan = ({
+  bool eventsEnabled,
+  bool tasksEnabled,
   List<PlannedReminder> reminders,
   DateTime? refreshBy,
 });
@@ -176,6 +183,8 @@ Future<MobileReminderPlan?> buildMobileReminderPlan(AppDatabase db) async {
       final halfSpan = cutoff.difference(now) ~/ 2;
       const maxLead = Duration(days: 7);
       return (
+        eventsEnabled: events,
+        tasksEnabled: tasks,
         reminders: planned.sublist(0, firstOmitted),
         refreshBy: cutoff.subtract(halfSpan < maxLead ? halfSpan : maxLead),
       );
@@ -197,6 +206,8 @@ Future<MobileReminderPlan?> buildMobileReminderPlan(AppDatabase db) async {
             (endLocal?.subtract(lead).isAfter(horizon) ?? true));
   });
   return (
+    eventsEnabled: events,
+    tasksEnabled: tasks,
     reminders: planned,
     refreshBy: beyondWindow ? horizon.subtract(const Duration(days: 7)) : null,
   );

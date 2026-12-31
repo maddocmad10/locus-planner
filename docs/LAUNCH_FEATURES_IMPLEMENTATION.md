@@ -60,9 +60,7 @@ protected repository secrets.
 - Settings → Sync now has an **Exact reminder timing** switch. Turning it off
   makes reminders approximate; when the OS restricts exact alarms the switch is
   disabled and the existing explanation is shown.
-- The reminder card explains exact vs approximate timing and the 30-day planning
-  window, and distinguishes Android native alarms from the Windows
-  app-must-be-running model.
+- The reminder card explains exact and approximate timing, the 60-day event window and background refill. Windows uses OS-scheduled toasts with in-app fallback.
 - `docs/PLAY_STORE.md` contains the exact-alarm justification text, permissions
   table, data-safety and privacy-policy requirements, and the closed-testing
   checklist.
@@ -107,9 +105,7 @@ Store submission and the certificate remain operational tasks.
   habits for today.
 - Flutter refreshes the snapshot on app start, resume, sync and database stream
   changes (debounced); it never performs network I/O.
-- The reminder card now explains exact vs approximate timing, the 30-day
-  planning window and the Windows/Android difference, and exposes the exact
-  timing switch.
+- The reminder card includes an exact timing switch and describes background delivery and the 60-day event window.
 - `flutter build apk --release` includes the widget receiver and resources.
 
 ### B.4 — search and project views

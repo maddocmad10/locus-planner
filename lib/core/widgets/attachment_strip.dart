@@ -456,7 +456,11 @@ class _AttachmentStripState extends ConsumerState<AttachmentStrip> {
                           key: ValueKey(
                             '${attachment.id}-$_downloadGeneration',
                           ),
-                          future: service.hasBlob(attachment.sha256),
+                          future: widget.onDownload == null
+                              ? service.hasBlob(attachment.sha256)
+                              : service.store.readableCacheEntry(
+                                  attachment.sha256,
+                                ),
                           builder: (context, snapshot) {
                             if (snapshot.connectionState ==
                                 ConnectionState.waiting) {

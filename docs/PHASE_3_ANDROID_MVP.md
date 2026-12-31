@@ -50,7 +50,7 @@ Events whose **Remind me** option is on notify the phone before they start, whet
 
 How it works:
 
-- `MobileReminderService` watches the events and to-do tables. Whenever either changes (an edit, or rows applied by a sync) and whenever the app is opened or resumed, it asks `ReminderPlanner` for the reminders due in the next 30 days (at most 60 per event and 300 overall, earliest first) and sends the whole list to Android over the `locus_planner/reminders` channel. Event occurrences follow `Recurrence.nextRemindableStart`; to-dos contribute their `reminder_at` once while incomplete.
+- `MobileReminderService` replans when events or tasks change and on resume. Android schedules event alerts up to 60 days ahead and includes future task reminders. The earliest 2,000 alerts and all ties at the cutoff share one persisted queue.
 - `Reminders.kt` stores that list and keeps **one** alarm armed for the earliest entry. When it fires, every due reminder is shown and the alarm moves to the next. Because the list is stored, `BootReceiver` re-arms everything after a reboot or an app update without starting Flutter.
 - Like the desktop, a reminder that is more than 15 minutes late (for example because the phone was off) is skipped, not shown.
 - The switch **Sync → Event reminders** turns phone event reminders off and on, and **Task reminders** does the same for to-dos. The card also shows when notifications are blocked or when Android only allows approximate alarms, with shortcuts to the right system screen.
@@ -58,14 +58,14 @@ How it works:
 Permissions:
 
 - `POST_NOTIFICATIONS` (Android 13+) is requested right after the user saves an event with a reminder, or from the Sync tab.
-- `SCHEDULE_EXACT_ALARM` gives on-time reminders. Android 12+ lets the user withdraw it, and on Android 13+ it is off until the user allows it under *Alarms & reminders*. Without it, reminders still appear but can be a few minutes late (Doze may delay them). If you publish on Google Play, check its policy on exact alarms; `USE_EXACT_ALARM` is the alternative for calendar apps.
+- Android 12/12L use `SCHEDULE_EXACT_ALARM`. Android 13 and later use `USE_EXACT_ALARM`. The Sync tab lets users choose approximate alarms, which can arrive late.
 - `RECEIVE_BOOT_COMPLETED` re-arms the next reminder after a reboot.
 
 Limits to know about:
 
-- The window is 30 days. A recurring event keeps getting reminders as long as the app is opened at least once a month.
-- Phone-captured events are one-off; recurrence is set on the desktop. A recurring event's repeat is shown in Today on the day it occurs.
-- Reminders are in the phone's local time zone at the moment the app last planned them. If the time zone changes, open the app once to re-plan.
+- A persistent job refills the queue from the local database. Open Locus if Android delays the job or after force-stopping the app.
+- Today includes recurring events on the day of each occurrence. Mobile supports changing the repeat rule and skipping occurrences.
+- After a clock or zone change, Android recalculates floating reminders from their local clock times and preserves fixed instants.
 - Reminder state (`locus_reminders` shared preferences) is excluded from Android backups.
 
-Tests: `reminder_planner_test.dart` (what gets planned), `mobile_reminder_service_test.dart` (rebuilds on change, switch, failures, bursts), `reminder_platform_test.dart` (the channel), and widget tests in `widget_test.dart`. The Kotlin side is covered by the manual checks in `RELEASE_CHECKLIST.md`.
+Tests: `reminder_planner_test.dart` (what gets planned), `mobile_reminder_service_test.dart` (rebuilds on change, switch, failures, bursts), `reminder_platform_test.dart` (the channel), and widget tests in `widget_test.dart`. Robolectric covers the Kotlin queue and background job. Also run the physical-device checks in `RELEASE_CHECKLIST.md`.

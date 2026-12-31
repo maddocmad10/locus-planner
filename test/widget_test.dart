@@ -63,6 +63,9 @@ class _StagedShare extends Fake implements ShareIntakeService {
 class _FakeAttachmentStore extends Fake implements AttachmentStore {
   @override
   Future<bool> hasBlob(String sha256Hex) async => true;
+
+  @override
+  Future<bool> readableCacheEntry(String hash) => hasBlob(hash);
 }
 
 class _FakeMobileSyncClient extends MobileSyncClient {

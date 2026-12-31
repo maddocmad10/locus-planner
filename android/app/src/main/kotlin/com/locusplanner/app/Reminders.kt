@@ -183,11 +183,13 @@ object Reminders {
         items: List<Reminder>,
         refreshBy: Long? = null,
         scheduleRefill: Boolean = true,
+        eventsEnabled: Boolean = true,
+        tasksEnabled: Boolean = true,
     ) {
         // A reminder that is due but whose alarm was late must not be lost
         // just because the app was opened and sent a fresh list that no longer
         // contains it.
-        fireDue(context, notifyRefresh = false)
+        fireDue(context, notifyRefresh = false, eventsEnabled = eventsEnabled, tasksEnabled = tasksEnabled)
         val now = System.currentTimeMillis()
         val delivered = delivered(context, now)
         val kept = items.filter {
@@ -242,6 +244,8 @@ object Reminders {
         context: Context,
         notifyRefresh: Boolean = true,
         now: Long = System.currentTimeMillis(),
+        eventsEnabled: Boolean = true,
+        tasksEnabled: Boolean = true,
     ) {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val delivered = delivered(context, now)
@@ -250,6 +254,9 @@ object Reminders {
         val alarmType = if (exactRemindersEnabled(context)) "exact" else "approximate"
         val stats = ArrayDeque<JSONObject>()
         for (reminder in due) {
+            if ((reminder.kind == "event" && !eventsEnabled) ||
+                (reminder.kind == "task" && !tasksEnabled)
+            ) continue
             val lateness = now - reminder.at
             val minutesLate = (lateness / 60_000L).toInt().coerceAtLeast(0)
             if (delivered.has(reminder.id)) continue
@@ -462,6 +469,6 @@ object Reminders {
             )
         }
         // Without the notification permission (Android 13+) this is a no-op.
-        manager.notify("${reminder.kind}:${reminder.id}".hashCode(), builder.build())
+        manager.notify("${reminder.kind}:${reminder.id}", 0, builder.build())
     }
 }

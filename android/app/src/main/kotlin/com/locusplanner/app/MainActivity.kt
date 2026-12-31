@@ -263,7 +263,11 @@ class MainActivity : FlutterActivity() {
                     val raw = call.argument<List<Map<String, Any?>>>("reminders") ?: emptyList()
                     val items = raw.map(Reminder::fromChannel)
                     val refreshBy = call.argument<Number>("refreshBy")?.toLong()
-                    Reminders.replaceAll(applicationContext, items, refreshBy)
+                    Reminders.replaceAll(
+                        applicationContext, items, refreshBy,
+                        eventsEnabled = call.argument<Boolean>("eventsEnabled") ?: true,
+                        tasksEnabled = call.argument<Boolean>("tasksEnabled") ?: true,
+                    )
                     result.success(null)
                 } catch (e: Exception) {
                     result.error("reminders_failed", e.message, null)

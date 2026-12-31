@@ -107,3 +107,9 @@ empty schedule, so a native error cannot create duplicate fallbacks.
 degraded flag; Today shows "needs app running" for app-owned rows. Confirmed
 toasts are acknowledged before the missed-reminder sweep, and the toast XML
 includes a `Snooze 10 min` protocol action.
+
+Renaming an item preserves its snooze. Moving the original occurrence or
+skipping a repeat retires the old snooze. When hiding titles, a failed
+replacement can leave an old toast with the same ID. Locus attempts to
+remove uncertain toasts, reports degraded scheduling and retries while
+running. In-app fallbacks are armed only for reminders confirmed absent.

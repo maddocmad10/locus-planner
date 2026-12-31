@@ -162,6 +162,8 @@ void main() {
     await addEvent('a', start: DateTime(2026, 10, 28, 9));
     await service.refresh();
     await service.setTasksEnabled(false);
+    expect(platform.lastEventsEnabled, isTrue);
+    expect(platform.lastTasksEnabled, isFalse);
     final sentBefore = platform.replaced.length;
 
     await service.setEnabled(false);

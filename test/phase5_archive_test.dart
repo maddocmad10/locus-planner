@@ -150,6 +150,7 @@ void main() {
       isFalse,
     );
     // An existing filename must not conceal a damaged destination blob.
+    await restoredService.store.thumbFile(photo.sha256).writeAsBytes([1, 2, 3]);
     await restoredService.store.putBytes(large);
     await restoredService.store.blobFile(largeAttachment.sha256).writeAsBytes([
       1,

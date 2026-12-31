@@ -191,7 +191,9 @@ class ReminderInboxService {
       for (final item in await _readPending()) {
         if (item.kind == ReminderKind.event) {
           final event = eventsById[item.entityId];
-          if (!remindersEnabled || event == null || !event.hasReminder) {
+          if (!remindersEnabled ||
+              event == null ||
+              !matchesEventReminder(event, item.dueAt)) {
             continue;
           }
           if (item.reminderAt.isBefore(now.subtract(retention))) continue;
@@ -239,7 +241,10 @@ class ReminderInboxService {
       String title;
       if (reminder.kind == ReminderKind.event) {
         final event = eventsById[reminder.entityId];
-        if (event == null || !event.hasReminder) continue;
+        if (event == null ||
+            !matchesEventReminder(event, reminder.occurrenceStart)) {
+          continue;
+        }
         title = event.title;
       } else {
         final task = tasksById[reminder.entityId];
@@ -375,7 +380,10 @@ class ReminderInboxService {
       final String title;
       if (kind == ReminderKind.event) {
         final event = eventsById[entityId];
-        if (event == null || !event.hasReminder) continue;
+        if (event == null ||
+            !matchesEventReminder(event, state.occurrenceStart)) {
+          continue;
+        }
         dueAt = state.occurrenceStart;
         reminderAt = dueAt.subtract(Duration(minutes: event.reminderMinutes));
         title = event.title;
@@ -573,6 +581,14 @@ class ReminderInboxService {
   /// persisted in both stores, so quitting Locus during it does not lose the
   /// reminder and the Windows scheduler cannot re-schedule the old instant.
   Future<void> snooze(MissedReminder reminder, Duration duration) async {
+    if (reminder.kind == ReminderKind.event &&
+        !await hasEventReminder(
+          _db,
+          reminder.entityId,
+          reminder.occurrenceStart,
+        )) {
+      return;
+    }
     final entry = SnoozedReminder(
       reminder: reminder,
       snoozeUntil: _now().add(duration),
@@ -619,6 +635,16 @@ class ReminderInboxService {
           ? _notifications.eventRemindersEnabled
           : _notifications.taskRemindersEnabled;
       if (!enabled) continue;
+      if (entry.reminder.kind == ReminderKind.event &&
+          !await hasEventReminder(
+            _db,
+            entry.reminder.entityId,
+            entry.reminder.occurrenceStart,
+          )) {
+        _snoozed.remove(entry.key);
+        changed = true;
+        continue;
+      }
       if (entry.reminder.kind == ReminderKind.task &&
           !matchesTaskReminder(
             await _db.getTodoItem(entry.reminder.entityId),

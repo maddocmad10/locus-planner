@@ -470,16 +470,19 @@ class LocusArchiveService {
             }
             written++;
           }
-          var hasThumb = await attachments.store.readThumb(hash) != null;
-          if (!hasThumb && imageHashes.contains(hash)) {
+          var hasThumb = false;
+          if (imageHashes.contains(hash)) {
             try {
-              final processed = await processImageBytes(
-                bytes,
-                keepOriginal: true,
-              );
-              if (processed.isSuccess && processed.thumbnail != null) {
-                await attachments.store.putThumb(hash, processed.thumbnail!);
-                hasThumb = true;
+              hasThumb = await attachments.store.readThumb(hash) != null;
+              if (!hasThumb) {
+                final processed = await processImageBytes(
+                  bytes,
+                  keepOriginal: true,
+                );
+                if (processed.isSuccess && processed.thumbnail != null) {
+                  await attachments.store.putThumb(hash, processed.thumbnail!);
+                  hasThumb = true;
+                }
               }
             } catch (_) {
               // A missing thumbnail does not make the restored image unusable.

@@ -6,6 +6,8 @@ import 'package:locus_planner/features/mobile/data/reminder_platform.dart';
 class FakeReminderPlatform implements ReminderPlatform {
   final List<List<PlannedReminder>> replaced = [];
   int cancelled = 0;
+  bool? lastEventsEnabled;
+  bool? lastTasksEnabled;
   int permissionRequests = 0;
   final List<bool> exactAlarmsEnabledRequests = <bool>[];
   bool failing = false;
@@ -17,10 +19,14 @@ class FakeReminderPlatform implements ReminderPlatform {
   Future<void> replaceAll(
     List<PlannedReminder> reminders, {
     DateTime? refreshBy,
+    bool eventsEnabled = true,
+    bool tasksEnabled = true,
   }) async {
     // Yield, as a real channel call would, so overlapping calls are possible.
     await Future<void>.delayed(Duration.zero);
     if (failing) throw StateError('platform unavailable');
+    lastEventsEnabled = eventsEnabled;
+    lastTasksEnabled = tasksEnabled;
     replaced.add(List.of(reminders));
   }
 

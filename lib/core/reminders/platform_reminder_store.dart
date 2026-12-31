@@ -3,6 +3,7 @@ import 'package:drift/drift.dart';
 import '../db/app_database.dart';
 import '../models/reminder_kind.dart';
 import '../utils/app_clock.dart';
+import '../utils/recurrence.dart';
 import 'floating_time.dart';
 import 'reminder_identity.dart';
 
@@ -16,6 +17,25 @@ bool matchesTaskReminder(TodoItem? task, DateTime occurrence) =>
           task.floatingReminder,
         )?.millisecondsSinceEpoch ==
         occurrence.millisecondsSinceEpoch;
+
+/// Match the original slot, including floating projections and skipped dates.
+bool matchesEventReminder(Event? event, DateTime occurrence) =>
+    event != null &&
+    event.hasReminder &&
+    Recurrence.expand(
+      event,
+      occurrence,
+      occurrence.add(const Duration(milliseconds: 1)),
+    ).isNotEmpty;
+
+Future<bool> hasEventReminder(
+  AppDatabase db,
+  String id,
+  DateTime occurrence,
+) async => matchesEventReminder(
+  await (db.select(db.events)..where((e) => e.id.equals(id))).getSingleOrNull(),
+  occurrence,
+);
 
 /// One row the scheduler wants persisted. [id] is the OS-visible stable id;
 /// [occurrenceStart] is the event start or task reminder time.

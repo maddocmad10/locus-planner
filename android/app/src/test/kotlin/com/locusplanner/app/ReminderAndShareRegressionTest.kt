@@ -85,6 +85,30 @@ class ReminderAndShareRegressionTest {
     }
 
     @Test
+    fun replacementSkipsOnlyDisabledKindsWhenAnAlarmIsLate() {
+        val due = now - 2000L
+        reminders(reminder("off", due), reminder("on", due).copy(kind = "task"))
+        Reminders.replaceAll(context, emptyList(), eventsEnabled = false)
+        assertFalse(delivered().has("off"))
+        assertTrue(delivered().has("on"))
+        reminders(reminder("task", due).copy(kind = "task"))
+        Reminders.replaceAll(context, emptyList(), tasksEnabled = false)
+        assertFalse(delivered().has("task"))
+        assertEquals(1, context.getSystemService(NotificationManager::class.java).activeNotifications.size)
+    }
+
+    @Test
+    fun simultaneousAlertsWithCollidingHashesStayDistinct() {
+        val due = now - 1000L
+        val ids = listOf("event:Aa@1234567890000", "event:BB@1234567890000")
+        assertEquals(ids.first().hashCode(), ids.last().hashCode())
+        reminders(*ids.map { reminder(it, due) }.toTypedArray())
+        Reminders.fireDue(context)
+        val active = context.getSystemService(NotificationManager::class.java).activeNotifications
+        assertEquals(ids.map { "event:$it" }.toSet(), active.map { it.tag }.toSet())
+    }
+
+    @Test
     fun twoThousandEntryQueueSurvivesFiringItsHead() {
         val start = now
         val expected = (0 until 2000).map { reminder("r-$it", start + (it + 1) * 60_000L) }
