@@ -63,6 +63,52 @@ def tap_node(node):
     adb("shell", "input", "tap", str((x1 + x2) // 2), str((y1 + y2) // 2))
 
 
+CAPTURE_TEXT = "RefillSmoke daily tomorrow 9am"
+
+
+def enter_capture(emulator):
+    """Confirm the editor received every key before looking for reminder chips."""
+    deadline = time.monotonic() + 40
+    attempts = 0
+    mismatch = False
+    reason = "editor unavailable"
+    while time.monotonic() < deadline:
+        try:
+            root = ui_tree()
+        except (subprocess.CalledProcessError, ET.ParseError):
+            time.sleep(1)
+            continue
+        editor = next((n for n in root.iter("node")
+                       if n.get("package") == PACKAGE and n.get("class") == "android.widget.EditText"
+                       and n.get("enabled") == "true"), None)
+        if editor is None:
+            time.sleep(1)
+            continue
+        text = editor.get("text", "")
+        if text == CAPTURE_TEXT:
+            print("Quick capture text verified", flush=True)
+            return
+        if editor.get("focused") != "true":
+            reason = "editor did not gain focus"
+            tap_node(editor)
+        elif attempts and not mismatch:
+            # Allow a delayed accessibility update before replacing any text.
+            mismatch = True
+        elif not attempts or (emulator and attempts == 1):
+            if attempts and text:
+                # Only the isolated CI emulator may replace a partial entry.
+                adb("shell", "input", "keycombination", "KEYCODE_CTRL_LEFT", "KEYCODE_A")
+            attempts += 1
+            mismatch = False
+            print(f"Quick capture input attempt {attempts}", flush=True)
+            adb("shell", "input", "text", CAPTURE_TEXT.replace(" ", "%s"))
+            reason = "input did not match after typing"
+        else:
+            reason = "input did not match after typing"
+        time.sleep(1)
+    raise SystemExit(f"Quick capture failed: {reason} ({attempts} input attempts)")
+
+
 def tap(label, attribute=None, *, wait_until_gone=False):
     print(f"Waiting for {label}", flush=True)
     deadline = time.monotonic() + 40
@@ -72,11 +118,6 @@ def tap(label, attribute=None, *, wait_until_gone=False):
         try:
             root = ui_tree()
         except (subprocess.CalledProcessError, ET.ParseError):
-            time.sleep(1)
-            continue
-        if label == "At start" and not any(
-            n.get("text") == "RefillSmoke daily tomorrow 9am" for n in root.iter("node")
-        ):
             time.sleep(1)
             continue
         if label == "At start" and adb(
@@ -282,8 +323,7 @@ def run(emulator):
         if line.startswith(("Status:", "LaunchState:", "WaitTime:")):
             print(line, flush=True)
     tap("Quick capture")
-    tap("android.widget.EditText", attribute="class")
-    adb("shell", "input", "text", "RefillSmoke%sdaily%stomorrow%s9am")
+    enter_capture(emulator)
     tap("At start")
     tap("Save locally", wait_until_gone=True)
 

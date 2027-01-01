@@ -133,6 +133,34 @@ class RefillSmokeTests(unittest.TestCase):
                 smoke.wait_for_launcher()
                 self.assertEqual(tap.call_count, expected)
 
+    def editor(self, text="", focused="true", package=smoke.PACKAGE):
+        return smoke.ET.fromstring(
+            f'<root><node package="{package}" class="android.widget.EditText" '
+            f'enabled="true" focused="{focused}" text="{text}" bounds="[1,2][5,6]"/></root>'
+        )
+
+    def test_capture_waits_for_focus_and_delayed_text(self):
+        snapshots = [self.editor(package="other"), self.editor(focused="false"),
+                     self.editor(), self.editor("Refill"), self.editor(smoke.CAPTURE_TEXT)]
+        with patch.object(smoke, "ui_tree", side_effect=snapshots), patch.object(smoke, "adb") as adb:
+            smoke.enter_capture(True)
+            self.assertEqual([c.args[2] for c in adb.call_args_list], ["tap", "text"])
+
+    def test_emulator_replaces_partial_capture_once(self):
+        snapshots = [self.editor(), self.editor("Refill"), self.editor("Refill"),
+                     self.editor(smoke.CAPTURE_TEXT)]
+        with patch.object(smoke, "ui_tree", side_effect=snapshots), patch.object(smoke, "adb") as adb:
+            smoke.enter_capture(True)
+            self.assertEqual([c.args[2] for c in adb.call_args_list], ["text", "keycombination", "text"])
+
+    def test_incomplete_capture_never_proceeds_to_reminder_or_save(self):
+        for emulator, attempts in [(True, 2), (False, 1)]:
+            self.clock = 0
+            with patch.object(smoke, "ui_tree", return_value=self.editor()), patch.object(smoke, "adb") as adb:
+                with self.assertRaisesRegex(SystemExit, "input did not match"):
+                    smoke.enter_capture(emulator)
+                self.assertEqual(adb.call_count, attempts)
+
     def test_null_root_cannot_reuse_stale_xml(self):
         with self.assertRaises(smoke.ET.ParseError):
             smoke.ui_tree()
