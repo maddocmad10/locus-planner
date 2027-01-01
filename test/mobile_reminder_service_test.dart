@@ -49,6 +49,21 @@ void main() {
     expect(condition(), isTrue, reason: 'condition was not met in time');
   }
 
+  test('distant tasks cannot postpone event window refill', () async {
+    final now = AppClock.now();
+    await addEvent('soon', start: now.add(const Duration(days: 61)));
+    await db.customStatement(
+      "WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<2001) INSERT INTO todo_items(id,title,created_at,reminder_at) SELECT 't'||i,'Task',?,?+i FROM seq",
+      [
+        now.millisecondsSinceEpoch ~/ 1000,
+        now.add(const Duration(days: 120)).millisecondsSinceEpoch ~/ 1000,
+      ],
+    );
+    final plan = (await buildMobileReminderPlan(db))!;
+
+    expect(plan.refreshBy!.difference(now).inDays, 53);
+  });
+
   test('refresh sends the upcoming reminders to the phone', () async {
     await addEvent('a', start: DateTime(2026, 10, 28, 9));
 

@@ -111,37 +111,49 @@ jobs:
           "$zipalign" -c -P 16 4 build/app/outputs/flutter-apk/app-release.apk
       - name: Test Android smoke checks
         run: python3 -m unittest discover -s tool -p 'test_smoke_android_refill.py'
-      - name: Exercise reminder refill on the minified Android bundle
-        timeout-minutes: 12
+      - name: Exercise minified Android reminder refill on 4 KB and 16 KB devices
+        timeout-minutes: 24
         run: |
           export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-locus-kvm.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-          image='system-images;android-34;google_apis;x86_64'
-          sdkmanager 'emulator' "$image"
-          export ANDROID_AVD_HOME="$RUNNER_TEMP/locus-avds"
-          mkdir -p "$ANDROID_AVD_HOME"
-          echo no | avdmanager create avd --name locus-refill --package "$image" --device pixel_6 -p "$ANDROID_AVD_HOME/locus-refill.avd"
-          emulator -list-avds | grep -Fx locus-refill
-          emulator -avd locus-refill -no-window -no-audio -no-snapshot -no-boot-anim -gpu swiftshader > "$RUNNER_TEMP/locus-emulator.log" 2>&1 &
-          emulator_pid=$!
-          trap 'status=$?; kill "$emulator_pid" 2>/dev/null || true; if (( status != 0 )); then tail -n 80 "$RUNNER_TEMP/locus-emulator.log"; fi' EXIT
-          timeout 360 bash -ec 'until [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" == 1 ]]; do kill -0 "$1"; sleep 3; done' _ "$emulator_pid"
-          adb shell getconf PAGE_SIZE
-          adb shell wm size 720x1600
-          adb shell wm density 280
           curl --fail --location --retry 3 -o "$RUNNER_TEMP/locus-bundletool.jar" https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar
           echo "a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29  $RUNNER_TEMP/locus-bundletool.jar" | sha256sum --check
           smoke_keystore="$RUNNER_TEMP/locus-smoke.p12"
           keytool -genkeypair -noprompt -storetype PKCS12 -keystore "$smoke_keystore" \
             -storepass android -alias locus-smoke -keyalg RSA -keysize 2048 -validity 7 \
             -dname 'CN=Locus CI Android smoke'
-          java -jar "$RUNNER_TEMP/locus-bundletool.jar" build-apks --connected-device \
-            --bundle=build/app/outputs/bundle/release/app-release.aab --output="$RUNNER_TEMP/locus-smoke.apks" \
-            --ks="$smoke_keystore" --ks-pass=pass:android --ks-key-alias=locus-smoke
-          java -jar "$RUNNER_TEMP/locus-bundletool.jar" install-apks --apks="$RUNNER_TEMP/locus-smoke.apks"
-          python3 tool/smoke_android_refill.py --ci-emulator
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/locus-avds"
+          mkdir -p "$ANDROID_AVD_HOME"
+          for pages in 4096 16384; do
+            if [[ "$pages" == 16384 ]]; then
+              image='system-images;android-35;google_apis_ps16k;x86_64'
+            else
+              image='system-images;android-34;google_apis;x86_64'
+            fi
+            sdkmanager 'emulator' "$image"
+            echo no | avdmanager create avd --name locus-refill-$pages --package "$image" --device pixel_6 -p "$ANDROID_AVD_HOME/locus-refill-$pages.avd"
+            emulator -list-avds | grep -Fx locus-refill-$pages
+            emulator -avd locus-refill-$pages -memory 4096 -no-window -no-audio -no-snapshot -no-boot-anim -gpu swiftshader > "$RUNNER_TEMP/locus-emulator.log" 2>&1 &
+            emulator_pid=$!
+            trap 'status=$?; kill "$emulator_pid" 2>/dev/null || true; if (( status != 0 )); then tail -n 80 "$RUNNER_TEMP/locus-emulator.log"; fi' EXIT
+            timeout 360 bash -ec 'until [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" == 1 ]]; do kill -0 "$1"; sleep 3; done' _ "$emulator_pid"
+            actual=$(adb shell getconf PAGE_SIZE | tr -d '\r')
+            echo "Android page size $actual (expected $pages)"
+            test "$actual" = "$pages"
+            adb shell wm size 720x1600
+            adb shell wm density 280
+            java -jar "$RUNNER_TEMP/locus-bundletool.jar" build-apks --connected-device \
+              --bundle=build/app/outputs/bundle/release/app-release.aab --output="$RUNNER_TEMP/locus-smoke-$pages.apks" \
+              --ks="$smoke_keystore" --ks-pass=pass:android --ks-key-alias=locus-smoke
+            java -jar "$RUNNER_TEMP/locus-bundletool.jar" install-apks --apks="$RUNNER_TEMP/locus-smoke-$pages.apks"
+            python3 tool/smoke_android_refill.py --ci-emulator
+            adb emu kill
+            wait "$emulator_pid" || true
+            trap - EXIT
+            avdmanager delete avd --name "locus-refill-$pages"
+          done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: locus-android-apk

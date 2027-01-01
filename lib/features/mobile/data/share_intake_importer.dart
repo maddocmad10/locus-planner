@@ -2,9 +2,11 @@
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
 import 'package:drift/drift.dart';
 
 import '../../../core/db/app_database.dart';
+import '../../../core/services/attachments/attachment_images.dart';
 import '../../../core/services/attachments/attachment_service.dart';
 import '../../../core/services/attachments/attachment_types.dart';
 import '../../../core/utils/app_clock.dart';
@@ -61,7 +63,7 @@ abstract class ShareAttachmentRepository {
     required String displayName,
   });
 
-  Future<void> delete(String attachmentId);
+  Future<void> repairFile(File file, ShareAttachmentInfo existing);
 }
 
 class DatabaseShareAttachmentRepository implements ShareAttachmentRepository {
@@ -108,11 +110,23 @@ class DatabaseShareAttachmentRepository implements ShareAttachmentRepository {
   }
 
   @override
-  Future<void> delete(String attachmentId) async {
-    await _db.customStatement('DELETE FROM attachments WHERE id = ?', [
-      attachmentId,
-    ]);
-    await _attachments.refreshOrphans();
+  Future<void> repairFile(File file, ShareAttachmentInfo existing) async {
+    // Reproduce the original import, independent of later image preferences.
+    // Never replace metadata or change the expected digest to fit staged data.
+    final raw = await file.readAsBytes();
+    var bytes = raw;
+    if (sha256.convert(raw).toString() != existing.sha256) {
+      if (AttachmentMime.sniff(raw).isImage) {
+        final processed = await processImageBytes(raw, keepOriginal: false);
+        bytes = processed.bytes ?? raw;
+      }
+      if (sha256.convert(bytes).toString() != existing.sha256) {
+        throw StateError(
+          'The staged file differs from the original. Restore the original or share it again.',
+        );
+      }
+    }
+    await _attachments.store.putBytes(bytes);
   }
 }
 
@@ -379,6 +393,17 @@ class ShareIntakeImporter {
 
       // Check metadata *and* bytes before replaying an import.
       final existing = await _attachments.find(attachmentId);
+      // An already imported link may have been removed by the user
+      // while a different file was awaiting retry.
+      if (existing == null && current == ShareFileStatus.imported) {
+        await _setFileStatus(
+          intakeId: intake.id,
+          ordinal: file.ordinal,
+          attachmentId: attachmentId,
+          status: ShareFileStatus.userDiscarded,
+        );
+        continue;
+      }
       if (existing != null && existing.blobPresent) {
         if (current != ShareFileStatus.imported) {
           await _setFileStatus(
@@ -403,20 +428,15 @@ class ShareIntakeImporter {
       );
       try {
         await _precheck(file);
-        Future<void> write() => _attachments.importFile(
-          file: File(file.path),
-          id: attachmentId,
-          todoId: intake.id,
-          displayName: file.name,
-        );
         if (existing == null) {
-          await write();
+          await _attachments.importFile(
+            file: File(file.path),
+            id: attachmentId,
+            todoId: intake.id,
+            displayName: file.name,
+          );
         } else {
-          // Roll back the metadata replacement if reimport fails.
-          await _db.transaction(() async {
-            await _attachments.delete(attachmentId);
-            await write();
-          });
+          await _attachments.repairFile(File(file.path), existing);
         }
         await _setFileStatus(
           intakeId: intake.id,

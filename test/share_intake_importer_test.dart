@@ -128,6 +128,54 @@ void main() {
     )..where((row) => row.id.equals(id))).getSingle();
   }
 
+  test('deleted previously imported file stays deleted on retry', () async {
+    final first = await importerWith(
+      _FlakyAttachmentRepository(realRepository),
+    ).importIntake(twoFileIntake());
+    expect(first.completed, isFalse);
+    await attachments.remove('intake-1-0');
+    final retry = await importerWith(
+      realRepository,
+    ).importIntake(twoFileIntake());
+    expect(retry.acknowledgeNative, isTrue);
+    final rows = await db.select(db.attachments).get();
+    expect(rows.single.id, 'intake-1-1');
+
+    expect(rows.map((r) => r.id), isNot(contains('intake-1-0')));
+  });
+  test('repair cannot silently substitute truncated input', () async {
+    final importer = importerWith(realRepository);
+    await importer.importIntake(twoFileIntake());
+    final first = await attachmentRow('intake-1-0');
+    await store.blobFile(first.sha256).writeAsBytes([1, 2, 3]);
+    await firstFile.writeAsBytes(firstBytes.take(5).toList());
+    final retry = await importer.importIntake(twoFileIntake());
+    final after = await attachmentRow('intake-1-0');
+
+    expect(after.sha256, first.sha256);
+    expect(retry.acknowledgeNative, isFalse);
+    expect(retry.issues.single.retryable, isTrue);
+    expect(await firstFile.exists(), isTrue);
+    await firstFile.writeAsBytes(firstBytes);
+    expect(
+      (await importer.importIntake(twoFileIntake())).acknowledgeNative,
+      isTrue,
+    );
+  });
+  test('repair keeps original metadata', () async {
+    final importer = importerWith(realRepository);
+    await importer.importIntake(twoFileIntake());
+    final first = await attachmentRow('intake-1-0');
+    await attachments.setAltText(first.id, 'user notes');
+    await store.blobFile(first.sha256).writeAsBytes([1, 2, 3]);
+    await importer.importIntake(twoFileIntake());
+    final after = await attachmentRow(first.id);
+
+    expect(after.altText, 'user notes');
+    expect(after.position, first.position);
+    expect(after.createdAt, first.createdAt);
+  });
+
   test('disk-full on the second file keeps bytes and task; retry imports '
       'both exactly once with stable digests', () async {
     final flaky = _FlakyAttachmentRepository(realRepository);
@@ -485,7 +533,8 @@ class _FlakyAttachmentRepository implements ShareAttachmentRepository {
       inner.find(attachmentId);
 
   @override
-  Future<void> delete(String attachmentId) => inner.delete(attachmentId);
+  Future<void> repairFile(File file, ShareAttachmentInfo existing) =>
+      inner.repairFile(file, existing);
 
   @override
   Future<void> importFile({

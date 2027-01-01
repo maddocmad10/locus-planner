@@ -47,7 +47,7 @@ object ShareIntake {
         // Copy off the UI thread and count bytes while copying.
         val app = context.applicationContext
         executor.execute {
-            if (pendingIds(app).size >= MAX_PENDING) {
+            if (reconcilePending(app).size >= MAX_PENDING) {
                 main.post {
                     android.widget.Toast.makeText(app, "Share queue is full. Finish pending imports and share again.", android.widget.Toast.LENGTH_LONG).show()
                 }
@@ -307,11 +307,15 @@ object ShareIntake {
 
     fun take(context: Context): List<Map<String, Any?>> {
         val result = mutableListOf<Map<String, Any?>>()
-        for (id in pendingIds(context)) {
+        for (id in reconcilePending(context)) {
             val file = File(context.cacheDir, "share_intake/$id/manifest.json")
-            if (!file.isFile) continue
             try {
                 val json = JSONObject(file.readText())
+                require(json.optString("id") == id)
+                require(json.optString("text").isNotBlank() ||
+                    (json.optJSONArray("files")?.length() ?: 0) > 0 ||
+                    (json.optJSONArray("rejected")?.length() ?: 0) > 0 ||
+                    json.optBoolean("complete"))
                 // A completed manifest is waiting only for its directory to be
                 // removed (crash between the DB commit and this acknowledgement).
                 if (json.optBoolean("complete", false)) {
@@ -321,7 +325,14 @@ object ShareIntake {
                 }
                 result.add(jsonToMap(json))
             } catch (_: Exception) {
-                // A damaged manifest is skipped; its directory is swept later.
+                // Leave any staged bytes intact until explicit discard.
+                result.add(mapOf(
+                    "id" to id, "title" to "Damaged share",
+                    "rejected" to listOf(mapOf(
+                        "name" to "Damaged share", "reasonCode" to "damaged_manifest",
+                        "reason" to "Share details are unreadable. Share again before discarding.",
+                    )),
+                ))
             }
         }
         return result
@@ -347,25 +358,31 @@ object ShareIntake {
         }
     }
 
+    // Android may remove an entire cache directory without removing
+    // the preference entry. Reconcile before enforcing the queue limit.
+    @Synchronized
+    private fun reconcilePending(context: Context): List<String> {
+        val ids = pendingIds(context)
+        val kept = ids.distinct().filter { id ->
+            val dir = File(context.cacheDir, "share_intake/$id")
+            dir.isDirectory && dir.list()?.isEmpty() != true
+        }
+        if (kept != ids) savePending(context, kept)
+        return kept
+    }
+
     fun sweep(context: Context) {
+        val pending = reconcilePending(context).toSet()
         val root = File(context.cacheDir, "share_intake")
         if (!root.isDirectory) return
         val cutoff = System.currentTimeMillis() - MAX_AGE_MS
         // A pending intake may hold retryable staged bytes. Age alone must not
         // delete them; only the importer's complete() call or an explicit user
         // discard may remove the directory.
-        val pending = pendingIds(context).toSet()
         root.listFiles()?.forEach { dir ->
             if (!dir.isDirectory) return@forEach
             val manifest = File(dir, "manifest.json")
-            if (dir.name in pending) {
-                // Keep staged bytes for a retry. A pending id with no manifest
-                // is only a crashed acknowledgement; it has nothing to retry.
-                if (manifest.isFile) return@forEach
-                removePending(context, dir.name)
-                dir.deleteRecursively()
-                return@forEach
-            }
+            if (dir.name in pending) return@forEach
             val keep = manifest.isFile && manifest.lastModified() >= cutoff
             if (!keep) dir.deleteRecursively()
         }

@@ -76,6 +76,43 @@ void main() {
   });
   tearDown(() => db.close());
 
+  test('malformed component cannot erase feed', () async {
+    final source = await service.addSource(
+      label: 'A',
+      url: Uri.parse('https://example.com/a'),
+    );
+    next = CalendarFetchResult(
+      statusCode: 200,
+      body: next.body.replaceAll('BEGIN:VEVENT', 'BEGIN: VEVENT'),
+    );
+    await expectLater(service.refresh(source.id), throwsFormatException);
+    final rows = await service.occurrencesBetween(
+      DateTime(2026, 12, 1),
+      DateTime(2026, 12, 2),
+    );
+
+    expect(rows, hasLength(1));
+  });
+  test('generated nonexistent times do not consume COUNT', () async {
+    now = DateTime(2027, 3, 10);
+    next = CalendarFetchResult(
+      statusCode: 200,
+      body: _calendar(
+        'BEGIN:VEVENT\nUID:dst\nSUMMARY:DST\nDTSTART;TZID=America/New_York:20270313T023000\nRRULE:FREQ=DAILY;COUNT=3\nEND:VEVENT\n',
+      ),
+    );
+    await service.addSource(
+      label: 'A',
+      url: Uri.parse('https://example.com/a'),
+    );
+    final rows = await service.occurrencesBetween(
+      DateTime(2027, 3, 12),
+      DateTime(2027, 3, 17),
+    );
+
+    expect(rows.map((r) => r.start!.toUtc().day), [13, 15, 16]);
+  });
+
   test(
     'stores the URL only in the secret store and caches occurrences',
     () async {

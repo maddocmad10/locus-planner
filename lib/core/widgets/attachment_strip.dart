@@ -68,11 +68,50 @@ class _AttachmentStripState extends ConsumerState<AttachmentStrip> {
     }
   }
 
-  Future<void> _keep(Attachment attachment) async {
+  Future<void> _keep(Attachment attachment, bool pinned, bool available) async {
     final keep = widget.onKeep;
-    if (keep == null) return;
-    await keep(attachment, true);
-    if (mounted) _message('Kept on this device.');
+    if (keep == null || _busy) return;
+    setState(() => _busy = true);
+    try {
+      await keep(attachment, !pinned);
+      if (pinned) {
+        if (mounted) _message('Attachment unpinned.');
+        return;
+      }
+      final downloaded =
+          available || await widget.onDownload?.call(attachment) == true;
+      if (mounted) {
+        _message(
+          downloaded
+              ? 'Kept on this device.'
+              : 'Download pending. Sync again to keep this file offline.',
+        );
+      }
+    } on Exception {
+      if (mounted) {
+        _message('Could not update offline availability. Please retry.');
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _downloadGeneration++;
+        });
+      }
+    }
+  }
+
+  Future<(bool, bool)> _availability(
+    AttachmentService service,
+    Attachment item,
+  ) async {
+    final available = widget.onDownload == null
+        ? await service.hasBlob(item.sha256)
+        : await service.store.readableCacheEntry(item.sha256);
+    return (
+      available,
+      widget.onKeep != null && await service.isPinned(item.sha256),
+    );
   }
 
   Future<void> _pickFiles(AttachmentService service) async {
@@ -452,15 +491,11 @@ class _AttachmentStripState extends ConsumerState<AttachmentStrip> {
                     runSpacing: 8,
                     children: [
                       for (final attachment in items)
-                        FutureBuilder<bool>(
+                        FutureBuilder<(bool, bool)>(
                           key: ValueKey(
                             '${attachment.id}-$_downloadGeneration',
                           ),
-                          future: widget.onDownload == null
-                              ? service.hasBlob(attachment.sha256)
-                              : service.store.readableCacheEntry(
-                                  attachment.sha256,
-                                ),
+                          future: _availability(service, attachment),
                           builder: (context, snapshot) {
                             if (snapshot.connectionState ==
                                 ConnectionState.waiting) {
@@ -478,19 +513,25 @@ class _AttachmentStripState extends ConsumerState<AttachmentStrip> {
                                 ),
                               );
                             }
-                            if (snapshot.data == false) {
+                            final (available, pinned) =
+                                snapshot.data ?? (false, false);
+                            final togglePin = widget.onKeep == null
+                                ? null
+                                : () => _keep(attachment, pinned, available);
+                            if (!available) {
                               return _MissingAttachmentTile(
                                 attachment: attachment,
                                 onDownload: widget.onDownload == null
                                     ? null
                                     : () => _download(attachment),
-                                onKeep: widget.onKeep == null
-                                    ? null
-                                    : () => _keep(attachment),
+                                onKeep: togglePin,
+                                pinned: pinned,
                               );
                             }
                             return _AttachmentTile(
                               attachment: attachment,
+                              onKeep: togglePin,
+                              pinned: pinned,
                               thumbnail: attachment.kind == 'image'
                                   ? service.thumbnail(attachment)
                                   : null,
@@ -560,7 +601,9 @@ class _MissingAttachmentTile extends StatelessWidget {
     required this.attachment,
     required this.onDownload,
     required this.onKeep,
+    required this.pinned,
   });
+  final bool pinned;
 
   final Attachment attachment;
   final VoidCallback? onDownload;
@@ -602,11 +645,15 @@ class _MissingAttachmentTile extends StatelessWidget {
                   ),
                 if (onKeep != null)
                   IconButton(
-                    tooltip: 'Keep on this device',
+                    tooltip: pinned
+                        ? 'Unpin pending download'
+                        : 'Keep on this device',
                     iconSize: 18,
                     visualDensity: VisualDensity.compact,
                     onPressed: onKeep,
-                    icon: const Icon(Icons.push_pin_outlined),
+                    icon: Icon(
+                      pinned ? Icons.push_pin : Icons.push_pin_outlined,
+                    ),
                   ),
               ],
             ),
@@ -623,6 +670,8 @@ class _AttachmentTile extends StatelessWidget {
     required this.thumbnail,
     required this.onTap,
     required this.onDelete,
+    required this.pinned,
+    required this.onKeep,
     this.onEditAlt,
   });
 
@@ -630,6 +679,8 @@ class _AttachmentTile extends StatelessWidget {
   final Future<Uint8List?>? thumbnail;
   final VoidCallback onTap;
   final VoidCallback onDelete;
+  final bool pinned;
+  final VoidCallback? onKeep;
   final VoidCallback? onEditAlt;
 
   @override
@@ -699,6 +750,22 @@ class _AttachmentTile extends StatelessWidget {
                     child: content,
                   ),
                 ),
+                if (onKeep != null)
+                  Positioned(
+                    bottom: -6,
+                    right: -6,
+                    child: IconButton(
+                      tooltip: pinned
+                          ? 'Unpin attachment'
+                          : 'Keep on this device',
+                      iconSize: 16,
+                      visualDensity: VisualDensity.compact,
+                      onPressed: onKeep,
+                      icon: Icon(
+                        pinned ? Icons.push_pin : Icons.push_pin_outlined,
+                      ),
+                    ),
+                  ),
                 if (onEditAlt != null)
                   Positioned(
                     top: -6,

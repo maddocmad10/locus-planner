@@ -391,9 +391,7 @@ class WindowsReminderService {
         cancelFailed = true;
       }
     }
-    if (hideTitles &&
-        (cancelFailed || redactionFailed) &&
-        _eventSubscription != null) {
+    if ((!accepted || cancelFailed) && _eventSubscription != null) {
       _cancelRetry = Timer(
         const Duration(minutes: 1),
         () => unawaited(refresh()),
@@ -415,11 +413,13 @@ class WindowsReminderService {
         : (accepted ? desired.keys.toSet() : <String>{});
     final confirmedDesired = <String>{
       for (final id in desired.keys)
-        if (!redactionFailed && confirmed.contains(id)) id,
+        if (accepted && confirmed.contains(id)) id,
     };
     final unknown = <String>{
       if (!enumerated && !accepted) ...desired.keys,
-      if (redactionFailed) ...confirmed.intersection(desired.keys.toSet()),
+      // Enumeration contains IDs only. It cannot confirm that a failed
+      // replacement changed the old fire time, even with titles visible.
+      if (!accepted) ...confirmed.intersection(desired.keys.toSet()),
     };
     final missing = <String>{
       if (enumerated)
@@ -440,16 +440,17 @@ class WindowsReminderService {
     };
     NotificationService.setOsOwned(
       ids: confirmedDesired,
+      uncertainIds: unknown,
       entityKeys: completelyConfirmed,
     );
 
     // Cancel the in-process copy for occurrences Windows owns. This also clears
     // entity-level and hashed keys from older builds.
-    for (final id in confirmedDesired) {
+    for (final id in {...confirmedDesired, ...unknown}) {
       final reminder = desired[id];
       if (reminder == null) continue;
-      // Keep the inbox snooze timer armed: it acknowledges delivery and clears
-      // the persisted snooze. Its popup is suppressed while Windows owns it.
+      // Keep the inbox callback that clears the persisted snooze. Suppress
+      // only its popup while Windows owns or may own this occurrence.
       if (activeSnoozeIds.contains(id)) continue;
       _notification?.cancelReminderId(reminder.id);
       _notification?.cancelReminderId(id);
@@ -458,6 +459,12 @@ class WindowsReminderService {
     for (final id in missing) {
       final reminder = desired[id];
       if (reminder == null) continue;
+      // The inbox timer already delivers this snooze and clears its state.
+      if (activeSnoozeIds.contains(id) &&
+          (_notification?.scheduledReminderKeys.contains(reminder.id) ??
+              false)) {
+        continue;
+      }
       _armFallback(
         reminder,
         title: hideTitles ? 'Locus reminder' : reminder.title,
@@ -484,7 +491,7 @@ class WindowsReminderService {
       degraded:
           cancelFailed ||
           redactionFailed ||
-          (!enumerated && !accepted) ||
+          unknown.isNotEmpty ||
           missing.isNotEmpty,
     );
     await _updateBadge(now);

@@ -2162,13 +2162,27 @@ class MobileSyncClient {
     final maxBlob = status['maxBlobBytes'] is int
         ? status['maxBlobBytes'] as int
         : LanSyncServer.maxBlobBytes;
+    // Inventory both sides even when the expected local original vanished.
+    // A download preference must never turn a missing upload into success.
     final rows = await _db
-        .customSelect('SELECT DISTINCT sha256 FROM attachments')
+        .customSelect(
+          'SELECT DISTINCT a.sha256, b.state FROM attachments a '
+          'LEFT JOIN attachment_blobs b ON b.sha256=a.sha256 ORDER BY a.sha256',
+        )
         .get();
+    final manual =
+        await _downloadPolicy() == AttachmentRules.downloadPolicyManual;
     final hashes = <String>[];
     for (final row in rows) {
       final hash = row.read<String>('sha256');
-      if (await store.hasBlob(hash)) hashes.add(hash);
+      final state = row.readNullable<String>('state');
+      // Remote-only references still follow the normal download/failure path.
+      // Check unindexed legacy files in manual mode, which skips that path.
+      if (state == 'present' ||
+          (manual && state == null) ||
+          await store.hasBlob(hash)) {
+        hashes.add(hash);
+      }
     }
     var uploaded = 0;
     for (var start = 0; start < hashes.length; start += 200) {
@@ -2187,7 +2201,11 @@ class MobileSyncClient {
         );
       }
       final pending = missing.cast<String>().toSet();
-      remoteCandidates.addAll(batch.where((hash) => !pending.contains(hash)));
+      for (final hash in batch) {
+        if (!pending.contains(hash) && await store.hasBlob(hash)) {
+          remoteCandidates.add(hash);
+        }
+      }
       for (final hash in pending) {
         if (await _tryUpload(host, store, hash, maxBlob)) {
           uploaded++;
@@ -2195,6 +2213,38 @@ class MobileSyncClient {
           failedUploads.add(hash);
         }
       }
+    }
+    // Check one rotating remote original per sync independently of the
+    // cache cap. Use the existing single-hash verification protocol.
+    final features = status['features'];
+    if (remoteCandidates.isNotEmpty &&
+        features is List &&
+        features.contains(LanSyncServer.featureBlobVerification)) {
+      const cursor = 'sync.lastVerifiedAttachment';
+      final prefs = await SharedPreferences.getInstance();
+      final previous = prefs.getString(cursor) ?? '';
+      final hash = remoteCandidates.firstWhere(
+        (hash) => hash.compareTo(previous) > 0,
+        orElse: () => remoteCandidates.first,
+      );
+      final proof = await _request(
+        'POST',
+        host.resolve('/api/v1/blobs/missing'),
+        body: {
+          'hashes': [hash],
+          'verifyForEviction': true,
+        },
+      );
+      final missing = proof['missing'];
+      if (missing is List && missing.contains(hash)) {
+        remoteCandidates.remove(hash);
+        if (await _tryUpload(host, store, hash, maxBlob)) {
+          uploaded++;
+        } else {
+          failedUploads.add(hash);
+        }
+      }
+      await prefs.setString(cursor, hash);
     }
     return uploaded;
   }
@@ -2262,12 +2312,12 @@ class MobileSyncClient {
   ) async {
     if (!_supportsAttachments(status)) return (0, 0, 0);
     final policy = await _downloadPolicy();
-    if (policy == AttachmentRules.downloadPolicyManual) return (0, 0, 0);
     final rows = await _db
         .customSelect(
           // With schema 33 an intentional eviction is a previously accessed,
           // missing file without failures. Pins and failed transfers must retry.
-          'SELECT DISTINCT a.sha256, a.kind, a.size_bytes FROM attachments a '
+          'SELECT DISTINCT a.sha256, a.kind, a.size_bytes, COALESCE(local.pinned, 0) AS keep_local '
+          'FROM attachments a LEFT JOIN attachment_blobs local ON local.sha256=a.sha256 '
           'WHERE NOT EXISTS (SELECT 1 FROM attachment_blobs b '
           "WHERE b.sha256=a.sha256 AND b.state='missing' AND b.pinned=0 "
           'AND b.fail_count=0 AND b.last_accessed_at IS NOT NULL)',
@@ -2277,7 +2327,11 @@ class MobileSyncClient {
     var failed = 0;
     for (final row in rows) {
       final hash = row.read<String>('sha256');
-      if (failedUploads.contains(hash)) continue;
+      final pinned = row.read<int>('keep_local') == 1;
+      if (failedUploads.contains(hash) ||
+          (!pinned && policy == AttachmentRules.downloadPolicyManual)) {
+        continue;
+      }
       try {
         if (await store.readableCacheEntry(hash)) continue;
       } on FileSystemException {
@@ -2286,7 +2340,8 @@ class MobileSyncClient {
       }
       final kind = row.read<String>('kind');
       final size = row.read<int>('size_bytes');
-      if (policy == AttachmentRules.downloadPolicyAuto &&
+      if (!pinned &&
+          policy == AttachmentRules.downloadPolicyAuto &&
           kind == 'image' &&
           size > AttachmentRules.autoDownloadMaxImageBytes) {
         continue;
@@ -2300,7 +2355,8 @@ class MobileSyncClient {
     }
     final features = status['features'];
     final repairs =
-        features is List &&
+        policy != AttachmentRules.downloadPolicyManual &&
+            features is List &&
             features.contains(LanSyncServer.featureBlobVerification)
         ? await _evictCache(host, store, remoteCandidates, failedUploads)
         : 0;

@@ -306,6 +306,23 @@ class _MobileHomeState extends ConsumerState<_MobileHome>
       if (!_canImportShares) break;
       if (!_activeShareIntakes.add(intake.id)) continue;
       try {
+        if (intake.rejected.any(
+          (item) => item.reasonCode == 'damaged_manifest',
+        )) {
+          issues.add(
+            ShareIntakeIssue(
+              intakeId: intake.id,
+              title: intake.title,
+              ordinal: 0,
+              attachmentId: '',
+              name: intake.title,
+              status: ShareFileStatus.permanentlyRejected,
+              reason: intake.rejected.first.reason,
+              reasonCode: 'damaged_manifest',
+            ),
+          );
+          continue;
+        }
         final result = await importer.importIntake(intake);
         issues.addAll(result.issues);
         if (result.taskCreated && result.taskKept) createdTasks++;
@@ -365,10 +382,9 @@ class _MobileHomeState extends ConsumerState<_MobileHome>
   Future<void> _discardShareIssue(ShareIntakeIssue issue) async {
     try {
       final importer = await _shareImporterForUse();
-      final completed = await importer.discardFile(
-        issue.intakeId,
-        issue.ordinal,
-      );
+      final completed =
+          issue.reasonCode == 'damaged_manifest' ||
+          await importer.discardFile(issue.intakeId, issue.ordinal);
       if (completed) {
         await ref.read(shareIntakeServiceProvider).complete(issue.intakeId);
       }

@@ -9,7 +9,7 @@ Android plans event reminders up to 60 days ahead and includes future
 reminders for open tasks. It keeps the earliest 2,000 reminders plus any
 others tied at the cutoff. A persistent background job refills the queue. The job reads the current database
 in read-only mode. If Android delays the job until the refresh deadline,
-Locus prompts the user to reopen the app. A force-stopped app needs to be
+Locus prompts the user to reopen the app. If the task cap falls beyond the event window, the earlier event refill deadline wins. A force-stopped app needs to be
 opened again before Android will run its jobs.
 
 New reminders entered with a local clock time follow the device time zone.
@@ -83,6 +83,19 @@ once only if the emulator still reports a waiting job and there is no
 evidence of a process start. A crash, a started job without publication,
 a stale process ID or failure to schedule the next refill fails the check.
 
+CI checks both 4 KB (API 34) and 16 KB (API 35) pages. A cold refill
+registers only the plugins needed for secure database access. Before starting
+the engine, job 7302 records the plan generation and arms persisted recovery
+job 7303. Normal completion and graceful preemption clear the marker.
+If the process is reclaimed in flight, the next attempt counts the interruption
+towards the five-failure limit. Job 7303 can request another run after 90 seconds
+if Android has not already retried. Android controls the actual dispatch time.
+
+For process-loss acceptance, stop the refill process after job 7303 appears on
+a disposable emulator. Leave the app closed. Confirm that a new process publishes
+the plan, job 7302 is rearmed and job 7303 is cleared. Check exit reasons and
+JobScheduler stop records before retrying a failed run.
+
 Test ordinary battery restrictions separately on a physical device. The
 forced dispatch check cannot establish when Android will run a job without
 intervention. Leave the standby override off outside disposable emulators.
@@ -135,7 +148,9 @@ Share intake now records a durable row per file before importing it:
 `user_discarded`. A transient read, storage or database failure keeps the
 staged bytes and task, records `retry_count` and a stable reason code, and
 offers Retry/Discard from the Sync surface. Native cleanup is acknowledged only
-after every file has a terminal outcome and linked imports pass content verification. Retries can repair a damaged copy from the original staged input.
+after every file has a terminal outcome and linked imports pass content verification. Repair requires the original digest and leaves ordering and alt text intact.
+A retry respects deliberately removed links. A cleared cache frees queue slots.
+Unreadable manifests with staged data remain visible until explicit discard.
 
 Widget publication is one `publishSnapshot` channel call carrying title, body,
 event/task/habit counts, generation, instant, day and the expected zone. Kotlin

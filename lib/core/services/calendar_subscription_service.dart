@@ -535,16 +535,20 @@ class CalendarSubscriptionService {
         (rule == Recurrence.monthly && seed.day > 28) ||
         (rule == Recurrence.yearly && seed.month == 2 && seed.day == 29);
     final count = event.recurrenceCount;
-    if (sparse && count != null) {
+    // COUNT applies to valid occurrences only. A spring gap may
+    // normalize to a different clock reading and must not use up a slot.
+    final checkGap = !event.isAllDay && clock.zone?.name != 'UTC';
+    if (count != null && (sparse || checkGap)) {
       // The parser's local recurrenceEnd counts clamped months. Stop at
       // the cache boundary even if the supplied COUNT is very large.
       var accepted = 0;
       for (var i = 0; accepted < count; i++) {
         final slot = Recurrence.occurrenceAt(seed, rule, i);
         if (slot == null || !slot.isBefore(end)) break;
-        if (slot.day != seed.day) continue;
-        accepted++;
+        if (sparse && slot.day != seed.day) continue;
         final instant = clock.instant(slot);
+        if (checkGap && clock.civil(instant) != slot) continue;
+        accepted++;
         if (!instant.isBefore(from)) yield instant;
       }
       return;
@@ -555,7 +559,9 @@ class CalendarSubscriptionService {
       end,
     )) {
       if (sparse && item.startTime.day != seed.day) continue;
-      yield clock.instant(item.startTime);
+      final instant = clock.instant(item.startTime);
+      if (checkGap && clock.civil(instant) != item.startTime) continue;
+      yield instant;
     }
   }
 

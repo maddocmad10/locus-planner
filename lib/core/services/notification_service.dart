@@ -57,6 +57,9 @@ class NotificationService {
   /// accepted; an unrelated immediate notification still works.
   static bool platformSchedulerActive = false;
   static final Set<String> _osReminderIds = <String>{};
+  // A batch may have succeeded for this ID even if enumeration failed.
+  // Suppress its popup without claiming a confirmed delivery time.
+  static final Set<String> _uncertainReminderIds = <String>{};
   static final Set<String> _osEntityKeys = <String>{};
 
   static String reminderSuppressionKey(String kind, String entityId) =>
@@ -68,7 +71,11 @@ class NotificationService {
   static void setOsOwned({
     required Iterable<String> ids,
     required Iterable<String> entityKeys,
+    Iterable<String> uncertainIds = const [],
   }) {
+    _uncertainReminderIds
+      ..clear()
+      ..addAll(uncertainIds);
     _osReminderIds
       ..clear()
       ..addAll(ids);
@@ -80,14 +87,26 @@ class NotificationService {
   static void clearOsScheduledIds() {
     platformSchedulerActive = false;
     _osReminderIds.clear();
+    _uncertainReminderIds.clear();
     _osEntityKeys.clear();
   }
 
   static bool isOsOwnedId(String id) => _osReminderIds.contains(id);
 
-  static void addOsOwnedId(String id) => _osReminderIds.add(id);
+  static bool shouldSuppressPopup(String key) =>
+      _osReminderIds.contains(key) ||
+      _uncertainReminderIds.contains(key) ||
+      _osEntityKeys.contains(key);
 
-  static void removeOsOwnedId(String id) => _osReminderIds.remove(id);
+  static void addOsOwnedId(String id) {
+    _uncertainReminderIds.remove(id);
+    _osReminderIds.add(id);
+  }
+
+  static void removeOsOwnedId(String id) {
+    _uncertainReminderIds.remove(id);
+    _osReminderIds.remove(id);
+  }
 
   final AppDatabase? _db;
   final Future<void> Function({required String title, required String body})?
@@ -242,8 +261,7 @@ class NotificationService {
     if (Platform.isWindows &&
         platformSchedulerActive &&
         suppressKey != null &&
-        (_osReminderIds.contains(suppressKey) ||
-            _osEntityKeys.contains(suppressKey))) {
+        shouldSuppressPopup(suppressKey)) {
       return;
     }
     if (_showOverride != null) {
@@ -378,6 +396,7 @@ class NotificationService {
     }
     if (forgetOsOwned) {
       _osReminderIds.removeAll(explicitIds);
+      _uncertainReminderIds.removeAll(explicitIds);
       _osEntityKeys.remove('${kind.name}:$entityId');
     }
   }

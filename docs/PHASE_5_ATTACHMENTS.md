@@ -179,6 +179,10 @@ scan does not count as opening a file. Pinned files, files retained for Undo,
 new transfers and files without a confirmed second copy can keep the cache
 above that target. If either store is unavailable with attachments pending,
 sync keeps the metadata progress and offers a retry. A damaged upload leaves the exchange in need of attention while unrelated changes continue. Automatic sync skips deliberately evicted files until a user requests or pins them. A manual download verifies existing bytes before reporting success.
+Keep on this device requests the file immediately. A pending pin retries even
+under Manual policy, and unpinning restores the normal policy. For desktops
+supporting verification, each sync checks one rotating shared original and can
+repair it from the phone even below the eviction threshold.
 
 ## B4: notes conflicts
 

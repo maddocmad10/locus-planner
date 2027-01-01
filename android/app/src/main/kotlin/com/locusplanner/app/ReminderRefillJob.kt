@@ -33,16 +33,51 @@ class ReminderRefillJob : JobService() {
         loader.startInitialization(context)
         loader.ensureInitializationCompleteAsync(context, null, handler) {
             // Resolve the bundle path while inside the caller's catch boundary.
-            ready { loader.findAppBundlePath() to FlutterEngine(context) }
+            ready {
+                // This isolate only resolves the app directory, unlocks the
+                // database and reads SQLite. Avoid loading camera, scanner,
+                // picker, sharing and other UI plugins on a cold job.
+                val bundle = loader.findAppBundlePath()
+                val flutter = FlutterEngine(context, null, false)
+                try {
+                    flutter.plugins.add(com.github.dart_lang.jni.JniPlugin())
+                    flutter.plugins.add(com.github.dart_lang.jni_flutter.JniFlutterPlugin())
+                    flutter.plugins.add(com.it_nomads.fluttersecurestorage.FlutterSecureStoragePlugin())
+                    flutter.plugins.add(eu.simonbinder.sqlite3_flutter_libs.Sqlite3FlutterLibsPlugin())
+                    bundle to flutter
+                } catch (error: Throwable) {
+                    flutter.destroy()
+                    throw error
+                }
+            }
         }
     }
 
     override fun onStartJob(params: JobParameters): Boolean {
+        // A killed process never reaches onStopJob or the in-process timeout.
+        // A separate JobScheduler ID survives that loss. If Android retried the
+        // original job first, both paths converge on the same attempt marker.
+        if (params.jobId == RECOVERY_ID) {
+            if (!foreground && active == null && preferences(this).contains(IN_FLIGHT)) {
+                val stale = preferences(this).getLong(IN_FLIGHT, -1) != Reminders.generation(this)
+                if (stale) clearAttempt(this) else Log.i(TAG, "Retrying interrupted refill")
+                schedule(this, immediate = !stale, replace = true)
+            }
+            return false
+        }
+        if (active != null) return false
         if (foreground || Reminders.refillDeadline(this) == null ||
             failures(this) >= MAX_FAILURES
         ) return false
-        active = params
         val generation = Reminders.generation(this)
+        val prefs = preferences(this)
+        if (prefs.getLong(IN_FLIGHT, -1) == generation && !recordFailure(this)) {
+            clearAttempt(this)
+            return false
+        }
+        active = params
+        prefs.edit().putLong(IN_FLIGHT, generation).commit()
+        armRecovery(this)
         main.postDelayed(timeout, 45_000L)
         try {
             engineFactory.initialize(applicationContext, main) ready@{ create ->
@@ -117,20 +152,19 @@ class ReminderRefillJob : JobService() {
         result.success(null)
         main.post {
             if (active == params) {
-                if (applied) resetFailures(this)
-                finish(retry)
-                if (applied) {
-                    Log.i(TAG, "Reminder plan refreshed")
-                    schedule(this, replace = true)
-                }
+                if (applied) preferences(this).edit().remove(FAILURES).commit()
+                finish(retry, applied)
+                if (applied) Log.i(TAG, "Reminder plan refreshed")
             }
         }
     }
 
-    private fun finish(retry: Boolean) {
+    private fun finish(retry: Boolean, applied: Boolean = false) {
         val params = active ?: return
         release()
         completeJob(params, retry && recordFailure(this))
+        if (applied) schedule(this, replace = true)
+        clearAttempt(this)
     }
 
     private fun deferFailure(params: JobParameters, error: Throwable) {
@@ -159,6 +193,7 @@ class ReminderRefillJob : JobService() {
         // JobScheduler parcels start and stop parameters in separate calls.
         if (active?.jobId != params.jobId) return false
         release()
+        clearAttempt(this)
         return !foreground && Reminders.refillDeadline(this) != null
     }
 
@@ -166,6 +201,8 @@ class ReminderRefillJob : JobService() {
         private const val TAG = "ReminderRefillJob"
         private const val CHANNEL = "locus_planner/reminder_refill"
         private const val ID = 7302
+        private const val RECOVERY_ID = 7303
+        private const val IN_FLIGHT = "in_flight_generation"
         private const val MAX_FAILURES = 5
         private const val FAILURES = "consecutive_failures"
         private const val HOUR = 3_600_000L
@@ -185,11 +222,37 @@ class ReminderRefillJob : JobService() {
 
         private fun recordFailure(context: Context): Boolean {
             val count = (failures(context) + 1).coerceAtMost(MAX_FAILURES)
-            preferences(context).edit().putInt(FAILURES, count).apply()
+            preferences(context).edit().putInt(FAILURES, count).commit()
             return count < MAX_FAILURES
         }
 
+        private fun armRecovery(context: Context) {
+            val scheduler = context.getSystemService(JobScheduler::class.java) ?: return
+            try {
+                val result = scheduler.schedule(
+                    JobInfo.Builder(RECOVERY_ID, ComponentName(context, ReminderRefillJob::class.java))
+                        .setPersisted(true)
+                        .setMinimumLatency(90_000L)
+                        .setOverrideDeadline(180_000L)
+                        .build(),
+                )
+                if (result == JobScheduler.RESULT_SUCCESS) {
+                    Log.i(TAG, "Refill recovery armed")
+                } else {
+                    Log.w(TAG, "Recovery job not accepted")
+                }
+            } catch (_: IllegalStateException) {
+                Log.w(TAG, "Android deferred scheduling refill recovery")
+            }
+        }
+
+        private fun clearAttempt(context: Context) {
+            preferences(context).edit().remove(IN_FLIGHT).commit()
+            context.getSystemService(JobScheduler::class.java)?.cancel(RECOVERY_ID)
+        }
+
         internal fun resetFailures(context: Context) {
+            clearAttempt(context)
             preferences(context).edit().remove(FAILURES).apply()
         }
 
@@ -200,6 +263,7 @@ class ReminderRefillJob : JobService() {
                 failures(context) >= MAX_FAILURES
             ) {
                 scheduler.cancel(ID)
+                clearAttempt(context)
                 return
             }
             val now = System.currentTimeMillis()

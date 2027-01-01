@@ -388,6 +388,76 @@ class ReminderAndShareRegressionTest {
         assertFalse(job.onStopJob(jobParams()))
     }
 
+    @Test
+    fun processLossArmsAReplacementWithoutOpeningTheApp() {
+        val attempt = context.getSharedPreferences("locus_reminder_refill", Context.MODE_PRIVATE)
+        Reminders.replaceAll(context, emptyList(), now + 86400000L)
+        withRefillJob { job ->
+            assertTrue(job.onStartJob(jobParams()))
+            assertTrue(requireNotNull(scheduler.getPendingJob(7303)).isPersisted)
+            assertTrue(attempt.contains("in_flight_generation"))
+            // Simulate service process loss without an onStopJob callback.
+        }
+        withRefillJob { job ->
+            assertFalse(job.onStartJob(jobParams(7303)))
+            assertEquals(0L, requireNotNull(scheduler.getPendingJob(7302)).minLatencyMillis)
+            assertTrue(job.onStartJob(jobParams()))
+            assertEquals(1, attempt.getInt("consecutive_failures", 0))
+            assertTrue(job.onStopJob(jobParams()))
+            assertNull(scheduler.getPendingJob(7303))
+            assertFalse(attempt.contains("in_flight_generation"))
+        }
+    }
+
+    @Test
+    fun recoveryCannotReviveADisabledQueue() = withRefillJob { job ->
+        Reminders.replaceAll(context, emptyList(), now + 86400000L)
+        assertTrue(job.onStartJob(jobParams()))
+        Reminders.cancelAll(context)
+        assertNull(scheduler.getPendingJob(7303))
+        assertFalse(job.onStartJob(jobParams(7303)))
+        assertNull(scheduler.getPendingJob(7302))
+    }
+
+    @Test
+    fun changedLeadSupersedesLateDeliveryForSameOccurrence() {
+        val old = reminder("lead", now - 2000)
+        val future = old.copy(at = now + 300000)
+        reminders(old, reminder("other", now - 1000))
+        reminders(future)
+        assertEquals(listOf(future), Reminders.load(context))
+        assertFalse(delivered().has("lead"))
+        assertTrue(delivered().has("other"))
+    }
+
+    @Test
+    fun cachePurgeFreesPendingSlots() {
+        val ids = org.json.JSONArray(List(ShareIntake.MAX_PENDING) { "purged-$it" })
+        context.getSharedPreferences(ShareIntake.PREFS, Context.MODE_PRIVATE)
+            .edit().putString(ShareIntake.KEY_PENDING, ids.toString()).commit()
+        ShareIntake.sweep(context)
+        assertEquals("new text", receive(Intent(Intent.ACTION_SEND)
+            .putExtra(Intent.EXTRA_TEXT, "new text"))["text"])
+    }
+
+    @Test
+    fun unreadableSharesRemainVisibleUntilExplicitDiscard() {
+        val dir = java.io.File(context.cacheDir, "share_intake/damaged")
+        dir.mkdirs()
+        val file = java.io.File(dir, "staged.dat").apply { writeText("retain") }
+        context.getSharedPreferences(ShareIntake.PREFS, Context.MODE_PRIVATE)
+            .edit().putString(ShareIntake.KEY_PENDING, "[\"damaged\"]").commit()
+        for (manifest in listOf(null, "{", "{}")) {
+            if (manifest != null) java.io.File(dir, "manifest.json").writeText(manifest)
+            ShareIntake.sweep(context)
+            val rejected = ShareIntake.take(context).single()["rejected"] as List<*>
+            assertEquals("damaged_manifest", (rejected.single() as Map<*, *>)["reasonCode"])
+            assertEquals("retain", file.readText())
+        }
+        ShareIntake.complete(context, "damaged")
+        assertTrue(ShareIntake.take(context).isEmpty())
+    }
+
     private fun receive(intent: Intent): Map<String, Any?> {
         ShareIntake.handle(context, intent)
         val deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos()

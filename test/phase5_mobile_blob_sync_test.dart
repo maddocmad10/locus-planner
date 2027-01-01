@@ -145,6 +145,55 @@ void main() {
     return hash;
   }
 
+  test(
+    'manual downloads do not suppress missing phone upload reporting',
+    () async {
+      await phone.setSetting('attachments.download_policy', 'manual');
+      await client.syncNow();
+      final id = await phone.addTodoItem('phone', null);
+      final hash = await attach(phone, phoneStore, id, 'missing.txt', 'body');
+      await phone.customStatement(
+        "INSERT INTO attachment_blobs (sha256,size_bytes,state) VALUES (?,4,'present')",
+        [hash],
+      );
+      await phoneStore.blobFile(hash).delete();
+      final result = await client.syncNow();
+
+      expect(result, contains('attention'));
+      expect(await desktopStore.hasBlob(hash), isFalse);
+      await phoneStore.putBytes(utf8.encode('body'));
+      expect(await client.syncNow(), startsWith('Sync complete'));
+      expect(await desktopStore.hasVerifiedBlob(hash), isTrue);
+    },
+  );
+  test('healthy phone repairs a corrupted desktop under cap', () async {
+    final id = await phone.addTodoItem('phone', null);
+    final hash = await attach(phone, phoneStore, id, 'recover.txt', 'body');
+    await client.syncNow();
+    await desktopStore.blobFile(hash).writeAsBytes([1, 2, 3]);
+    expect(await client.syncNow(), contains('1 files uploaded'));
+    expect(await desktopStore.hasVerifiedBlob(hash), isTrue);
+  });
+  test('explicitly pinned files download even under manual policy', () async {
+    await phone.setSetting('attachments.download_policy', 'manual');
+    final id = await desktop.addTodoItem('desktop', null);
+    final hash = await attach(desktop, desktopStore, id, 'keep.txt', 'body');
+    await client.syncNow();
+    expect(await phoneStore.hasBlob(hash), isFalse);
+    await client.pinAttachment(hash, true);
+    expect(await client.syncNow(), contains('1 downloaded'));
+    expect(await phoneStore.hasVerifiedBlob(hash), isTrue);
+    expect(
+      (await phone.select(phone.attachmentBlobs).getSingle()).pinned,
+      isTrue,
+    );
+    await client.pinAttachment(hash, false);
+    expect(
+      (await phone.select(phone.attachmentBlobs).getSingle()).pinned,
+      isFalse,
+    );
+  });
+
   test('phone and desktop exchange metadata and blobs', () async {
     final desktopTodo = await desktop.addTodoItem('Desktop task', null);
     final phoneTodo = await phone.addTodoItem('Phone task', null);

@@ -89,6 +89,74 @@ void main() {
     await db.close();
   });
 
+  test('stale ID after lead change cannot prove new delivery', () async {
+    await insertEvent(db, DateTime.now(), id: 'lead');
+    await service.refresh();
+    final original = (await store.all()).single;
+    await db
+        .update(db.events)
+        .write(const EventsCompanion(reminderMinutes: Value(5)));
+    toast.scheduleResult = false;
+    toast.acceptId = (_) => false;
+    await service.refresh();
+    final now = (await store.all()).single;
+
+    expect(now.degraded, isTrue);
+    expect(now.owner, 'unknown');
+    expect(now.fireAt.difference(original.fireAt), const Duration(minutes: 5));
+    await service.refresh();
+    expect(service.confirmedIds, isEmpty);
+    toast.scheduleResult = true;
+    toast.acceptId = null;
+    await service.refresh();
+    expect(service.confirmedIds, contains(original.id));
+  });
+  test('unknown OS scheduling cannot leave existing fallback active', () async {
+    await insertEvent(db, DateTime.now(), id: 'dup');
+    toast.acceptId = (_) => false;
+    toast.scheduleResult = false;
+    await service.refresh();
+    expect(notifications.scheduledReminderKeys, isNotEmpty);
+    toast.acceptId = (_) => true;
+    toast.listThrows = true;
+    await service.refresh();
+
+    expect(toast.accepted, isNotEmpty);
+    expect(notifications.scheduledReminderKeys, isEmpty);
+  });
+
+  test(
+    'an uncertain snooze keeps its inbox timer without a second popup',
+    () async {
+      await insertEvent(db, DateTime.now(), id: 'inbox');
+      await service.refresh();
+      final original = (await store.all()).single;
+      await service.snooze(original.id, 10);
+      final snooze = (await store.all()).single;
+      await notifications.scheduleEventReminder(
+        eventId: snooze.entityId,
+        reminderId: snooze.key,
+        stableId: snooze.id,
+        scheduledTime: snooze.fireAt,
+        title: 'Inbox snooze',
+      );
+      toast.scheduleResult = false;
+      toast.listThrows = true;
+      await service.refresh();
+      expect(notifications.scheduledReminderKeys, contains(snooze.key));
+      expect(NotificationService.isOsOwnedId(snooze.id), isFalse);
+      expect(NotificationService.shouldSuppressPopup(snooze.id), isTrue);
+      expect(NotificationService.shouldSuppressPopup('unrelated'), isFalse);
+
+      toast.listThrows = false;
+      toast.accepted.clear();
+      toast.acceptId = (_) => false;
+      await service.refresh();
+      expect(NotificationService.shouldSuppressPopup(snooze.id), isFalse);
+      expect(notifications.scheduledReminderKeys, contains(snooze.key));
+    },
+  );
+
   test('failed privacy replacement does not confirm a stale OS id', () async {
     await insertEvent(db, DateTime.now(), id: 'hidden');
     await service.refresh();

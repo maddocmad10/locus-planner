@@ -41,6 +41,34 @@ List<int> elf64(List<int> alignments) {
 }
 
 void main() {
+  test(
+    'installer restricts x64 and removes deselected private rules on upgrade',
+    () {
+      final script = File('installer/LocusPlanner.iss').readAsStringSync();
+      expect(
+        script,
+        contains(
+          RegExp(r'^ArchitecturesAllowed=x64compatible\s*$', multiLine: true),
+        ),
+      );
+      final post = script
+          .split('procedure CurStepChanged')
+          .last
+          .split('procedure CurUninstallStepChanged')
+          .first;
+      expect(
+        post,
+        contains('(CurStep = ssPostInstall) and IsAdminInstallMode then'),
+      );
+      final deselect = post.split(
+        "if not WizardIsTaskSelected('privatefirewall') then begin",
+      );
+      expect(deselect, hasLength(2));
+      final removal = deselect.last.split('exit;').first;
+      expect(removal, contains("UpdateFirewall('TCP', '43821', False)"));
+      expect(removal, contains("UpdateFirewall('UDP', '43822', False)"));
+    },
+  );
   group('Windows release verification', () {
     late Directory root;
     late int previousExitCode;

@@ -112,4 +112,7 @@ Renaming an item preserves its snooze. Moving the original occurrence or
 skipping a repeat retires the old snooze. When hiding titles, a failed
 replacement can leave an old toast with the same ID. Locus attempts to
 remove uncertain toasts, reports degraded scheduling and retries while
-running. In-app fallbacks are armed only for reminders confirmed absent.
+running. When a scheduling batch fails, a listed ID alone cannot confirm
+an updated delivery time. Locus reports unknown ownership and cancels
+existing fallback timers for uncertain occurrences while retrying.
+In-app fallbacks are armed only for reminders confirmed absent.

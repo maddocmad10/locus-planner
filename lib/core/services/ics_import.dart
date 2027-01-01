@@ -282,6 +282,11 @@ class IcsParser {
       final upper = line.toUpperCase();
       final directive = _componentDirective(upper);
       if (directive != null) {
+        if (strictDates &&
+            upper !=
+                '${directive.isBegin ? 'BEGIN' : 'END'}:${directive.name}') {
+          throw const FormatException('Malformed calendar component boundary.');
+        }
         if (directive.isBegin) {
           document.begin(directive.name);
         } else {

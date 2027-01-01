@@ -63,6 +63,16 @@ class RefillSmokeTests(unittest.TestCase):
         smoke.force_and_check({"1234"}, True)
         self.assertEqual((self.bucket, self.runs), ("10", 2))
 
+    def test_exit_diagnostics_only_expose_locus_pid_and_reason(self):
+        output = (
+            "timestamp=2026 pid=6489 realUid=10207\n"
+            "process=com.locusplanner.app reason=3 (LOW_MEMORY) subreason=0 (UNKNOWN)\n"
+            "description=private text\n"
+            "timestamp=2026 pid=2001 realUid=10209\n"
+            "process=some.other.package reason=4 (CRASH)\n"
+        )
+        self.assertEqual(list(smoke.exit_reasons(output)), ["PID 6489 reason 3 (LOW_MEMORY)"])
+
     def test_never_dispatched_is_bounded(self):
         self.publish_on = 3
         with self.assertRaisesRegex(SystemExit, "No confirmed"):
@@ -74,6 +84,18 @@ class RefillSmokeTests(unittest.TestCase):
         self.assertEqual(self.bucket, "50")
         with self.assertRaisesRegex(SystemExit, "restricted to an emulator"):
             smoke.run(True)
+
+    def test_emulator_wakes_before_ui_setup(self):
+        with patch.object(smoke, "adb", return_value="1") as adb, \
+                patch.object(smoke, "wait_for_launcher", side_effect=SystemExit):
+            with self.assertRaises(SystemExit):
+                smoke.run(True)
+            adb.assert_any_call("shell", "svc", "power", "stayon", "true")
+            adb.assert_any_call("shell", "input", "keyevent", "KEYCODE_WAKEUP")
+        with patch.object(smoke, "adb", return_value="0") as adb:
+            with self.assertRaises(SystemExit):
+                smoke.run(True)
+            adb.assert_called_once_with("shell", "getprop", "ro.kernel.qemu")
 
     def test_launched_process_cannot_be_retried(self):
         self.process = self.pid

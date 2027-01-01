@@ -20,6 +20,7 @@ PrivilegesRequiredOverridesAllowed=dialog commandline
 DefaultGroupName=Locus Planner
 OutputDir=..\dist
 OutputBaseFilename=LocusPlanner-Setup-{#AppVersion}
+ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 Compression=lzma2
 SolidCompression=yes
@@ -72,7 +73,12 @@ procedure CurStepChanged(CurStep: TSetupStep);
 var
   TcpAdded, UdpAdded: Boolean;
 begin
-  if (CurStep = ssPostInstall) and IsAdminInstallMode and WizardIsTaskSelected('privatefirewall') then begin
+  if (CurStep = ssPostInstall) and IsAdminInstallMode then begin
+    if not WizardIsTaskSelected('privatefirewall') then begin
+      UpdateFirewall('TCP', '43821', False);
+      UpdateFirewall('UDP', '43822', False);
+      exit;
+    end;
     TcpAdded := UpdateFirewall('TCP', '43821', True);
     UdpAdded := UpdateFirewall('UDP', '43822', True);
     if not (TcpAdded and UdpAdded) then begin

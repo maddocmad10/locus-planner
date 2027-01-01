@@ -218,10 +218,28 @@ def force_and_check(original_pids, emulator):
             time.sleep(1)
 
 
+def exit_reasons(output):
+    # Keep only PID, reason and subreason. The rest of exit-info may include
+    # arbitrary application or platform text.
+    pid = None
+    for line in output.splitlines():
+        match = re.search(r"\bpid=(\d+)", line)
+        if match:
+            pid = match.group(1)
+        if pid and f"process={PACKAGE} " in line:
+            reason = re.search(r"\breason=(\d+) \(([A-Z_ ]+)\)", line)
+            if reason:
+                yield f"PID {pid} reason {reason[1]} ({reason[2]})"
+            pid = None
+
+
 def diagnostics():
     # Keep job and lifecycle metadata only. UI dumps and arbitrary logs can
     # contain user data and must not be printed in Actions.
     checks = [
+        ("pages", ("shell", "getconf", "PAGE_SIZE")),
+        ("system_server", ("shell", "pidof", "system_server")),
+        ("exit", ("shell", "dumpsys", "activity", "exit-info", PACKAGE)),
         ("bucket", ("shell", "am", "get-standby-bucket", PACKAGE)),
         ("pids", ("shell", "pidof", PACKAGE)),
         ("scheduler", ("shell", "dumpsys", "jobscheduler", PACKAGE)),
@@ -230,13 +248,15 @@ def diagnostics():
     for name, args in checks:
         try:
             output = adb(*args)
+            if name == "exit":
+                output = "\n".join(exit_reasons(output))
             if name == "focus":
                 output = "\n".join(line.strip() for line in output.splitlines()
                                    if "mCurrentFocus=" in line and
                                    (PACKAGE in line or "com.android.systemui" in line))
             if name == "scheduler":
                 output = "\n".join(line.strip() for line in output.splitlines()
-                                   if REFILL_JOB in line or "Standby bucket:" in line
+                                   if REFILL_JOB in line or "7303" in line or "Standby bucket:" in line
                                    or "Unsatisfied constraints:" in line)
             print(f"{name}: {output.strip()[-1800:]}", flush=True)
         except subprocess.SubprocessError:
@@ -246,6 +266,12 @@ def diagnostics():
 def run(emulator):
     if emulator and adb("shell", "getprop", "ro.kernel.qemu").strip() != "1":
         raise SystemExit("The CI standby override is restricted to an emulator")
+    if emulator:
+        # A cold launch on a busy emulator can outlast the screen timeout.
+        # Keep only this disposable guest awake through the UI steps.
+        adb("shell", "svc", "power", "stayon", "true")
+        adb("shell", "input", "keyevent", "KEYCODE_WAKEUP")
+        print("Initial Android system_server PID", adb("shell", "pidof", "system_server").strip())
     adb("shell", "wm", "dismiss-keyguard")
     if emulator:
         wait_for_launcher()

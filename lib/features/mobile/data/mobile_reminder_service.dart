@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:drift/drift.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/db/app_database.dart';
@@ -156,7 +157,11 @@ Future<MobileReminderPlan?> buildMobileReminderPlan(AppDatabase db) async {
   final now = AppClock.now();
   const window = Duration(days: 60);
   final horizon = now.add(window);
-  final eventRows = events ? await db.select(db.events).get() : <Event>[];
+  final eventRows = events
+      ? await (db.select(
+          db.events,
+        )..where((e) => e.hasReminder.equals(true))).get()
+      : <Event>[];
   final sources = <PlannedSource>[
     ...ReminderPlanner.sourcesForEvents(
       eventRows,
@@ -167,12 +172,17 @@ Future<MobileReminderPlan?> buildMobileReminderPlan(AppDatabase db) async {
     ),
     if (tasks)
       ...ReminderPlanner.sourcesForTasks(
-        await db.select(db.todoItems).get(),
+        await (db.select(db.todoItems)..where(
+              (t) => t.completed.equals(false) & t.reminderAt.isNotNull(),
+            ))
+            .get(),
         now: now,
       ),
   ];
   final planned = ReminderPlanner.plan(sources, now: now, totalLimit: null);
   const queueLimit = 2000;
+  DateTime? cutoffRefresh;
+  var queued = planned;
   if (planned.length > queueLimit) {
     final cutoff = planned[queueLimit - 1].fireAt;
     final firstOmitted = planned.indexWhere(
@@ -182,12 +192,8 @@ Future<MobileReminderPlan?> buildMobileReminderPlan(AppDatabase db) async {
     if (firstOmitted != -1) {
       final halfSpan = cutoff.difference(now) ~/ 2;
       const maxLead = Duration(days: 7);
-      return (
-        eventsEnabled: events,
-        tasksEnabled: tasks,
-        reminders: planned.sublist(0, firstOmitted),
-        refreshBy: cutoff.subtract(halfSpan < maxLead ? halfSpan : maxLead),
-      );
+      queued = planned.sublist(0, firstOmitted);
+      cutoffRefresh = cutoff.subtract(halfSpan < maxLead ? halfSpan : maxLead);
     }
   }
   final beyondWindow = eventRows.any((event) {
@@ -205,10 +211,16 @@ Future<MobileReminderPlan?> buildMobileReminderPlan(AppDatabase db) async {
         (Recurrence.isRecurringEvent(event) &&
             (endLocal?.subtract(lead).isAfter(horizon) ?? true));
   });
+  // Tasks are unbounded in time. Their cutoff must not advance the event window.
+  final windowRefresh = horizon.subtract(const Duration(days: 7));
   return (
     eventsEnabled: events,
     tasksEnabled: tasks,
-    reminders: planned,
-    refreshBy: beyondWindow ? horizon.subtract(const Duration(days: 7)) : null,
+    reminders: queued,
+    refreshBy:
+        beyondWindow &&
+            (cutoffRefresh == null || windowRefresh.isBefore(cutoffRefresh))
+        ? windowRefresh
+        : cutoffRefresh,
   );
 }

@@ -192,6 +192,17 @@ jobs:
               throw "Unexpected firewall scope for $ruleName"
             }
           }
+          # Upgrade in place with the sync task deselected, then restore the
+          # rules so uninstall exercises the original cleanup check as well.
+          foreach ($tasks in @('!privatefirewall', 'privatefirewall')) {
+            $upgrade = Start-Process -FilePath $installer.Path -ArgumentList @('/ALLUSERS', "/MERGETASKS=$tasks", '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$installDir`"") -WindowStyle Hidden -Wait -PassThru
+            if ($upgrade.ExitCode -ne 0) { throw "Upgrade failed with exit code $($upgrade.ExitCode)" }
+            foreach ($name in $firewallNames) {
+              $rules = @(Get-NetFirewallRule -DisplayName $name -ErrorAction SilentlyContinue)
+              $expected = if ($tasks -eq 'privatefirewall') { 1 } else { 0 }
+              if ($rules.Count -ne $expected) { throw "Unexpected firewall rules after upgrade for $name" }
+            }
+          }
           $env:APPDATA = Join-Path $env:RUNNER_TEMP 'locus-installer-appdata'
           $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'locus-installer-localappdata'
           New-Item -ItemType Directory -Force -Path $env:APPDATA, $env:LOCALAPPDATA | Out-Null
