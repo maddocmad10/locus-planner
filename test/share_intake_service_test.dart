@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:locus_planner/features/mobile/data/share_intake_service.dart';
@@ -10,6 +12,64 @@ void main() {
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
 
   tearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+  test('notifications during import drain the next snapshot once', () async {
+    final drain = ShareIntakeDrain();
+    final started = Completer<void>();
+    final resume = Completer<void>();
+    final queue = ['A'];
+    final imported = <String>[];
+    var reads = 0;
+    Future<void> pass() async {
+      reads++;
+      final snapshot = queue.toList();
+      if (reads == 1) {
+        started.complete();
+        await resume.future;
+      }
+      imported.addAll(snapshot);
+      queue.removeWhere(snapshot.contains);
+    }
+
+    final first = drain.run(pass);
+    await started.future;
+    queue.add('B');
+    final second = drain.run(pass);
+    final duplicate = drain.run(pass);
+    resume.complete();
+    await Future.wait([first, second, duplicate]);
+    expect(imported, ['A', 'B']);
+    expect(reads, 2);
+  });
+
+  test('one malformed file quarantines the entire share', () async {
+    messenger.setMockMethodCallHandler(
+      channel,
+      (call) async => [
+        for (final invalid in [
+          null,
+          {'ordinal': 1},
+          {'ordinal': 1, 'path': '  '},
+          {'ordinal': 0, 'path': 'b'},
+        ])
+          {
+            'id': 'damaged',
+            'files': [
+              {'path': 'a', 'ordinal': 0},
+              invalid,
+            ],
+          },
+      ],
+    );
+    final service = ShareIntakeService();
+    addTearDown(service.dispose);
+    final intakes = await service.takeIntakes();
+    expect(intakes, hasLength(4));
+    for (final intake in intakes) {
+      expect(intake.files, isEmpty);
+      expect(intake.rejected.single.reasonCode, 'damaged_manifest');
+    }
+  });
 
   test('parses ordinals, reason codes and rejection-only content', () async {
     final completed = <String>[];

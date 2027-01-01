@@ -1,3 +1,5 @@
+import 'package:locus_planner/features/events/data/reminder_inbox_service.dart';
+import 'package:locus_planner/core/utils/app_clock.dart';
 import 'package:drift/drift.dart' hide isNull;
 import 'package:drift/native.dart';
 import 'package:flutter/services.dart';
@@ -89,6 +91,90 @@ void main() {
     await db.close();
   });
 
+  test(
+    'startup scan cannot re-add OS delivered event and task as missed',
+    () async {
+      var now = DateTime(2026, 12, 9, 10);
+      AppClock.now = () => now;
+      addTearDown(() => AppClock.now = DateTime.now);
+      await db.setSetting(
+        AppDatabase.remindersLastRunningSettingKey,
+        now.toIso8601String(),
+      );
+      await insertTask(db, now, id: 'check');
+      await insertEvent(db, now, id: 'alert');
+      await service.refresh();
+      now = now.add(const Duration(minutes: 15));
+      await service.refresh();
+      expect(await service.takeMissed(), isEmpty);
+      expect(await store.deliveredIds(), hasLength(2));
+      final inbox = ReminderInboxService(db, notifications, now: () => now);
+      addTearDown(inbox.dispose);
+      await inbox.start();
+      expect(inbox.current, isEmpty);
+    },
+  );
+  test('snooze after a refresh of delivered IDs must still schedule', () async {
+    var now = DateTime(2026, 12, 9, 10);
+    AppClock.now = () => now;
+    addTearDown(() => AppClock.now = DateTime.now);
+    await insertTask(db, now, id: 'check');
+    await service.refresh();
+    final id = (await store.all()).single.id;
+    now = now.add(const Duration(minutes: 6));
+    await service.refresh();
+    await service.takeMissed();
+    await service.refresh();
+    final before = toast.scheduled.length;
+    await service.snooze(id, 10);
+    expect(toast.scheduled.length, before + 1);
+    await db.deleteTodoItem('check');
+    await service.snooze(id, 10);
+    expect(toast.scheduled.length, before + 1);
+  });
+  test(
+    'task snooze that was missed while the app was closed keeps its original key',
+    () async {
+      var now = DateTime(2026, 12, 9, 10);
+      AppClock.now = () => now;
+      addTearDown(() => AppClock.now = DateTime.now);
+      await insertTask(db, now, id: 'check');
+      await service.refresh();
+      final original = (await store.all()).single;
+      now = now.add(const Duration(minutes: 6));
+      toast.scheduleResult = false;
+      toast.accepted.clear();
+      toast.acceptId = (_) => false;
+      await service.snooze(original.id, 10);
+      now = now.add(const Duration(minutes: 11));
+      await service.refresh();
+      final missed = (await service.takeMissed()).single;
+      final inbox = ReminderInboxService(db, notifications, now: () => now);
+      addTearDown(inbox.dispose);
+      await inbox.start();
+      await inbox.rememberMissedTask(
+        taskId: missed.entityId,
+        title: 'Task reminder',
+        occurrenceStart: missed.occurrenceStart,
+        reminderAt: missed.fireAt,
+        owner: missed.owner,
+        degraded: missed.degraded,
+      );
+      final recovered = inbox.current.single;
+      expect(recovered.occurrenceStart, original.occurrenceStart);
+      expect(recovered.reminderAt, missed.fireAt);
+      inbox.dispose();
+      final restarted = ReminderInboxService(db, notifications, now: () => now);
+      addTearDown(restarted.dispose);
+      await restarted.start();
+      expect(restarted.current.single.key, recovered.key);
+      await restarted.snooze(
+        restarted.current.single,
+        const Duration(minutes: 5),
+      );
+      expect((await store.activeSnoozes()).single.id, original.id);
+    },
+  );
   test('stale ID after lead change cannot prove new delivery', () async {
     await insertEvent(db, DateTime.now(), id: 'lead');
     await service.refresh();

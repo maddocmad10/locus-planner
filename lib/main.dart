@@ -378,6 +378,7 @@ Future<void> _initializeOptionalServices({
           await inbox.rememberMissedTask(
             taskId: reminder.entityId,
             title: 'Task reminder',
+            occurrenceStart: reminder.occurrenceStart,
             reminderAt: reminder.fireAt,
             owner: reminder.owner,
             degraded: reminder.degraded,

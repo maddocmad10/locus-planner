@@ -76,6 +76,45 @@ void main() {
   });
   tearDown(() => db.close());
 
+  for (final kind in [
+    'bad boundary',
+    'nested',
+    'duplicate DTSTART',
+    'no UID on override',
+  ]) {
+    test('invalid $kind feed must not publish a fresh generation', () async {
+      final source = await service.addSource(
+        label: 'A',
+        url: Uri.parse('https://example.com/a'),
+      );
+      final old = next.body;
+      final bad = switch (kind) {
+        'bad boundary' =>
+          old
+              .replaceAll('BEGIN:VEVENT', 'BEGIN :VEVENT')
+              .replaceAll('END:VEVENT', 'END :VEVENT'),
+        'nested' =>
+          old
+              .replaceAll('BEGIN:VEVENT', 'BEGIN:VEVENT\nBEGIN:VEVENT')
+              .replaceAll('END:VEVENT', 'END:VEVENT\nEND:VEVENT'),
+        'duplicate DTSTART' => old.replaceAll(
+          'DTSTART:',
+          'DTSTART:20261101T090000\nDTSTART:',
+        ),
+        _ => old.replaceAll('UID:meeting-1', 'RECURRENCE-ID:20261201T090000'),
+      };
+      next = CalendarFetchResult(statusCode: 200, body: bad, etag: '"bad"');
+      await expectLater(service.refresh(source.id), throwsFormatException);
+      final retained = (await service.sources()).single;
+      expect(retained.etag, '"v1"');
+      expect(retained.lastSuccess, source.lastSuccess);
+      final rows = await service.occurrencesBetween(
+        DateTime(2026, 12, 1),
+        DateTime(2026, 12, 2),
+      );
+      expect(rows.single.title, 'Team meeting');
+    });
+  }
   test('malformed component cannot erase feed', () async {
     final source = await service.addSource(
       label: 'A',

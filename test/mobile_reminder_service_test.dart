@@ -49,6 +49,28 @@ void main() {
     expect(condition(), isTrue, reason: 'condition was not met in time');
   }
 
+  test(
+    'cutoff followed by another minute cannot be missed by a near-deadline refill',
+    () async {
+      var now = DateTime(2026, 10, 28, 8, 59, 59);
+      AppClock.now = () => now;
+      final cutoff = DateTime(2026, 10, 28, 9);
+
+      await db.customStatement(
+        "WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<2001) INSERT INTO todo_items(id,title,created_at,reminder_at) SELECT 't'||i,'Task',?,?+CASE WHEN i>2000 THEN 60 ELSE 0 END FROM seq",
+        [
+          now.millisecondsSinceEpoch ~/ 1000,
+          cutoff.millisecondsSinceEpoch ~/ 1000,
+        ],
+      );
+      final plan = (await buildMobileReminderPlan(db))!;
+      final queued = plan.reminders.any((r) => r.entityId == 't2001');
+      now = now.add(const Duration(seconds: 62));
+      final next = (await buildMobileReminderPlan(db))!;
+      expect(queued, isTrue);
+      expect(next.reminders.where((r) => r.entityId == 't2001'), isEmpty);
+    },
+  );
   test('distant tasks cannot postpone event window refill', () async {
     final now = AppClock.now();
     await addEvent('soon', start: now.add(const Duration(days: 61)));

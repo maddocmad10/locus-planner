@@ -281,6 +281,11 @@ class IcsParser {
     for (final line in lines) {
       final upper = line.toUpperCase();
       final directive = _componentDirective(upper);
+      if (strictDates &&
+          _boundaryPrefix.hasMatch(upper) &&
+          !_validBoundary.hasMatch(upper)) {
+        throw const FormatException('Malformed calendar component boundary.');
+      }
       if (directive != null) {
         if (strictDates &&
             upper !=
@@ -288,6 +293,14 @@ class IcsParser {
           throw const FormatException('Malformed calendar component boundary.');
         }
         if (directive.isBegin) {
+          if (strictDates &&
+              directive.name == 'VEVENT' &&
+              (document.open.length != 1 ||
+                  document.open.single != 'VCALENDAR')) {
+            throw const FormatException(
+              'VEVENT must be a direct child of VCALENDAR.',
+            );
+          }
           document.begin(directive.name);
         } else {
           document.end(directive.name);
@@ -330,6 +343,11 @@ class IcsParser {
       final property = _parseProperty(line);
       if (property == null) continue;
       if (inAlarm && property.name != 'TRIGGER') continue;
+      if (strictDates &&
+          _singleEventProperties.contains(property.name) &&
+          current.containsKey(property.name)) {
+        throw FormatException('Repeated VEVENT property ${property.name}.');
+      }
       current.putIfAbsent(property.name, () => []).add(property);
     }
 
@@ -344,6 +362,30 @@ class IcsParser {
       documentErrors: List.unmodifiable(document.errors),
     );
   }
+
+  static final _boundaryPrefix = RegExp(r'^(BEGIN|END)(?:[^A-Z0-9-]|$)');
+  static final _validBoundary = RegExp(r'^(BEGIN|END):[A-Z0-9-]+$');
+  static const _singleEventProperties = {
+    'UID',
+    'DTSTAMP',
+    'DTSTART',
+    'DTEND',
+    'DURATION',
+    'RECURRENCE-ID',
+    'CLASS',
+    'CREATED',
+    'DESCRIPTION',
+    'GEO',
+    'LAST-MODIFIED',
+    'LOCATION',
+    'ORGANIZER',
+    'PRIORITY',
+    'SEQUENCE',
+    'STATUS',
+    'SUMMARY',
+    'TRANSP',
+    'URL',
+  };
 
   static ({bool isBegin, String name})? _componentDirective(String upper) {
     if (upper.startsWith('BEGIN:')) {
@@ -402,6 +444,11 @@ class IcsParser {
     final uid = _first(values, 'UID')?.value.trim();
     final tzid = startProperty.parameters['TZID'];
     final recurrenceIdProperty = _first(values, 'RECURRENCE-ID');
+    if (strictDates &&
+        recurrenceIdProperty != null &&
+        (uid == null || uid.isEmpty)) {
+      throw const FormatException('A recurrence override requires a UID.');
+    }
     final parsedId = recurrenceIdProperty == null
         ? null
         : _parseDate(recurrenceIdProperty);

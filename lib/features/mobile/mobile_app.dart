@@ -164,7 +164,7 @@ class _MobileHomeState extends ConsumerState<_MobileHome>
   ItemTarget? _pendingTarget;
   final Set<String> _activeShareIntakes = <String>{};
   List<ShareIntakeIssue> _shareIssues = const [];
-  Future<void>? _shareImportPass;
+  final _shareDrain = ShareIntakeDrain();
   Future<ShareIntakeImporter>? _shareImporterFuture;
 
   @override
@@ -271,12 +271,8 @@ class _MobileHomeState extends ConsumerState<_MobileHome>
 
   Future<void> _importSharedFiles() {
     if (!_canImportShares) return Future.value();
-    final running = _shareImportPass;
-    if (running != null) return running;
-    final pass = _runShareImport();
-    _shareImportPass = pass;
-    return pass.whenComplete(() {
-      if (identical(_shareImportPass, pass)) _shareImportPass = null;
+    return _shareDrain.run(() async {
+      if (_canImportShares) await _runShareImport();
     });
   }
 
@@ -380,6 +376,10 @@ class _MobileHomeState extends ConsumerState<_MobileHome>
   }
 
   Future<void> _discardShareIssue(ShareIntakeIssue issue) async {
+    if (!_activeShareIntakes.add(issue.intakeId)) {
+      _message('This share is still importing. Try again shortly.');
+      return;
+    }
     try {
       final importer = await _shareImporterForUse();
       final completed =
@@ -387,6 +387,11 @@ class _MobileHomeState extends ConsumerState<_MobileHome>
           await importer.discardFile(issue.intakeId, issue.ordinal);
       if (completed) {
         await ref.read(shareIntakeServiceProvider).complete(issue.intakeId);
+      } else if (issue.ordinal < 0 ||
+          (await importer.issuesFor(
+            issue.intakeId,
+          )).any((item) => item.ordinal == issue.ordinal)) {
+        throw StateError('The share is still pending.');
       }
       if (!mounted) return;
       setState(() {
@@ -400,6 +405,8 @@ class _MobileHomeState extends ConsumerState<_MobileHome>
       _message('Discarded ${issue.name}.');
     } catch (error) {
       if (mounted) _message('Could not discard the file: $error');
+    } finally {
+      _activeShareIntakes.remove(issue.intakeId);
     }
   }
 
@@ -443,7 +450,11 @@ class _MobileHomeState extends ConsumerState<_MobileHome>
     if (_syncing || !mounted) return;
     final now = AppClock.now();
     final last = _lastAutoAttempt;
-    if (last != null && now.difference(last) < _autoSyncInterval) return;
+    if (last != null &&
+        !now.isBefore(last) &&
+        now.difference(last) < _autoSyncInterval) {
+      return;
+    }
     _lastAutoAttempt = now;
     setState(() => _syncing = true);
     try {

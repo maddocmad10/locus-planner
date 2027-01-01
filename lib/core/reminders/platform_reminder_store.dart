@@ -144,6 +144,25 @@ class PlatformReminderStore {
     });
   }
 
+  /// Keep a short, bounded history for actionable Windows notifications.
+  /// These IDs belong only in the database, never in the scheduling plan.
+  Future<Set<String>> recentToastIds(DateTime now) async {
+    final rows = await _db
+        .customSelect(
+          'SELECT id FROM platform_reminder_state '
+          "WHERE owner = 'os' AND delivered_at IS NOT NULL AND fire_at BETWEEN ? AND ? "
+          'ORDER BY fire_at DESC, id LIMIT 1000',
+          variables: [
+            Variable.withInt(
+              now.subtract(const Duration(days: 7)).millisecondsSinceEpoch,
+            ),
+            Variable.withInt(now.millisecondsSinceEpoch),
+          ],
+        )
+        .get();
+    return {for (final row in rows) row.read<String>('id')};
+  }
+
   Future<void> removeExcept(Set<String> keepIds) async {
     if (keepIds.isEmpty) {
       await _db.customStatement('DELETE FROM platform_reminder_state');

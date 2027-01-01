@@ -487,7 +487,10 @@ class MobileSyncClient {
     final current = await status();
     if (!current.paired) return null;
     final last = current.lastSync;
-    if (last != null && AppClock.now().difference(last) < minInterval) {
+    final now = AppClock.now();
+    if (last != null &&
+        !now.isBefore(last) &&
+        now.difference(last) < minInterval) {
       return null;
     }
     return syncNow();
@@ -2166,20 +2169,26 @@ class MobileSyncClient {
     // A download preference must never turn a missing upload into success.
     final rows = await _db
         .customSelect(
-          'SELECT DISTINCT a.sha256, b.state FROM attachments a '
+          'SELECT DISTINCT a.sha256, b.state, b.fail_count FROM attachments a '
           'LEFT JOIN attachment_blobs b ON b.sha256=a.sha256 ORDER BY a.sha256',
         )
         .get();
     final manual =
         await _downloadPolicy() == AttachmentRules.downloadPolicyManual;
     final hashes = <String>[];
+    final unresolved = <String>{};
     for (final row in rows) {
       final hash = row.read<String>('sha256');
       final state = row.readNullable<String>('state');
-      // Remote-only references still follow the normal download/failure path.
-      // Check unindexed legacy files in manual mode, which skips that path.
+      // A failed explicit download can change a missing original's cache
+      // state from present to missing/failed. Keep checking it until one
+      // peer has good bytes. Intentional evictions have no failed attempts.
+      if ((row.readNullable<int>('fail_count') ?? 0) > 0) {
+        unresolved.add(hash);
+      }
       if (state == 'present' ||
           (manual && state == null) ||
+          unresolved.contains(hash) ||
           await store.hasBlob(hash)) {
         hashes.add(hash);
       }
@@ -2202,7 +2211,27 @@ class MobileSyncClient {
       }
       final pending = missing.cast<String>().toSet();
       for (final hash in batch) {
-        if (!pending.contains(hash) && await store.hasBlob(hash)) {
+        if (pending.contains(hash)) continue;
+        final features = status['features'];
+        if (unresolved.contains(hash) &&
+            features is List &&
+            features.contains(LanSyncServer.featureBlobVerification)) {
+          final proof = await _request(
+            'POST',
+            host.resolve('/api/v1/blobs/missing'),
+            body: {
+              'hashes': [hash],
+              'verifyForEviction': true,
+            },
+          );
+          if (proof['verifiedForEviction'] != hash) {
+            pending.add(hash);
+            continue;
+          }
+          // Proof of a remote copy does not repair the local cache.
+          // Only a successful local transfer resets its failure counter.
+        }
+        if (await store.hasBlob(hash)) {
           remoteCandidates.add(hash);
         }
       }

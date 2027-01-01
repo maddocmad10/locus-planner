@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart' show MethodChannel;
 import 'dart:convert';
 import 'dart:io';
 
@@ -128,6 +129,109 @@ void main() {
     )..where((row) => row.id.equals(id))).getSingle();
   }
 
+  test('task creation failure can be discarded', () async {
+    final importer = ShareIntakeImporter(
+      db: db,
+      attachments: realRepository,
+      createTask:
+          ({
+            required String id,
+            required String title,
+            required String? notes,
+          }) async => throw StateError('synthetic failure'),
+    );
+    final result = await importer.importIntake(twoFileIntake());
+    final issue = result.issues.single;
+    expect(await importer.discardFile(issue.intakeId, issue.ordinal), isTrue);
+    final replay = await importerWith(
+      realRepository,
+    ).importIntake(twoFileIntake());
+    expect(replay.acknowledgeNative, isTrue);
+    expect(replay.taskKept, isFalse);
+    expect(replay.issues, isEmpty);
+  });
+  test('native rejection must not promise retry without staged data', () async {
+    const intake = ShareIntake(
+      id: 'rejected',
+      title: 'Shared file',
+      text: '',
+      files: [],
+      rejected: [
+        RejectedSharedItem(
+          name: 'couldNotCopy.txt',
+          mimeType: 'text/plain',
+          reason: 'The file could not be read',
+          reasonCode: 'unreadable',
+          ordinal: 0,
+          retryable: true,
+        ),
+      ],
+    );
+    final importer = importerWith(realRepository);
+    await importer.importIntake(intake);
+    final retry = await importer.importIntake(intake);
+    expect(retry.issues.single.retryable, isFalse);
+    expect(retry.issues.single.label, contains('Share the file again'));
+  });
+  test('deleted task must stay deleted after interrupted share', () async {
+    final initial = await importerWith(
+      _FlakyAttachmentRepository(realRepository),
+    ).importIntake(twoFileIntake());
+    expect(initial.completed, isFalse);
+    await db.deleteTodoItem('intake-1');
+    final result = await importerWith(
+      realRepository,
+    ).importIntake(twoFileIntake());
+    expect(await db.getTodoItem('intake-1'), isNull);
+    expect(result.issues.single.reasonCode, 'task_removed');
+    expect(result.acknowledgeNative, isFalse);
+    expect(await firstFile.exists(), isTrue);
+  });
+  test('failed repair must not bypass digest after unlink', () async {
+    final importer = importerWith(realRepository);
+    await importer.importIntake(twoFileIntake());
+    final first = await attachmentRow('intake-1-0');
+    await store.blobFile(first.sha256).writeAsBytes([1, 2, 3]);
+    await firstFile.writeAsBytes(firstBytes.take(5).toList());
+    final retry = await importer.importIntake(twoFileIntake());
+    expect(retry.acknowledgeNative, isFalse);
+    await attachments.remove('intake-1-0');
+    final result = await importerWith(
+      realRepository,
+    ).importIntake(twoFileIntake());
+    expect(result.acknowledgeNative, isTrue);
+    final rows = await db.select(db.attachments).get();
+    expect(rows.map((r) => r.id), isNot(contains('intake-1-0')));
+  });
+  test(
+    'missing file key cannot authorize cleanup of damaged manifest',
+    () async {
+      const channel = MethodChannel('test/share8');
+      TestWidgetsFlutterBinding.ensureInitialized();
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(
+            channel,
+            (c) async => [
+              {
+                'id': 'intake-1',
+                'title': 'Example',
+                'files': [
+                  {'name': 'still-on-disk.txt', 'ordinal': 0},
+                ],
+              },
+            ],
+          );
+      final service = ShareIntakeService(channel: channel);
+      addTearDown(service.dispose);
+      addTearDown(
+        () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(channel, null),
+      );
+      final intake = (await service.takeIntakes()).single;
+      final res = await importerWith(realRepository).importIntake(intake);
+      expect(res.acknowledgeNative, isFalse);
+    },
+  );
   test('deleted previously imported file stays deleted on retry', () async {
     final first = await importerWith(
       _FlakyAttachmentRepository(realRepository),

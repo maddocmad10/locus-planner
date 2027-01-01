@@ -267,6 +267,23 @@ class ShareIntakeImporter {
   /// Marks one file as user-discarded. Returns true when no issue remains, so
   /// the caller may acknowledge native cleanup.
   Future<bool> discardFile(String intakeId, int ordinal) async {
+    if (_active.contains(intakeId)) return false;
+    if (ordinal == -1) {
+      return _db.transaction(() async {
+        if (await _stateStatus(intakeId) == null) return false;
+        await _db.customStatement(
+          'UPDATE share_intake_files SET status = ?, updated_at = ? WHERE intake_id = ? AND status <> ?',
+          [
+            ShareFileStatus.userDiscarded,
+            _nowMs(),
+            intakeId,
+            ShareFileStatus.imported,
+          ],
+        );
+        await _markState(intakeId, ShareIntakeStatus.discarded);
+        return true;
+      });
+    }
     final row = await _fileRow(intakeId, ordinal);
     if (row == null) return false;
     final status = row['status'] as String?;
@@ -306,43 +323,10 @@ class ShareIntakeImporter {
     var taskCreated = false;
     TodoItem? createdDefaults;
     final notes = intake.text.trim();
-    if (task == null) {
-      try {
-        await _createTask(
-          id: intake.id,
-          title: intake.title,
-          notes: notes.isEmpty ? null : notes,
-        );
-        taskCreated = true;
-        task = await _db.getTodoItem(intake.id);
-        createdDefaults = task;
-      } on Object catch (error) {
-        await _markState(intake.id, ShareIntakeStatus.retryable);
-        return ShareIntakeImportResult(
-          intakeId: intake.id,
-          title: intake.title,
-          completed: false,
-          acknowledgeNative: false,
-          replayed: false,
-          taskCreated: false,
-          taskKept: false,
-          importedFiles: 0,
-          issues: [
-            ShareIntakeIssue(
-              intakeId: intake.id,
-              title: intake.title,
-              ordinal: -1,
-              attachmentId: '',
-              name: intake.title,
-              status: ShareFileStatus.retryable,
-              reason: '$error',
-              reasonCode: 'task_create_failed',
-            ),
-          ],
-        );
-      }
-    }
-    if (task == null) {
+    Future<ShareIntakeImportResult> taskIssue(
+      String reason, {
+      bool removed = false,
+    }) async {
       await _markState(intake.id, ShareIntakeStatus.retryable);
       return ShareIntakeImportResult(
         intakeId: intake.id,
@@ -360,12 +344,52 @@ class ShareIntakeImporter {
             ordinal: -1,
             attachmentId: '',
             name: intake.title,
-            status: ShareFileStatus.retryable,
-            reason: 'The shared task could not be created',
-            reasonCode: 'task_create_failed',
+            status: removed
+                ? ShareFileStatus.permanentlyRejected
+                : ShareFileStatus.retryable,
+            reason: reason,
+            reasonCode: removed ? 'task_removed' : 'task_create_failed',
           ),
         ],
       );
+    }
+
+    final state = await _db
+        .customSelect(
+          'SELECT task_created FROM share_intake_state WHERE intake_id = ?',
+          variables: [Variable.withString(intake.id)],
+        )
+        .getSingle();
+    if (task == null && state.read<int>('task_created') != 0) {
+      return taskIssue(
+        'The task was removed. Share again to create a new task or discard this share.',
+        removed: true,
+      );
+    }
+    if (state.read<int>('task_created') == 0) {
+      try {
+        await _db.transaction(() async {
+          if (!preExisting) {
+            await _createTask(
+              id: intake.id,
+              title: intake.title,
+              notes: notes.isEmpty ? null : notes,
+            );
+            task = await _db.getTodoItem(intake.id);
+            if (task == null) {
+              throw StateError('The shared task could not be created');
+            }
+            taskCreated = true;
+            createdDefaults = task;
+          }
+          await _db.customStatement(
+            'UPDATE share_intake_state SET task_created = 1 WHERE intake_id = ?',
+            [intake.id],
+          );
+        });
+      } on Object catch (error) {
+        return taskIssue('$error');
+      }
     }
 
     await _markState(intake.id, ShareIntakeStatus.importing);
@@ -395,7 +419,22 @@ class ShareIntakeImporter {
       final existing = await _attachments.find(attachmentId);
       // An already imported link may have been removed by the user
       // while a different file was awaiting retry.
-      if (existing == null && current == ShareFileStatus.imported) {
+      final expected = row?['expected_sha256'];
+      if (existing != null && expected != null && existing.sha256 != expected) {
+        await _setFileStatus(
+          intakeId: intake.id,
+          ordinal: file.ordinal,
+          attachmentId: attachmentId,
+          status: ShareFileStatus.permanentlyRejected,
+          reason: 'The attachment link changed. Share the file again.',
+          reasonCode: 'attachment_changed',
+        );
+        continue;
+      }
+      if (existing == null &&
+          (current == ShareFileStatus.imported ||
+              expected != null ||
+              row?['reason_code'] == 'attachment_damaged')) {
         await _setFileStatus(
           intakeId: intake.id,
           ordinal: file.ordinal,
@@ -484,15 +523,22 @@ class ShareIntakeImporter {
       if (current != null && ShareFileStatus.terminal.contains(current)) {
         continue;
       }
-      final retryable = _nativeRejectionIsRetryable(rejected);
+      // A native copy failure has no staged bytes to retry.
+      final reshare =
+          rejected.retryable ||
+          const {
+            'unreadable',
+            'storage_full',
+            'storage_error',
+          }.contains(rejected.reasonCode);
       await _setFileStatus(
         intakeId: intake.id,
         ordinal: ordinal,
         attachmentId: 'rejected-${intake.id}-$ordinal',
-        status: retryable
-            ? ShareFileStatus.retryable
-            : ShareFileStatus.permanentlyRejected,
-        reason: rejected.reason,
+        status: ShareFileStatus.permanentlyRejected,
+        reason: reshare
+            ? '${rejected.reason} Share the file again.'
+            : rejected.reason,
         reasonCode: rejected.reasonCode ?? 'rejected',
       );
     }
@@ -617,12 +663,6 @@ class ShareIntakeImporter {
     return '$error';
   }
 
-  static bool _nativeRejectionIsRetryable(RejectedSharedItem item) {
-    if (item.retryable) return true;
-    const transient = {'unreadable', 'storage_full', 'storage_error'};
-    return transient.contains(item.reasonCode);
-  }
-
   Future<void> _ensureState(ShareIntake intake) async {
     final now = _nowMs();
     final createdAt = intake.createdAt > 0 ? intake.createdAt : now;
@@ -691,7 +731,12 @@ class ShareIntakeImporter {
       final id = row['attachment_id'] as String;
       final linked = await _attachments.find(id);
       // A removed link can be an intentional deletion after import.
-      if (linked == null || linked.blobPresent) continue;
+      if (linked == null) continue;
+      final expected = row['expected_sha256'];
+      if (linked.blobPresent &&
+          (expected == null || expected == linked.sha256)) {
+        continue;
+      }
       intact = false;
       await _setFileStatus(
         intakeId: intakeId,
@@ -779,7 +824,7 @@ class ShareIntakeImporter {
   Future<Map<String, Object?>?> _fileRow(String intakeId, int ordinal) async {
     final rows = await _db
         .customSelect(
-          'SELECT ordinal, attachment_id, status, reason, reason_code '
+          'SELECT ordinal, attachment_id, status, reason, reason_code, expected_sha256 '
           'FROM share_intake_files WHERE intake_id = ? AND ordinal = ?',
           variables: [Variable.withString(intakeId), Variable.withInt(ordinal)],
         )
@@ -791,7 +836,7 @@ class ShareIntakeImporter {
   Future<List<Map<String, Object?>>> _fileRows(String intakeId) async {
     final rows = await _db
         .customSelect(
-          'SELECT ordinal, attachment_id, status, reason, reason_code '
+          'SELECT ordinal, attachment_id, status, reason, reason_code, expected_sha256 '
           'FROM share_intake_files WHERE intake_id = ? ORDER BY ordinal',
           variables: [Variable.withString(intakeId)],
         )
@@ -817,6 +862,8 @@ class ShareIntakeImporter {
       'ON CONFLICT(intake_id, ordinal) DO UPDATE SET '
       'attachment_id = excluded.attachment_id, status = excluded.status, '
       'reason = excluded.reason, reason_code = excluded.reason_code, '
+      'expected_sha256 = COALESCE(share_intake_files.expected_sha256, '
+      '(SELECT sha256 FROM attachments WHERE id = excluded.attachment_id)), '
       'retry_count = share_intake_files.retry_count + ?, '
       'updated_at = excluded.updated_at',
       [

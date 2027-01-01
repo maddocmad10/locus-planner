@@ -281,7 +281,9 @@ class ReminderInboxService {
             from: from,
             now: now,
           )) {
-            pending.putIfAbsent(item.key, () => item);
+            if (!deliveredPlatformIds.contains(stableIdForKey(item.key))) {
+              pending.putIfAbsent(item.key, () => item);
+            }
           }
         }
         if (taskRemindersEnabled) {
@@ -290,7 +292,9 @@ class ReminderInboxService {
             from: from,
             now: now,
           )) {
-            pending.putIfAbsent(item.key, () => item);
+            if (!deliveredPlatformIds.contains(stableIdForKey(item.key))) {
+              pending.putIfAbsent(item.key, () => item);
+            }
           }
         }
       }
@@ -530,6 +534,7 @@ class ReminderInboxService {
     required String taskId,
     required String title,
     required DateTime reminderAt,
+    DateTime? occurrenceStart,
     String? owner,
     bool degraded = false,
   }) async {
@@ -537,7 +542,7 @@ class ReminderInboxService {
       kind: ReminderKind.task,
       entityId: taskId,
       title: title,
-      dueAt: reminderAt,
+      dueAt: occurrenceStart ?? reminderAt,
       reminderAt: reminderAt,
       owner: owner,
       degraded: degraded,

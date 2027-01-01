@@ -109,7 +109,11 @@ class AutoBackupService {
     final raw = await _db.getSetting(AppDatabase.lastAutoBackupSettingKey);
     final last = raw == null ? null : DateTime.tryParse(raw);
     final now = AppClock.now();
-    if (last != null && now.difference(last) < _interval) return;
+    if (last != null &&
+        !now.isBefore(last) &&
+        now.difference(last) < _interval) {
+      return;
+    }
     await _run(now);
   });
 
@@ -152,7 +156,9 @@ class AutoBackupService {
           AppDatabase.automaticBackupsIncludeAttachmentsKey,
         ) ==
         '1';
-    final dueAt = lastAuto?.add(_interval);
+    final dueAt = lastAuto != null && lastAuto.isAfter(now)
+        ? now
+        : lastAuto?.add(_interval);
     final state = switch (null) {
       _ when _inFlight != null => BackupHealthState.running,
       _ when passphrase == null && DatabaseSecurity.backupsMustBeEncrypted =>
@@ -225,7 +231,12 @@ class AutoBackupService {
         await _verifyLogicalFile(File(path));
       }
       await _copyToIndependentDestination(File(path), format);
-      await _prune(backupDir);
+      await DataExportService.retainBackups(
+        backupDir,
+        current: path,
+        automatic: true,
+        limit: _retentionCount,
+      );
       await _db.setSetting(
         AppDatabase.lastAutoBackupSettingKey,
         now.toIso8601String(),
@@ -428,26 +439,4 @@ class AutoBackupService {
     final ms = int.tryParse(raw);
     return ms == null ? null : DateTime.fromMillisecondsSinceEpoch(ms);
   }
-
-  Future<void> _prune(Directory backupDir) async {
-    final files = await backupDir
-        .list()
-        .where((entity) => entity is File && _isAutomatic(entity.path))
-        .cast<File>()
-        .toList();
-    final modified = <File, DateTime>{};
-    for (final file in files) {
-      modified[file] = (await file.stat()).modified;
-    }
-    files.sort((a, b) => modified[b]!.compareTo(modified[a]!));
-    for (final oldFile in files.skip(_retentionCount)) {
-      await oldFile.delete();
-    }
-  }
-
-  bool _isAutomatic(String path) =>
-      (path.endsWith('.json') ||
-          path.endsWith('.locusbackup') ||
-          path.endsWith('.locusarchive')) &&
-      path.contains('${Platform.pathSeparator}auto_');
 }

@@ -107,8 +107,6 @@ class ShareIntakeService {
       await _channel.invokeMethod<void>('completeIntake', {'id': intakeId});
     } on MissingPluginException {
       // Not on Android.
-    } on PlatformException {
-      // The startup sweep removes an abandoned staging directory.
     }
   }
 
@@ -119,6 +117,26 @@ class ShareIntakeService {
       if (item is! Map) continue;
       final id = item['id'];
       if (id is! String || id.isEmpty) continue;
+      if (!_validEntries(item, id)) {
+        result.add(
+          ShareIntake(
+            id: id,
+            title: 'Damaged share',
+            text: '',
+            files: const [],
+            rejected: const [
+              RejectedSharedItem(
+                name: 'Damaged share',
+                mimeType: 'application/octet-stream',
+                reason:
+                    'The share manifest is damaged. Share again or discard this share.',
+                reasonCode: 'damaged_manifest',
+              ),
+            ],
+          ),
+        );
+        continue;
+      }
       result.add(
         ShareIntake(
           id: id,
@@ -133,6 +151,37 @@ class ShareIntakeService {
       );
     }
     return result;
+  }
+
+  static bool _validEntries(Map<dynamic, dynamic> manifest, String id) {
+    final used = <int>{};
+    for (final key in ['files', 'rejected']) {
+      if (!manifest.containsKey(key)) continue;
+      final entries = manifest[key];
+      if (entries is! List) return false;
+      for (final entry in entries) {
+        if (entry is! Map) return false;
+        final ordinal = entry['ordinal'];
+        if (ordinal != null &&
+            (ordinal is! int || ordinal < 0 || !used.add(ordinal))) {
+          return false;
+        }
+        if (key == 'rejected') {
+          final reason = entry['reason'];
+          if (reason is! String || reason.trim().isEmpty) return false;
+          continue;
+        }
+        final path = entry['path'];
+        if (ordinal is! int || path is! String || path.trim().isEmpty) {
+          return false;
+        }
+        if (entry.containsKey('attachmentId') &&
+            entry['attachmentId'] != '$id-$ordinal') {
+          return false;
+        }
+      }
+    }
+    return true;
   }
 
   static List<SharedFile> _parseFiles(Object? value) {
@@ -180,6 +229,27 @@ class ShareIntakeService {
 
   void dispose() {
     _controller.close();
+  }
+}
+
+/// Notifications arriving after the current queue snapshot need a new read.
+/// Multiple notifications during the same pass share one follow-up.
+class ShareIntakeDrain {
+  Future<void>? _running;
+  bool _again = false;
+
+  Future<void> run(Future<void> Function() pass) {
+    _again = true;
+    return _running ??= Future.microtask(() async {
+      try {
+        while (_again) {
+          _again = false;
+          await pass();
+        }
+      } finally {
+        _running = null;
+      }
+    });
   }
 }
 

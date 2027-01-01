@@ -196,6 +196,10 @@ object Reminders {
             context, notifyRefresh = false, now = planningTime,
             eventsEnabled = eventsEnabled, tasksEnabled = tasksEnabled,
             rescheduled = items.filter { it.at > planningTime }.mapTo(hashSetOf()) { it.id },
+            // A task has one active reminder. Moving it also changes its ID.
+            movedTasks = items.filter {
+                it.kind == "task" && it.at > planningTime && it.entityId.isNotBlank()
+            }.mapTo(hashSetOf()) { it.entityId },
         )
         val now = System.currentTimeMillis()
         val delivered = delivered(context, now)
@@ -254,6 +258,7 @@ object Reminders {
         eventsEnabled: Boolean = true,
         tasksEnabled: Boolean = true,
         rescheduled: Set<String> = emptySet(),
+        movedTasks: Set<String> = emptySet(),
     ) {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val delivered = delivered(context, now)
@@ -262,7 +267,7 @@ object Reminders {
         val alarmType = if (exactRemindersEnabled(context)) "exact" else "approximate"
         val stats = ArrayDeque<JSONObject>()
         for (reminder in due) {
-            if (reminder.id in rescheduled) continue
+            if (reminder.id in rescheduled || (reminder.kind == "task" && reminder.entityId in movedTasks)) continue
             if ((reminder.kind == "event" && !eventsEnabled) ||
                 (reminder.kind == "task" && !tasksEnabled)
             ) continue

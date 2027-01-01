@@ -107,7 +107,7 @@ object ShareIntake {
             if (subject.isNotEmpty()) add(subject)
             if (extraText.isNotEmpty()) add(extraText)
             addAll(clipTexts)
-        }.joinToString("\n").trim()
+        }.distinct().joinToString("\n").trim()
 
         val files = JSONArray()
         val rejected = JSONArray()
@@ -167,7 +167,7 @@ object ShareIntake {
                             .put("ordinal", ordinal)
                             .put("reason", copy.reason)
                             .put("reasonCode", copy.code)
-                            .put("retryable", copy.retryable)
+                            .put("retryable", false)
                             .put("status", "rejected"),
                     )
                 }
@@ -200,13 +200,12 @@ object ShareIntake {
         data class Failed(
             val reason: String,
             val code: String,
-            val retryable: Boolean,
         ) : CopyResult()
     }
 
     /// Copies one content URI, distinguishing an unreadable source from a file
     /// over the 25 MB limit and from a full/interrupted destination. The Dart
-    /// importer turns the code into a durable retryable or rejected outcome.
+    /// importer asks the user to share again if no staged bytes survive.
     internal fun canReadSharedUri(context: Context, uri: Uri): Boolean {
         if (uri.scheme != "content") return false
         val authority = uri.authority ?: return false
@@ -233,7 +232,6 @@ object ShareIntake {
         } ?: return CopyResult.Failed(
             "The file could not be read",
             "unreadable",
-            retryable = true,
         )
         val sink = try {
             target.outputStream()
@@ -242,7 +240,6 @@ object ShareIntake {
             return CopyResult.Failed(
                 storageMessage(e),
                 storageCode(e),
-                retryable = true,
             )
         }
         sink.use { out ->
@@ -257,7 +254,6 @@ object ShareIntake {
                         return CopyResult.Failed(
                             "The file could not be read",
                             "unreadable",
-                            retryable = true,
                         )
                     }
                     if (read < 0) break
@@ -267,7 +263,6 @@ object ShareIntake {
                         return CopyResult.Failed(
                             "Files larger than 25 MB are not supported",
                             "too_large",
-                            retryable = false,
                         )
                     }
                     try {
@@ -277,7 +272,6 @@ object ShareIntake {
                         return CopyResult.Failed(
                             storageMessage(e),
                             storageCode(e),
-                            retryable = true,
                         )
                     }
                 }
@@ -323,6 +317,7 @@ object ShareIntake {
                     File(context.cacheDir, "share_intake/$id").deleteRecursively()
                     continue
                 }
+                validateEntries(json, file.parentFile!!, id)
                 result.add(jsonToMap(json))
             } catch (_: Exception) {
                 // Leave any staged bytes intact until explicit discard.
@@ -456,6 +451,31 @@ object ShareIntake {
             }
         } catch (_: Exception) {
             null
+        }
+    }
+
+    // Never silently omit a malformed file and acknowledge its staged bytes.
+    private fun validateEntries(json: JSONObject, dir: File, id: String) {
+        val ordinals = mutableSetOf<Int>()
+        for (key in listOf("files", "rejected")) {
+            if (!json.has(key)) continue
+            val entries = json.getJSONArray(key)
+            for (i in 0 until entries.length()) {
+                val entry = entries.getJSONObject(i)
+                val ordinal = entry.opt("ordinal")
+                if (ordinal != null) require(ordinal is Int && ordinal >= 0 && ordinals.add(ordinal))
+                if (key == "rejected") {
+                    require((entry.opt("reason") as? String)?.isNotBlank() == true)
+                    continue
+                }
+                require(ordinal is Int && ordinal < MAX_FILES)
+                val path = entry.opt("path")
+                require(path is String && path.isNotBlank())
+                val staged = File(path).canonicalFile
+                require(staged.parentFile == dir.canonicalFile && staged.name.startsWith("$ordinal-"))
+                if (entry.has("attachmentId")) require(entry.opt("attachmentId") == "$id-$ordinal")
+                if (entry.has("bytes") && staged.isFile) require(entry.getLong("bytes") == staged.length())
+            }
         }
     }
 

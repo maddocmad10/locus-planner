@@ -447,7 +447,12 @@ class ReminderAndShareRegressionTest {
         val file = java.io.File(dir, "staged.dat").apply { writeText("retain") }
         context.getSharedPreferences(ShareIntake.PREFS, Context.MODE_PRIVATE)
             .edit().putString(ShareIntake.KEY_PENDING, "[\"damaged\"]").commit()
-        for (manifest in listOf(null, "{", "{}")) {
+        for (manifest in listOf(
+            null, "{", "{}",
+            """{"id":"damaged","files":[{"ordinal":0,"name":"a.txt"}]}""",
+            """{"id":"damaged","files":[null],"text":"keep"}""",
+            """{"id":"damaged","files":[{"ordinal":0,"path":"/unrelated/0-other"}]}""",
+        )) {
             if (manifest != null) java.io.File(dir, "manifest.json").writeText(manifest)
             ShareIntake.sweep(context)
             val rejected = ShareIntake.take(context).single()["rejected"] as List<*>
@@ -474,6 +479,38 @@ class ReminderAndShareRegressionTest {
             .putExtra(Intent.EXTRA_STREAM, uri))
         val rejected = (item["rejected"] as List<*>).single() as Map<*, *>
         return rejected["reasonCode"] as String?
+    }
+
+    @Test fun transportCopiesOfTextAppearOnlyOnce() {
+        val intent = Intent(Intent.ACTION_SEND).setType("text/plain")
+            .putExtra(Intent.EXTRA_SUBJECT, "List")
+            .putExtra(Intent.EXTRA_TEXT, "Buy milk")
+        intent.clipData = android.content.ClipData.newPlainText("text", SpannableString("Buy milk")).apply {
+            addItem(android.content.ClipData.Item("And bread"))
+        }
+        assertEquals("List\nBuy milk\nAnd bread", receive(intent)["text"])
+    }
+
+    @Test fun taskTimeChangeRetiresOnlyTheOldTaskAlert() {
+        val old = Reminder("task:X@1", "task", now - 3000, "Old", "", "X")
+        val moved = old.copy(id = "task:X@2", at = now + 3600000)
+        val other = old.copy(id = "task:Y@1", entityId = "Y")
+        reminders(old, other)
+        reminders(moved)
+        assertEquals(listOf(moved), Reminders.load(context))
+        assertFalse(delivered().has(old.id))
+        assertTrue(delivered().has(other.id))
+    }
+
+    @Test fun repeatedProcessLossStopsAfterFiveAttempts() {
+        Reminders.replaceAll(context, emptyList(), now + 86400000L)
+        repeat(6) { index ->
+            withRefillJob { job ->
+                if (index > 0) job.onStartJob(jobParams(7303))
+                assertEquals(index < 5, job.onStartJob(jobParams()))
+            }
+        }
+        assertNull(scheduler.getPendingJob(7303))
     }
 
     @Test fun fileShareIsRejectedWithReason() =

@@ -26,7 +26,8 @@ typedef WidgetChannelInvoker =
     Future<Object?> Function(String method, Map<String, Object?>? arguments);
 
 class _PublishResult {
-  const _PublishResult({required this.ok, this.reason});
+  const _PublishResult({required this.ok, this.reason, this.generation});
+  final int? generation;
 
   final bool ok;
   final String? reason;
@@ -82,7 +83,7 @@ class TodayWidgetService {
   }
 
   Future<void> _updateOnce({DateTime? now}) async {
-    final generation = _nextGeneration();
+    var generation = _nextGeneration();
     // A zone change deserves one immediate retry with a fresh instant. Any
     // other failure leaves the last complete snapshot in place for the next
     // normal refresh.
@@ -102,6 +103,16 @@ class TodayWidgetService {
           expectedZoneToken: zoneToken,
         );
         if (result.ok) return;
+        // A restarted process may have a lower wall clock. Re-read the
+        // database before retrying, and never override a second rejection.
+        if (result.reason == 'stale_generation' &&
+            result.generation != null &&
+            result.generation! >= generation &&
+            attempt + 1 < _maxAttempts) {
+          _generation = result.generation!;
+          generation = _nextGeneration();
+          continue;
+        }
         if (result.reason == 'zone_changed' && attempt + 1 < _maxAttempts) {
           continue;
         }
@@ -149,6 +160,9 @@ class TodayWidgetService {
       final ok = value['ok'] == true;
       return _PublishResult(
         ok: ok,
+        generation: value['generation'] is int
+            ? value['generation'] as int
+            : null,
         reason: value['reason'] is String ? value['reason'] as String : null,
       );
     }
@@ -215,8 +229,7 @@ class TodayWidgetService {
     );
   }
 
-  /// Generation is a timestamp-like monotonic token, so a process restart
-  /// cannot accidentally publish a lower generation than the last commit.
+  /// Monotonic within this process. The native store supplies the floor on restart.
   int _nextGeneration() {
     final candidate = _clock().microsecondsSinceEpoch;
     _generation = candidate > _generation ? candidate : _generation + 1;

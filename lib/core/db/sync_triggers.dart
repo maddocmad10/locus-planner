@@ -48,6 +48,25 @@ extension _SyncTriggers on AppDatabase {
   /// Device-local reminder state predates the canonical occurrence identity.
   /// Adding these columns is intentionally not a schema-version change: the
   /// table is raw SQL, excluded from Drift snapshots, sync and backups.
+  // Device-local recovery metadata. Older pending shares with file rows
+  // already passed task creation, including shares whose task was deleted.
+  Future<void> _ensureShareProvenance() async {
+    if (!await _tableExists('share_intake_files')) return;
+    if (!await _columnExists('share_intake_files', 'expected_sha256')) {
+      await customStatement(
+        'ALTER TABLE share_intake_files ADD COLUMN expected_sha256 TEXT',
+      );
+    }
+    if (!await _columnExists('share_intake_state', 'task_created')) {
+      await customStatement(
+        'ALTER TABLE share_intake_state ADD COLUMN task_created INTEGER NOT NULL DEFAULT 0',
+      );
+      await customStatement(
+        'UPDATE share_intake_state SET task_created = 1 WHERE intake_id IN (SELECT intake_id FROM share_intake_files)',
+      );
+    }
+  }
+
   Future<void> _ensurePlatformReminderStateColumns() async {
     if (!await _tableExists('platform_reminder_state')) return;
     if (!await _columnExists(

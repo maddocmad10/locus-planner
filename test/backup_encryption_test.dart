@@ -77,6 +77,92 @@ void main() {
     derive: _derive,
   );
 
+  for (final manual in [true, false]) {
+    test(
+      'pruning keeps newest recovery point after clock correction manual=$manual',
+      () async {
+        await encryption.setPassphrase('correct horse battery');
+        for (var i = 0; i < (manual ? 10 : 7); i++) {
+          final file = File(
+            '${dir.path}/${manual ? "manual" : "auto"}_old_$i.locusbackup',
+          );
+          await file.writeAsString('synthetic older point');
+          await file.setLastModified(DateTime.now().add(Duration(days: 5 + i)));
+        }
+        final automatic = AutoBackupService(
+          db,
+          service(),
+          backupDirectory: dir,
+        );
+        String path;
+        if (manual) {
+          path = await service().createRecoveryBackup();
+        } else {
+          await db.setSetting(
+            AppDatabase.lastAutoBackupSettingKey,
+            DateTime.now().add(const Duration(days: 7)).toIso8601String(),
+          );
+          await automatic.runIfDue();
+          path = (await db.getSetting(
+            AppDatabase.backupHealthLastVerifiedFileKey,
+          ))!;
+        }
+        expect(await File(path).exists(), isTrue);
+      },
+    );
+  }
+  test(
+    'parent auto_ must not authorize pruning manual recovery backups',
+    () async {
+      await encryption.setPassphrase('correct horse battery');
+      final other = await Directory(
+        '${dir.path}${Platform.pathSeparator}auto_user${Platform.pathSeparator}backups',
+      ).create(recursive: true);
+      final manual = await File(
+        '${other.path}/manual_2026-11-01.locusbackup',
+      ).writeAsString('synthetic');
+      await manual.setLastModified(DateTime(2020));
+      for (var i = 0; i < 7; i++) {
+        await File(
+          '${other.path}/auto_prev_$i.locusbackup',
+        ).writeAsString('synthetic');
+      }
+      await AutoBackupService(db, service(), backupDirectory: other).runNow();
+      expect(await manual.exists(), isTrue);
+    },
+  );
+  for (final automatic in [true, false]) {
+    test(
+      'equal mtimes protect current file and other categories automatic=$automatic',
+      () async {
+        final folder = await Directory(
+          '${dir.path}${Platform.pathSeparator}manual_user${Platform.pathSeparator}pre_import_user',
+        ).create(recursive: true);
+        final prefix = automatic ? 'auto' : 'manual';
+        final other = automatic ? 'manual' : 'auto';
+        Future<File> write(String name) async {
+          final file = await File(
+            '${folder.path}${Platform.pathSeparator}$name.json',
+          ).writeAsString('backup');
+          await file.setLastModified(DateTime(2020));
+          return file;
+        }
+
+        final old = await write('${prefix}_old');
+        final keep = await write('${other}_keep');
+        final current = await write('${prefix}_current');
+        await DataExportService.retainBackups(
+          folder,
+          current: current.path,
+          automatic: automatic,
+          limit: 1,
+        );
+        expect(await old.exists(), isFalse);
+        expect(await keep.exists(), isTrue);
+        expect(await current.exists(), isTrue);
+      },
+    );
+  }
   test('without a passphrase automatic backups stay plain JSON', () async {
     final backup = await service().buildAutomaticBackup();
     expect(backup.extension, '.json');

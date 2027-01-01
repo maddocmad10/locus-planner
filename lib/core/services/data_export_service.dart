@@ -909,7 +909,12 @@ class DataExportService {
     try {
       final backupDir = await backupDirectoryFor();
       final path = await writeRecoveryBackup(directory: backupDir);
-      await _pruneBackups(backupDir);
+      await retainBackups(
+        backupDir,
+        current: path,
+        automatic: false,
+        limit: 10,
+      );
       return path;
     } catch (e, st) {
       if (e is StateError) rethrow;
@@ -934,26 +939,40 @@ class DataExportService {
     }
   }
 
-  Future<void> _pruneBackups(Directory backupDir) async {
-    final backups = await backupDir
-        .list()
-        .where(
-          (entity) =>
-              entity is File &&
-              (entity.path.endsWith('.json') ||
-                  entity.path.endsWith('.locusbackup')) &&
-              (entity.path.contains('manual_') ||
-                  entity.path.contains('pre_import_')),
-        )
-        .cast<File>()
-        .toList();
+  /// The current write always owns a retention slot, even after clock
+  /// rollback. Directory names never determine which files may be removed.
+  static Future<void> retainBackups(
+    Directory directory, {
+    required String current,
+    required bool automatic,
+    required int limit,
+  }) async {
+    final file = File(current);
+    final protected = p.basename(current);
+    if (!await file.exists()) throw StateError('Backup file was not written.');
     final modified = <File, DateTime>{};
-    for (final backup in backups) {
-      modified[backup] = (await backup.stat()).modified;
+    await for (final entry in directory.list(followLinks: false)) {
+      if (entry is! File) continue;
+      final name = p.basename(entry.path);
+      if (name == protected) continue;
+      final eligible = automatic
+          ? name.startsWith('auto_')
+          : name.startsWith('manual_') || name.startsWith('pre_import_');
+      if (!eligible) continue;
+      if (!name.endsWith('.json') &&
+          !name.endsWith('.locusbackup') &&
+          !(automatic && name.endsWith('.locusarchive'))) {
+        continue;
+      }
+      modified[entry] = (await entry.stat()).modified;
     }
-    backups.sort((a, b) => modified[b]!.compareTo(modified[a]!));
-    for (final oldBackup in backups.skip(10)) {
-      await oldBackup.delete();
+    final older = modified.keys.toList()
+      ..sort((a, b) => modified[b]!.compareTo(modified[a]!));
+    for (final old in older.skip(limit - 1)) {
+      await old.delete();
+    }
+    if (!await file.exists()) {
+      throw StateError('Backup file is no longer available.');
     }
   }
 

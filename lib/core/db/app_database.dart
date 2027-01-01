@@ -538,6 +538,7 @@ class AppDatabase extends _$AppDatabase {
         'VALUES (1, 0, 0)',
       );
       await _ensurePlatformReminderStateColumns();
+      await _ensureShareProvenance();
       await _verifySecurityIdentity();
       await ensureDeviceIdentity();
       await ensureSyncEpoch();

@@ -145,6 +145,50 @@ void main() {
     return hash;
   }
 
+  test('explicit download failure must not erase missing upload', () async {
+    await phone.setSetting('attachments.download_policy', 'manual');
+    await client.syncNow();
+    final id = await phone.addTodoItem('phone', null);
+    final h = await attach(phone, phoneStore, id, 'missing.txt', 'body');
+    await phone.customStatement(
+      "INSERT INTO attachment_blobs (sha256,size_bytes,state) VALUES (?,4,'present')",
+      [h],
+    );
+    await phoneStore.blobFile(h).delete();
+    expect(await client.syncNow(), contains('attention'));
+    expect(await client.downloadAttachment(h, kind: 'file'), isFalse);
+    final unrelated = await phone.addTodoItem('still syncing', null);
+    final message = await client.syncNow();
+    expect(message, contains('attention'));
+    expect(await desktopStore.hasBlob(h), isFalse);
+    expect(await desktop.getTodoItem(unrelated), isNotNull);
+    await phoneStore.putBytes(utf8.encode('body'));
+    await client.syncNow();
+    expect(await desktopStore.hasVerifiedBlob(h), isTrue);
+  });
+  test('manual policy repairs a damaged pinned download', () async {
+    await phone.setSetting('attachments.download_policy', 'manual');
+    final id = await desktop.addTodoItem('desktop', null);
+    final h = await attach(desktop, desktopStore, id, 'missing.txt', 'body');
+    await client.syncNow();
+    await client.pinAttachment(h, true);
+    await client.syncNow();
+    await phoneStore.blobFile(h).writeAsBytes([1, 2]);
+    final message = await client.syncNow();
+    expect(await phoneStore.hasVerifiedBlob(h), isTrue, reason: message);
+  });
+  test('rollback does not suspend automatic sync with pending edits', () async {
+    final clock = AppClock.now;
+    addTearDown(() => AppClock.now = clock);
+    await client.syncNow();
+    final last = (await client.status()).lastSync!;
+    AppClock.now = () => last.subtract(const Duration(days: 5));
+    final id = await phone.addTodoItem('pending', null);
+    final message = await client.syncIfDue();
+    expect(message, isNotNull);
+    expect(await desktop.getTodoItem(id), isNotNull);
+    expect(await client.syncIfDue(), isNull);
+  });
   test(
     'manual downloads do not suppress missing phone upload reporting',
     () async {

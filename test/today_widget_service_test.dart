@@ -50,6 +50,65 @@ void main() {
     await db.close();
   });
 
+  test('rollback then process restart accepts a new snapshot', () async {
+    var last = 0;
+    var accepted = 0;
+    Future<Object?> native(String method, Map<String, Object?>? args) async {
+      if (method == 'zoneToken') return 'zone-A';
+      final generation = args!['generation'] as int;
+      if (generation <= last) {
+        return {'ok': false, 'reason': 'stale_generation', 'generation': last};
+      }
+      accepted++;
+      last = generation;
+      return {'ok': true};
+    }
+
+    await TodayWidgetService(
+      db,
+      invoke: native,
+      clock: () => clock.add(const Duration(days: 7)),
+      isAndroid: true,
+    ).update();
+    final restarted = TodayWidgetService(
+      db,
+      invoke: native,
+      clock: () => clock,
+      isAndroid: true,
+    );
+    await restarted.update();
+    await restarted.update();
+    expect(accepted, 3);
+  });
+  test(
+    'rebasing reads fresh data and respects a newer concurrent publish',
+    () async {
+      final attempts = <Map<String, Object?>>[];
+      Future<Object?> native(String method, Map<String, Object?>? args) async {
+        if (method == 'zoneToken') return 'zone-A';
+        attempts.add(args!);
+        if (attempts.length == 1) await db.addTodoItem('New arrival', clock);
+        return {
+          'ok': false,
+          'reason': 'stale_generation',
+          'generation': (args['generation'] as int) + 10,
+        };
+      }
+
+      await TodayWidgetService(
+        db,
+        invoke: native,
+        clock: () => clock,
+        isAndroid: true,
+      ).update();
+      expect(attempts, hasLength(2));
+      expect(
+        attempts.last['generation'],
+        (attempts.first['generation'] as int) + 11,
+      );
+      expect(attempts.last['taskCount'], 2);
+    },
+  );
   test('publishes one atomic snapshot carrying counts, day and zone', () async {
     final channel = _FakeWidgetChannel();
     final service = TodayWidgetService(

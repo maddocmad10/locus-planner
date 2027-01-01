@@ -486,7 +486,10 @@ class WindowsReminderService {
         ),
     ];
     await _store.replaceAll(writes);
-    await _store.removeExcept(keepIds);
+    await _store.removeExcept({
+      ...keepIds,
+      ...await _store.recentToastIds(now),
+    });
     await _recordSchedulingHealth(
       degraded:
           cancelFailed ||

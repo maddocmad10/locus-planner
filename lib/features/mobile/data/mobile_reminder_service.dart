@@ -185,15 +185,19 @@ Future<MobileReminderPlan?> buildMobileReminderPlan(AppDatabase db) async {
   var queued = planned;
   if (planned.length > queueLimit) {
     final cutoff = planned[queueLimit - 1].fireAt;
+    // Native refills have a one-minute minimum delay and Android can
+    // defer them. Never omit a near-term alarm during a dense burst.
+    final overlap = now.add(const Duration(minutes: 15));
+    final through = cutoff.isAfter(overlap) ? cutoff : overlap;
     final firstOmitted = planned.indexWhere(
-      (r) => r.fireAt.isAfter(cutoff),
+      (r) => r.fireAt.isAfter(through),
       queueLimit,
     );
     if (firstOmitted != -1) {
-      final halfSpan = cutoff.difference(now) ~/ 2;
+      final halfSpan = through.difference(now) ~/ 2;
       const maxLead = Duration(days: 7);
       queued = planned.sublist(0, firstOmitted);
-      cutoffRefresh = cutoff.subtract(halfSpan < maxLead ? halfSpan : maxLead);
+      cutoffRefresh = through.subtract(halfSpan < maxLead ? halfSpan : maxLead);
     }
   }
   final beyondWindow = eventRows.any((event) {
