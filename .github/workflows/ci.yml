@@ -134,6 +134,11 @@ jobs:
             fi
             sdkmanager 'emulator' "$image"
             echo no | avdmanager create avd --name locus-refill-$pages --package "$image" --device pixel_6 -p "$ANDROID_AVD_HOME/locus-refill-$pages.avd"
+            # Drive Quick capture with hardware key events. The 16 KB image's
+            # soft keyboard can crash and leave a stale keyboard visibility flag.
+            config="$ANDROID_AVD_HOME/locus-refill-$pages.avd/config.ini"
+            sed -i -E '/^hw\.keyboard(\.lid)?[[:space:]]*=/d' "$config"
+            printf '\nhw.keyboard=yes\nhw.keyboard.lid=no\n' >> "$config"
             emulator -list-avds | grep -Fx locus-refill-$pages
             emulator -avd locus-refill-$pages -memory 4096 -no-window -no-audio -no-snapshot -no-boot-anim -gpu swiftshader > "$RUNNER_TEMP/locus-emulator.log" 2>&1 &
             emulator_pid=$!
@@ -144,6 +149,7 @@ jobs:
             test "$actual" = "$pages"
             adb shell wm size 720x1600
             adb shell wm density 280
+            adb shell settings put secure show_ime_with_hard_keyboard 0
             java -jar "$RUNNER_TEMP/locus-bundletool.jar" build-apks --connected-device \
               --bundle=build/app/outputs/bundle/release/app-release.aab --output="$RUNNER_TEMP/locus-smoke-$pages.apks" \
               --ks="$smoke_keystore" --ks-pass=pass:android --ks-key-alias=locus-smoke
