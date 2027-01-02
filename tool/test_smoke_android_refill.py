@@ -161,6 +161,33 @@ class RefillSmokeTests(unittest.TestCase):
                     smoke.enter_capture(emulator)
                 self.assertEqual(adb.call_count, attempts)
 
+    def test_hardware_keyboard_does_not_dismiss_quick_capture(self):
+        def screen(label):
+            return smoke.ET.fromstring(
+                f'<root><node package="{smoke.PACKAGE}" content-desc="{label}" '
+                'enabled="true" bounds="[1,2][5,6]"/></root>'
+            )
+
+        def device(*args):
+            if "ro.kernel.qemu" in args:
+                return "1"
+            if "input_method" in args[-1]:
+                return "mInputShown=true"
+            self.assertNotIn("KEYCODE_BACK", args, "Back closed the capture sheet")
+            return ""
+
+        screens = [screen("Quick capture"), self.editor(smoke.CAPTURE_TEXT),
+                   screen("At start"), screen("Save locally"), screen("Today")]
+        with patch.object(smoke, "adb", side_effect=device), \
+                patch.object(smoke, "wait_for_launcher"), \
+                patch.object(smoke, "ui_tree", side_effect=screens), \
+                patch.object(smoke, "tap_node") as tap, \
+                patch.object(smoke, "wait_for_scheduled_refill", side_effect=SystemExit("saved")):
+            with self.assertRaisesRegex(SystemExit, "saved"):
+                smoke.run(True)
+            self.assertEqual([c.args[0].get("content-desc") for c in tap.call_args_list],
+                             ["Quick capture", "At start", "Save locally"])
+
     def test_null_root_cannot_reuse_stale_xml(self):
         with self.assertRaises(smoke.ET.ParseError):
             smoke.ui_tree()

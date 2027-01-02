@@ -109,7 +109,7 @@ def enter_capture(emulator):
     raise SystemExit(f"Quick capture failed: {reason} ({attempts} input attempts)")
 
 
-def tap(label, attribute=None, *, wait_until_gone=False):
+def tap(label, attribute=None, *, wait_until_gone=False, dismiss_keyboard=False):
     print(f"Waiting for {label}", flush=True)
     deadline = time.monotonic() + 40
     tapped = False
@@ -120,7 +120,7 @@ def tap(label, attribute=None, *, wait_until_gone=False):
         except (subprocess.CalledProcessError, ET.ParseError):
             time.sleep(1)
             continue
-        if label == "At start" and adb(
+        if dismiss_keyboard and adb(
             "shell", "dumpsys input_method | grep 'mInputShown=true' || true"
         ).strip():
             adb("shell", "input", "keyevent", "KEYCODE_BACK")
@@ -324,7 +324,9 @@ def run(emulator):
             print(line, flush=True)
     tap("Quick capture")
     enter_capture(emulator)
-    tap("At start")
+    # CI uses a hardware keyboard. Android can still report mInputShown
+    # for the focused editor, so Back would dismiss the entire sheet.
+    tap("At start", dismiss_keyboard=not emulator)
     tap("Save locally", wait_until_gone=True)
 
     wait_for_scheduled_refill()
